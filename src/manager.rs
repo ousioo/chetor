@@ -1,0 +1,1456 @@
+use crate::{
+    bridge::{self, Bridge},
+    config::{self, Settings},
+    scoring::{MeasurementKind, Score, HISTORY_LIMIT},
+    worker::{self, ProbeSummary, Worker},
+};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    fs, io,
+    path::PathBuf,
+    process::Child,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    thread,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+const ACTIVE_WORKERS: usize = 4;
+const TESTER_IDS: [usize; 2] = [5, 6];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ImportCounts {
+    pub added: usize,
+    pub duplicate: usize,
+    pub rejected: usize,
+    pub invalid: usize,
+}
+struct Inner {
+    bridges: Vec<Bridge>,
+    scores: HashMap<String, Score>,
+    workers: Vec<Worker>,
+    queue: VecDeque<String>,
+    active_tests: HashSet<String>,
+    tester_paused: bool,
+    settings: Settings,
+    events: Vec<String>,
+    started: u64,
+}
+pub struct Manager {
+    pub root: PathBuf,
+    inner: Mutex<Inner>,
+    children: Mutex<Vec<Option<Child>>>,
+    xray: Mutex<Option<Child>>,
+    operations: Mutex<()>,
+    running: AtomicBool,
+    token: String,
+}
+impl Manager {
+    pub fn load(root: PathBuf) -> io::Result<Self> {
+        fs::create_dir_all(root.join("data/instances"))?;
+        fs::create_dir_all(root.join("data"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(root.join("data"), fs::Permissions::from_mode(0o700))?;
+        }
+        fs::create_dir_all(root.join("config"))?;
+        let path = root.join("config/bridges.txt");
+        if !path.exists() {
+            fs::write(&path, "")?;
+        }
+        let mut scores = load_scores(&root.join("data/bridge-scores.json"));
+        let mut bridges = bridge::load(&path)?;
+        bridges.retain(|b| {
+            !scores
+                .get(&b.safe_id())
+                .is_some_and(|s| s.rejected_at.is_some())
+        });
+        if bridges.len() < ACTIVE_WORKERS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "at least four eligible bridge entries required",
+            ));
+        }
+        for b in &bridges {
+            scores.entry(b.safe_id()).or_default();
+        }
+        let settings = Settings::load(&root.join("config/chetor.toml"))?;
+        let queue = bridges.iter().map(Bridge::safe_id).collect();
+        let workers = (1..=6).map(Worker::new).collect();
+        let token_path = root.join("config/admin.token");
+        let token = if token_path.exists() {
+            fs::read_to_string(token_path)?
+        } else {
+            use std::io::Read;
+            let mut random = [0u8; 32];
+            fs::File::open("/dev/urandom")?.read_exact(&mut random)?;
+            let x = random
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>();
+            fs::write(&token_path, &x)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(token_path, fs::Permissions::from_mode(0o600))?;
+            }
+            x
+        };
+        save_scores(&root.join("data/bridge-scores.json"), &scores)?;
+        Ok(Self {
+            root,
+            inner: Mutex::new(Inner {
+                bridges,
+                scores,
+                workers,
+                queue,
+                active_tests: HashSet::new(),
+                tester_paused: false,
+                settings,
+                events: vec!["manager loaded".into()],
+                started: now(),
+            }),
+            children: Mutex::new((0..6).map(|_| None).collect()),
+            xray: Mutex::new(None),
+            operations: Mutex::new(()),
+            running: AtomicBool::new(false),
+            token,
+        })
+    }
+    pub fn token(&self) -> &str {
+        self.token.trim()
+    }
+    pub fn start(self: &Arc<Self>) {
+        if self.running.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let assignments = {
+            let s = self.inner.lock().unwrap();
+            initial_assignments(&s.bridges, &s.scores)
+        };
+        {
+            let assigned = assignments
+                .iter()
+                .flatten()
+                .cloned()
+                .collect::<HashSet<_>>();
+            self.inner
+                .lock()
+                .unwrap()
+                .queue
+                .retain(|id| !assigned.contains(id));
+        }
+        for (id, bridge_id) in assignments.into_iter().enumerate() {
+            if let Some(bridge_id) = bridge_id {
+                self.launch(id + 1, &bridge_id, false);
+            }
+        }
+        self.launch_xray();
+        let manager = Arc::clone(self);
+        thread::spawn(move || manager.monitor());
+        for id in TESTER_IDS {
+            let manager = Arc::clone(self);
+            thread::spawn(move || manager.tester_loop(id));
+        }
+    }
+    fn launch_xray(&self) {
+        let config = self.root.join("data/private/xray.json");
+        if !config.exists() {
+            let source = self.root.join("config/xray.json");
+            if fs::create_dir_all(config.parent().unwrap()).is_ok()
+                && fs::copy(source, &config).is_ok()
+            {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(&config, fs::Permissions::from_mode(0o600));
+                }
+            }
+        }
+        if !config.exists() {
+            eprintln!("Xray config missing");
+            return;
+        }
+        if let Err(e) = crate::xray::validate_active_pool(&config) {
+            eprintln!("Xray active pool validation failed: {e}");
+            return;
+        }
+        if let Err(e) = crate::xray::enable_local_api(&config) {
+            eprintln!("Xray API setup failed: {e}");
+            return;
+        }
+        if crate::xray::validate(&config) {
+            let child = std::process::Command::new("xray")
+                .args(["run", "-config"])
+                .arg(config)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+            if let Ok(child) = child {
+                *self.xray.lock().unwrap() = Some(child);
+            }
+        }
+    }
+    fn launch(&self, id: usize, bridge_id: &str, testing: bool) -> bool {
+        let bridge = {
+            let state = self.inner.lock().unwrap();
+            state
+                .bridges
+                .iter()
+                .find(|b| b.safe_id() == bridge_id)
+                .cloned()
+        };
+        let Some(bridge) = bridge else { return false };
+        let port = 19059 + id as u16;
+        let result = worker::spawn(&self.root, id, port, &bridge);
+        {
+            let mut state = self.inner.lock().unwrap();
+            let w = &mut state.workers[id - 1];
+            let replacing = w.bridge_id.is_some() && id <= ACTIVE_WORKERS;
+            w.bridge_id = Some(bridge_id.to_string());
+            w.bridge_type = Some(bridge.transport.clone());
+            w.status = if testing { "testing" } else { "bootstrapping" }.into();
+            w.reliability_state = if testing { "testing" } else { "bootstrapping" }.into();
+            w.bootstrap = 0;
+            w.last_progress_epoch = now();
+            w.bootstrap_started_epoch = now();
+            w.bootstrap_failure_recorded = false;
+            w.failures = 0;
+            w.connection_failures = 0;
+            w.slow_checks = 0;
+            w.recovery_checks = 0;
+            w.rotation_reason = None;
+            if replacing {
+                w.rotations = w.rotations.saturating_add(1);
+                w.last_rotation_epoch = now();
+            }
+            state
+                .events
+                .push(format!("Tor {id} assigned {} bridge", bridge.transport));
+        }
+        match result {
+            Ok(child) => {
+                self.children.lock().unwrap()[id - 1] = Some(child);
+                true
+            }
+            Err(_) => {
+                let mut state = self.inner.lock().unwrap();
+                state.workers[id - 1].status = "disconnected".into();
+                state.workers[id - 1].reliability_state = "disconnected".into();
+                false
+            }
+        }
+    }
+    pub fn refresh(self: &Arc<Self>, id: Option<usize>) {
+        let manager = Arc::clone(self);
+        thread::spawn(move || {
+            if let Some(id) = id {
+                manager.refresh_worker(id, "manual-refresh", false);
+            } else {
+                for n in 1..=ACTIVE_WORKERS {
+                    manager.refresh_worker(n, "manual-refresh-all", false);
+                }
+            }
+        });
+    }
+    pub fn rotate_worker(self: &Arc<Self>, id: usize) {
+        let manager = Arc::clone(self);
+        thread::spawn(move || {
+            manager.refresh_worker(id, "manual-rotate", false);
+        });
+    }
+    fn refresh_worker(&self, id: usize, reason: &str, require_better: bool) -> bool {
+        if !(1..=ACTIVE_WORKERS).contains(&id) {
+            return false;
+        }
+        let _serial = self.operations.lock().unwrap();
+        let (old_id, candidate) = {
+            let state = self.inner.lock().unwrap();
+            let current = &state.workers[id - 1];
+            let candidate = select_bridge(&state, id, true);
+            (current.bridge_id.clone(), candidate)
+        };
+        let Some(candidate) = candidate else {
+            self.event(format!(
+                "Tor {id} refresh skipped: no verified eligible bridge"
+            ));
+            return false;
+        };
+        if require_better {
+            let state = self.inner.lock().unwrap();
+            let old_score = old_id
+                .as_ref()
+                .and_then(|key| state.scores.get(key))
+                .map(Score::rank_score)
+                .unwrap_or(0.0);
+            let new_score = state
+                .scores
+                .get(&candidate)
+                .map(Score::rank_score)
+                .unwrap_or(0.0);
+            if new_score <= old_score {
+                drop(state);
+                self.event(format!(
+                    "Tor {id} recovery retained; no better verified bridge"
+                ));
+                return false;
+            }
+        }
+        let old_bridge = {
+            let state = self.inner.lock().unwrap();
+            old_id
+                .as_ref()
+                .and_then(|key| state.bridges.iter().find(|b| b.safe_id() == *key).cloned())
+        };
+        self.stop(id, reason);
+        if !self.launch(id, &candidate, false) {
+            if let Some(old) = old_bridge {
+                let old_id = old.safe_id();
+                let _ = self.launch(id, &old_id, false);
+            }
+            return false;
+        }
+        self.wait_for_worker(id, 180);
+        self.event(format!("Tor {id} refresh completed"));
+        true
+    }
+    fn wait_for_worker(&self, id: usize, timeout_seconds: u64) {
+        let deadline = now() + timeout_seconds;
+        while now() < deadline {
+            let status = self.inner.lock().unwrap().workers[id - 1].status.clone();
+            if status == "healthy"
+                || status == "acceptable"
+                || status == "slow"
+                || status == "disconnected"
+            {
+                break;
+            }
+            thread::sleep(Duration::from_secs(1));
+        }
+    }
+    fn stop(&self, id: usize, reason: &str) {
+        if let Some(mut child) = self.children.lock().unwrap()[id - 1].take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        if let Some(worker) = self.inner.lock().unwrap().workers.get_mut(id - 1) {
+            worker.status = "rotating".into();
+            worker.reliability_state = "rotating".into();
+            worker.rotation_reason = Some(reason.to_string());
+        }
+    }
+    fn event(&self, event: String) {
+        let mut state = self.inner.lock().unwrap();
+        state.events.push(event);
+        state.events.truncate(40);
+    }
+    pub fn add_bridges(&self, text: &str) -> Result<ImportCounts, String> {
+        let mut state = self.inner.lock().unwrap();
+        let mut counts = ImportCounts::default();
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let bridge = match Bridge::parse(line) {
+                Ok(bridge) => bridge,
+                Err(error) if error == "unsupported bridge transport" => {
+                    counts.rejected += 1;
+                    continue;
+                }
+                Err(_) => {
+                    counts.invalid += 1;
+                    continue;
+                }
+            };
+            let id = bridge.safe_id();
+            if state
+                .scores
+                .get(&id)
+                .is_some_and(|s| s.rejected_at.is_some())
+            {
+                counts.rejected += 1;
+            } else if state.bridges.iter().any(|b| b.safe_id() == id) {
+                counts.duplicate += 1;
+            } else {
+                state.bridges.push(bridge);
+                state.queue.push_back(id.clone());
+                state.scores.entry(id).or_default();
+                counts.added += 1;
+            }
+        }
+        if counts.added > 0 {
+            bridge::save(&self.root.join("config/bridges.txt"), &state.bridges)
+                .map_err(|e| e.to_string())?;
+        }
+        save_scores(&self.root.join("data/bridge-scores.json"), &state.scores)
+            .map_err(|e| e.to_string())?;
+        state.events.push(format!(
+            "bridge import: {} added, {} duplicate, {} rejected, {} invalid",
+            counts.added, counts.duplicate, counts.rejected, counts.invalid
+        ));
+        Ok(counts)
+    }
+    pub fn recover_bridge(&self, line: &str) -> Result<(), String> {
+        let bridge = Bridge::parse(line)?;
+        let id = bridge.safe_id();
+        let mut state = self.inner.lock().unwrap();
+        let score = state
+            .scores
+            .get_mut(&id)
+            .ok_or("bridge has no rejection history")?;
+        if score.rejected_at.is_none() {
+            return Err("bridge is not rejected".into());
+        }
+        score.recover();
+        state.bridges.push(bridge);
+        state.queue.push_back(id);
+        bridge::save(&self.root.join("config/bridges.txt"), &state.bridges)
+            .map_err(|e| e.to_string())?;
+        save_scores(&self.root.join("data/bridge-scores.json"), &state.scores)
+            .map_err(|e| e.to_string())?;
+        state.events.push("owner recovered rejected bridge".into());
+        Ok(())
+    }
+    pub fn remove_bridge(&self, id: &str) -> Result<(), String> {
+        let mut state = self.inner.lock().unwrap();
+        if state.active_tests.contains(id)
+            || state
+                .workers
+                .iter()
+                .any(|w| w.bridge_id.as_deref() == Some(id))
+        {
+            return Err("bridge is assigned to a worker or being tested".into());
+        }
+        let Some(index) = state.bridges.iter().position(|b| b.safe_id() == id) else {
+            return Err("bridge identifier not found".into());
+        };
+        state.bridges.remove(index);
+        state.queue.retain(|candidate| candidate != id);
+        bridge::save(&self.root.join("config/bridges.txt"), &state.bridges)
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    pub fn test_all(&self) {
+        let mut state = self.inner.lock().unwrap();
+        let ids = state
+            .bridges
+            .iter()
+            .map(Bridge::safe_id)
+            .collect::<Vec<_>>();
+        for id in ids {
+            if !state.active_tests.contains(&id) && !state.queue.contains(&id) {
+                state.queue.push_back(id);
+            }
+        }
+        state
+            .events
+            .push("eligible bridge inventory queued for retest".into());
+    }
+    pub fn queue_tests(&self, ids: &[String]) -> Result<usize, String> {
+        let mut state = self.inner.lock().unwrap();
+        if ids.is_empty() {
+            return Err("no bridge candidates selected".into());
+        }
+        let mut added = 0;
+        for id in ids {
+            if !state.bridges.iter().any(|b| b.safe_id() == *id) {
+                return Err("bridge identifier not found".into());
+            }
+            if !state.active_tests.contains(id) && !state.queue.contains(id) {
+                state.queue.push_back(id.clone());
+                added += 1;
+            }
+        }
+        Ok(added)
+    }
+    pub fn queue_test(&self, id: &str) -> Result<(), String> {
+        self.queue_tests(&[id.to_string()]).map(|_| ())
+    }
+    pub fn update_settings(&self, body: &str) -> Result<(), String> {
+        let _operation = self.operations.lock().unwrap();
+        let mut state = self.inner.lock().unwrap();
+        let mut next = state.settings.clone();
+        next.update(body)?;
+        if next.selection_strategy != state.settings.selection_strategy {
+            let path = self.root.join("data/private/xray.json");
+            if !path.exists() {
+                let source = self.root.join("config/xray.json");
+                fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
+                fs::copy(source, &path).map_err(|e| e.to_string())?;
+            }
+            crate::xray::set_strategy(&path, &next.selection_strategy)
+                .map_err(|e| e.to_string())?;
+            if !crate::xray::validate(&path) {
+                let _ = crate::xray::set_strategy(&path, &state.settings.selection_strategy);
+                return Err("Xray rejected selection strategy".into());
+            }
+            if let Some(mut old) = self.xray.lock().unwrap().take() {
+                let _ = old.kill();
+                let _ = old.wait();
+            }
+            drop(state);
+            self.launch_xray();
+            state = self.inner.lock().unwrap();
+        }
+        config::save(&self.root.join("config/chetor.toml"), &next).map_err(|e| e.to_string())?;
+        state.settings = next;
+        state.events.push("settings updated".into());
+        Ok(())
+    }
+    pub fn toggle_tester(&self) {
+        let mut state = self.inner.lock().unwrap();
+        state.tester_paused = !state.tester_paused;
+        let event = if state.tester_paused {
+            "testers paused"
+        } else {
+            "testers resumed"
+        };
+        state.events.push(event.into());
+    }
+    fn monitor(self: Arc<Self>) {
+        while self.running.load(Ordering::SeqCst) {
+            let interval = self.inner.lock().unwrap().settings.health_check_seconds;
+            thread::sleep(Duration::from_secs(interval));
+            let probes = (1..=ACTIVE_WORKERS)
+                .map(|id| {
+                    let root = self.root.clone();
+                    let manager = Arc::clone(&self);
+                    thread::spawn(move || {
+                        let (pct, circuit) = worker::control_status(&root, id);
+                        let result =
+                            worker::probe_many(19059 + id as u16, 1, Duration::from_secs(8));
+                        manager.record_health(id, pct, circuit, result);
+                    })
+                })
+                .collect::<Vec<_>>();
+            for probe in probes {
+                let _ = probe.join();
+            }
+            let exits = {
+                let mut children = self.children.lock().unwrap();
+                let mut exited = Vec::new();
+                for id in 1..=ACTIVE_WORKERS {
+                    if children[id - 1]
+                        .as_mut()
+                        .is_some_and(|c| c.try_wait().ok().flatten().is_some())
+                    {
+                        children[id - 1] = None;
+                        exited.push(id);
+                    }
+                }
+                exited
+            };
+            for id in exits {
+                self.event(format!("Tor {id} process exited"));
+            }
+            let quarantined_workers = {
+                let state = self.inner.lock().unwrap();
+                if !state.settings.automatic_rotation {
+                    Vec::new()
+                } else {
+                    state.workers[..ACTIVE_WORKERS]
+                        .iter()
+                        .filter(|w| {
+                            w.bridge_id.as_ref().is_some_and(|id| {
+                                state
+                                    .scores
+                                    .get(id)
+                                    .is_some_and(|score| score.rejected_at.is_some())
+                            })
+                        })
+                        .map(|w| w.id)
+                        .collect()
+                }
+            };
+            for id in quarantined_workers {
+                self.refresh_worker(id, "bridge-quarantined", false);
+            }
+            let xray_exited = {
+                let mut xray = self.xray.lock().unwrap();
+                if xray
+                    .as_mut()
+                    .is_some_and(|child| child.try_wait().ok().flatten().is_some())
+                {
+                    *xray = None;
+                    true
+                } else {
+                    false
+                }
+            };
+            if xray_exited {
+                self.launch_xray();
+            }
+        }
+    }
+    fn record_health(&self, id: usize, pct: u8, circuit: bool, probe: ProbeSummary) {
+        if !(1..=ACTIVE_WORKERS).contains(&id) {
+            return;
+        }
+        let now = now();
+        let (bridge_id, effect) = {
+            let mut state = self.inner.lock().unwrap();
+            let settings = state.settings.clone();
+            let worker = &mut state.workers[id - 1];
+            let old_pct = worker.bootstrap;
+            worker.bootstrap = pct;
+            worker.last_check = now;
+            if pct > old_pct {
+                worker.last_progress_epoch = now;
+            }
+            let effect = apply_health_sample(
+                worker,
+                pct,
+                circuit,
+                probe.representative_latency_ms(),
+                now,
+                &settings,
+            );
+            (worker.bridge_id.clone(), effect)
+        };
+        if let (Some(key), Some(kind)) = (bridge_id.as_ref(), effect.score) {
+            let mut state = self.inner.lock().unwrap();
+            if let Some(score) = state.scores.get_mut(key) {
+                score.record(kind, effect.latency_ms, now, false);
+                let _ = save_scores(&self.root.join("data/bridge-scores.json"), &state.scores);
+            }
+        }
+        if effect.rotate && self.inner.lock().unwrap().settings.automatic_rotation {
+            self.refresh_worker(id, effect.reason.unwrap_or("reliability-failure"), true);
+        }
+    }
+    fn tester_loop(self: Arc<Self>, id: usize) {
+        while self.running.load(Ordering::SeqCst) {
+            let interval = self.inner.lock().unwrap().settings.tester_interval_seconds;
+            if let Some(bridge_id) = self.claim_test(id) {
+                self.run_bridge_test(id, &bridge_id);
+                thread::sleep(Duration::from_secs(interval));
+            } else {
+                thread::sleep(Duration::from_secs(interval.min(5)));
+            }
+        }
+    }
+    fn claim_test(&self, worker_id: usize) -> Option<String> {
+        let mut state = self.inner.lock().unwrap();
+        if state.tester_paused {
+            return None;
+        }
+        let mut chosen = None;
+        let queued = state.queue.len();
+        for _ in 0..queued {
+            let Some(id) = state.queue.pop_front() else {
+                break;
+            };
+            if state.active_tests.contains(&id) {
+                state.queue.push_back(id);
+            } else if state.bridges.iter().any(|b| b.safe_id() == id) {
+                chosen = Some(id);
+                break;
+            }
+        }
+        if chosen.is_none() {
+            let cooldown = state.settings.bridge_cooldown_seconds;
+            let now = now();
+            chosen = state
+                .bridges
+                .iter()
+                .filter(|b| b.enabled && !state.active_tests.contains(&b.safe_id()))
+                .filter(|b| {
+                    state.scores.get(&b.safe_id()).is_none_or(|s| {
+                        s.rejected_at.is_none()
+                            && (s.last_test_epoch == 0
+                                || now.saturating_sub(s.last_test_epoch) >= cooldown)
+                    })
+                })
+                .min_by_key(|b| {
+                    state
+                        .scores
+                        .get(&b.safe_id())
+                        .map(|s| s.last_test_epoch)
+                        .unwrap_or(0)
+                })
+                .map(Bridge::safe_id);
+        }
+        if let Some(id) = &chosen {
+            state.active_tests.insert(id.clone());
+            let w = &mut state.workers[worker_id - 1];
+            w.bridge_id = Some(id.clone());
+            w.stage = "queued".into();
+            w.status = "tester queued".into();
+            w.reliability_state = "tester-queued".into();
+        }
+        chosen
+    }
+    fn run_bridge_test(&self, worker_id: usize, bridge_id: &str) {
+        let settings = self.inner.lock().unwrap().settings.clone();
+        self.stop(worker_id, "next-test");
+        if !self.launch(worker_id, bridge_id, true) {
+            self.finish_tester(
+                worker_id,
+                bridge_id,
+                MeasurementKind::BootstrapFailure,
+                None,
+                "tor-start-failed",
+            );
+            return;
+        }
+        let start = now();
+        let timeout = settings.bootstrap_timeout_seconds;
+        let mut bootstrapped = false;
+        while now().saturating_sub(start) < timeout {
+            thread::sleep(Duration::from_secs(2));
+            let (pct, circuit) = worker::control_status(&self.root, worker_id);
+            {
+                let mut state = self.inner.lock().unwrap();
+                let w = &mut state.workers[worker_id - 1];
+                w.bootstrap = pct;
+                w.stage = "bootstrap".into();
+                if pct > 0 {
+                    w.status = format!("tester bootstrap {pct}%");
+                }
+            }
+            if pct >= 100 && circuit {
+                bootstrapped = true;
+                break;
+            }
+            let exited = self.children.lock().unwrap()[worker_id - 1]
+                .as_mut()
+                .is_some_and(|c| c.try_wait().ok().flatten().is_some());
+            if exited {
+                break;
+            }
+        }
+        if !bootstrapped {
+            self.finish_tester(
+                worker_id,
+                bridge_id,
+                MeasurementKind::BootstrapFailure,
+                None,
+                "bootstrap-failed",
+            );
+            return;
+        }
+        {
+            let mut state = self.inner.lock().unwrap();
+            state.workers[worker_id - 1].stage = "connectivity-probes".into();
+        }
+        let summary = worker::probe_many(19059 + worker_id as u16, 3, Duration::from_secs(12));
+        let latency = summary.representative_latency_ms();
+        let kind = if !summary.connected(2) {
+            MeasurementKind::ConnectionFailure
+        } else if latency.is_some_and(|ms| ms < settings.excellent_latency_ms) {
+            MeasurementKind::Excellent
+        } else if latency.is_some_and(|ms| ms <= settings.slow_latency_ms) {
+            MeasurementKind::Acceptable
+        } else {
+            MeasurementKind::Slow
+        };
+        self.finish_tester(worker_id, bridge_id, kind, latency, kind.as_str());
+    }
+    fn finish_tester(
+        &self,
+        worker_id: usize,
+        bridge_id: &str,
+        kind: MeasurementKind,
+        latency: Option<u64>,
+        stage: &str,
+    ) {
+        let now = now();
+        let mut state = self.inner.lock().unwrap();
+        if let Some(score) = state.scores.get_mut(bridge_id) {
+            score.record(kind, latency, now, true);
+        }
+        let worker = &mut state.workers[worker_id - 1];
+        worker.status = if kind.successful() {
+            "test passed"
+        } else {
+            kind.as_str()
+        }
+        .into();
+        worker.reliability_state = "tester-complete".into();
+        worker.stage = stage.into();
+        worker.latency_ms = latency;
+        worker.last_check = now;
+        state.active_tests.remove(bridge_id);
+        state
+            .events
+            .push(format!("Tor {worker_id} bridge test {stage}"));
+        let reject = should_reject(&state, bridge_id, now);
+        if reject {
+            if let Some(score) = state.scores.get_mut(bridge_id) {
+                score.mark_rejected(now, "low-score-after-independent-bootstrap-failures");
+            }
+            state.bridges.retain(|b| b.safe_id() != bridge_id);
+            state.queue.retain(|id| id != bridge_id);
+            let _ = bridge::save(&self.root.join("config/bridges.txt"), &state.bridges);
+            state.events.push("low-ranked bridge quarantined".into());
+        }
+        let _ = save_scores(&self.root.join("data/bridge-scores.json"), &state.scores);
+    }
+    pub fn status_json(&self) -> String {
+        let state = self.inner.lock().unwrap();
+        let workers = state.workers.iter().map(|w| format!(
+            "{{\"id\":{},\"port\":{},\"status\":\"{}\",\"bridge_id\":{},\"bridge_key\":{},\"bridge_type\":{},\"latency_ms\":{},\"bootstrap\":{},\"failures\":{},\"connection_failures\":{},\"last_check\":{},\"rotations\":{},\"last_rotation\":{},\"stage\":\"{}\",\"reliability_state\":\"{}\",\"slow_checks\":{},\"recovery_checks\":{},\"recovery_required\":{},\"rotation_reason\":{}}}",
+            w.id, w.port, esc(&w.status), optstr(&w.bridge_id.as_deref().map(short_id)), optstr(&w.bridge_id), optstr(&w.bridge_type), optnum(w.latency_ms), w.bootstrap, w.failures, w.connection_failures, w.last_check, w.rotations, w.last_rotation_epoch, esc(&w.stage), esc(&w.reliability_state), w.slow_checks, w.recovery_checks, state.settings.recovery_success_checks, optstr(&w.rotation_reason)
+        )).collect::<Vec<_>>().join(",");
+        let bridges = state.bridges.iter().map(|b| {
+            let score = state.scores.get(&b.safe_id()).cloned().unwrap_or_default();
+            let assigned = state.workers.iter().find(|w| w.bridge_id.as_deref() == Some(b.safe_id().as_str())).map(|w| w.id);
+            let history = score.history.iter().map(|m| format!("{{\"at\":{},\"latency_ms\":{},\"result\":\"{}\",\"tester\":{}}}", m.at, optnum(m.latency_ms), m.kind.as_str(), m.tester)).collect::<Vec<_>>().join(",");
+            format!("{{\"id\":\"{}\",\"short_id\":\"{}\",\"type\":\"{}\",\"endpoint_host\":\"{}\",\"endpoint_port\":{},\"webtunnel_host\":{},\"transport_mode\":{},\"score\":{},\"rank\":\"{}\",\"rank_score\":{:.2},\"last_test\":{},\"last_tester_result\":{},\"last_success\":{},\"last_failure\":{},\"successes\":{},\"connection_failures\":{},\"bootstrap_failures\":{},\"failure_streak\":{},\"bootstrap_reliability\":{:.3},\"connectivity_reliability\":{:.3},\"completed_tests\":{},\"tester_tests\":{},\"avg_latency_ms\":{},\"latency_history\":[{}],\"result\":\"{}\",\"assigned_worker\":{},\"rejected\":{}}}",
+                b.safe_id(), b.short_id(), b.transport, esc(&b.endpoint_host), b.endpoint_port, optstr(&b.webtunnel_host), optstr(&b.transport_mode), score.value, score.rank(), score.rank_score(), score.last_test_epoch, optstr(&score.last_tester_result.map(|k| k.as_str().to_string())), score.last_success_epoch, score.last_failure_epoch, score.successes, score.connection_failures, score.bootstrap_failures, score.failure_streak, score.bootstrap_reliability, score.connectivity_reliability, score.completed_tests, score.tester_tests, optnum(score.avg_latency_ms), history, score.last_tester_result.map(MeasurementKind::as_str).unwrap_or("untested"), optnum(assigned.map(|n| n as u64)), score.rejected_at.is_some())
+        }).collect::<Vec<_>>().join(",");
+        let rejected = state.scores.iter().filter(|(_,s)| s.rejected_at.is_some()).map(|(id,s)| format!("{{\"id\":\"{}\",\"score\":{},\"rank\":\"{}\",\"rejected_at\":{},\"reason\":{}}}", esc(&short_id(id)),s.value,s.rank(),optnum(s.rejected_at),optstr(&s.rejection_reason)).to_string()).collect::<Vec<_>>().join(",");
+        let xray_selected = crate::xray::selected_backend();
+        let xray_running = self
+            .xray
+            .lock()
+            .unwrap()
+            .as_mut()
+            .is_some_and(|c| c.try_wait().ok().flatten().is_none());
+        let metrics = crate::metrics::sample();
+        let cpu = metrics
+            .cpu_percent
+            .map(|v| format!("{v:.1}"))
+            .unwrap_or("null".into());
+        let memory = metrics
+            .memory_bytes
+            .map(|v| v.to_string())
+            .unwrap_or("null".into());
+        let healthy_workers = state.workers[..ACTIVE_WORKERS]
+            .iter()
+            .filter(|w| matches!(w.reliability_state.as_str(), "healthy" | "acceptable"))
+            .count();
+        format!("{{\"workers\":[{workers}],\"bridges\":[{bridges}],\"rejected_bridges\":[{rejected}],\"bridge_count\":{},\"healthy_workers\":{},\"tester_queue\":{},\"active_tests\":{},\"uptime_seconds\":{},\"tester_paused\":{},\"xray_running\":{},\"xray_selected\":{},\"metrics\":{{\"cpu_percent\":{cpu},\"memory_bytes\":{memory}}},\"settings\":{},\"events\":[{}]}}",
+            state.bridges.len(), healthy_workers, state.queue.len(), state.active_tests.len(), now()-state.started, state.tester_paused, xray_running, optstr(&xray_selected), settings_json(&state.settings), state.events.iter().rev().take(8).map(|e|format!("\"{}\"",esc(e))).collect::<Vec<_>>().join(","))
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct HealthEffect {
+    score: Option<MeasurementKind>,
+    latency_ms: Option<u64>,
+    rotate: bool,
+    reason: Option<&'static str>,
+}
+pub fn apply_health_sample(
+    worker: &mut Worker,
+    bootstrap: u8,
+    circuit: bool,
+    latency: Option<u64>,
+    now: u64,
+    settings: &Settings,
+) -> HealthEffect {
+    let mut effect = HealthEffect {
+        latency_ms: latency,
+        ..HealthEffect::default()
+    };
+    if bootstrap < 100 || !circuit {
+        if now.saturating_sub(worker.bootstrap_started_epoch) >= settings.bootstrap_timeout_seconds
+            && !worker.bootstrap_failure_recorded
+        {
+            worker.bootstrap_failure_recorded = true;
+            worker.failures = worker.failures.saturating_add(1);
+            worker.status = "bootstrap-timeout".into();
+            worker.reliability_state = "bootstrap-failed".into();
+            effect.score = Some(MeasurementKind::BootstrapFailure);
+            effect.rotate = true;
+            effect.reason = Some("repeated-bootstrap-failure");
+        } else if !worker.bootstrap_failure_recorded {
+            worker.status = "bootstrapping".into();
+            worker.reliability_state = "bootstrapping".into();
+            effect.score = None;
+        }
+        return effect;
+    }
+    worker.bootstrap = 100;
+    let Some(ms) = latency else {
+        worker.status = "disconnected".into();
+        worker.connection_failures = worker.connection_failures.saturating_add(1);
+        worker.failures = worker.failures.saturating_add(1);
+        if worker.reliability_state == "recovering" {
+            worker.reliability_state = "slow".into();
+            worker.slow_checks = 0;
+            worker.recovery_checks = 0;
+            effect.score = Some(MeasurementKind::RecoveryFailed);
+            effect.rotate = true;
+            effect.reason = Some("recovery-connectivity-failed");
+        } else {
+            worker.reliability_state = "disconnected".into();
+            effect.score = Some(MeasurementKind::ConnectionFailure);
+            effect.rotate = worker.connection_failures >= settings.failure_threshold;
+            effect.reason = Some("connection-failure-threshold");
+        }
+        return effect;
+    };
+    worker.connection_failures = 0;
+    worker.failures = 0;
+    if worker.reliability_state == "recovering" {
+        if ms < settings.excellent_latency_ms {
+            worker.recovery_checks = worker.recovery_checks.saturating_add(1);
+            worker.status = "recovering".into();
+            effect.score = Some(MeasurementKind::Excellent);
+            if worker.recovery_checks >= settings.recovery_success_checks as u8 {
+                worker.reliability_state = "healthy".into();
+                worker.status = "healthy".into();
+                worker.slow_checks = 0;
+                worker.recovery_checks = 0;
+            }
+        } else {
+            worker.reliability_state = "slow".into();
+            worker.status = "recovery-failed".into();
+            worker.slow_checks = 0;
+            worker.recovery_checks = 0;
+            effect.score = Some(MeasurementKind::RecoveryFailed);
+            effect.rotate = true;
+            effect.reason = Some("failed-slow-recovery");
+        }
+        return effect;
+    }
+    if ms > settings.slow_latency_ms {
+        worker.slow_checks = worker.slow_checks.saturating_add(1);
+        worker.status = "slow".into();
+        worker.reliability_state = "slow".into();
+        effect.score = Some(MeasurementKind::Slow);
+        if worker.slow_checks >= settings.slow_checks_threshold as u8 {
+            worker.reliability_state = "recovering".into();
+            worker.status = "recovering".into();
+            worker.recovery_checks = 0;
+        }
+    } else {
+        worker.slow_checks = 0;
+        worker.status = if ms < settings.excellent_latency_ms {
+            "healthy"
+        } else {
+            "acceptable"
+        }
+        .into();
+        worker.reliability_state = worker.status.clone();
+        effect.score = Some(if ms < settings.excellent_latency_ms {
+            MeasurementKind::Excellent
+        } else {
+            MeasurementKind::Acceptable
+        });
+    }
+    effect
+}
+fn initial_assignments(bridges: &[Bridge], scores: &HashMap<String, Score>) -> Vec<Option<String>> {
+    let mut used = HashSet::new();
+    (1..=ACTIVE_WORKERS)
+        .map(|worker_id| {
+            let chosen = bridges
+                .iter()
+                .filter(|b| {
+                    b.enabled
+                        && !scores
+                            .get(&b.safe_id())
+                            .is_some_and(|s| s.rejected_at.is_some())
+                })
+                .filter(|b| !used.contains(&b.safe_id()))
+                .max_by(|a, b| compare_bridges(a, b, scores))
+                .map(Bridge::safe_id);
+            if let Some(id) = &chosen {
+                used.insert(id.clone());
+            }
+            let _ = worker_id;
+            chosen
+        })
+        .collect()
+}
+fn select_bridge(state: &Inner, worker_id: usize, verified_only: bool) -> Option<String> {
+    let current = state
+        .workers
+        .get(worker_id - 1)
+        .and_then(|w| w.bridge_id.as_deref());
+    let used = state
+        .workers
+        .iter()
+        .filter(|w| w.id != worker_id && w.id <= ACTIVE_WORKERS)
+        .filter_map(|w| w.bridge_id.as_deref())
+        .collect::<HashSet<_>>();
+    state
+        .bridges
+        .iter()
+        .filter(|b| {
+            b.enabled
+                && Some(b.safe_id().as_str()) != current
+                && !used.contains(b.safe_id().as_str())
+        })
+        .filter(|b| {
+            let score = state.scores.get(&b.safe_id()).cloned().unwrap_or_default();
+            score.rejected_at.is_none()
+                && score.value >= 40
+                && (!verified_only
+                    || score
+                        .last_tester_result
+                        .is_some_and(MeasurementKind::successful))
+        })
+        .max_by(|a, b| compare_bridges(a, b, &state.scores))
+        .map(Bridge::safe_id)
+}
+fn compare_bridges(a: &Bridge, b: &Bridge, scores: &HashMap<String, Score>) -> std::cmp::Ordering {
+    let sa = scores.get(&a.safe_id()).cloned().unwrap_or_default();
+    let sb = scores.get(&b.safe_id()).cloned().unwrap_or_default();
+    let age_a = now().saturating_sub(sa.last_test_epoch);
+    let age_b = now().saturating_sub(sb.last_test_epoch);
+    sa.rank_score()
+        .total_cmp(&sb.rank_score())
+        .then_with(|| freshness(age_a).cmp(&freshness(age_b)))
+        .then_with(|| b.priority.cmp(&a.priority))
+}
+fn freshness(age: u64) -> i32 {
+    if age == 0 {
+        3
+    } else if age < 3600 {
+        2
+    } else if age < 86400 {
+        1
+    } else {
+        0
+    }
+}
+fn should_reject(state: &Inner, bridge_id: &str, now: u64) -> bool {
+    let settings = &state.settings;
+    if !settings.auto_remove_low_score {
+        return false;
+    }
+    let Some(score) = state.scores.get(bridge_id) else {
+        return false;
+    };
+    if score.tester_tests < settings.auto_remove_min_tests as u64
+        || score.value >= settings.auto_remove_below_score
+    {
+        return false;
+    }
+    let recent = state
+        .scores
+        .values()
+        .flat_map(|s| s.history.iter())
+        .filter(|m| m.tester && now.saturating_sub(m.at) <= 600)
+        .collect::<Vec<_>>();
+    let successes = recent.iter().filter(|m| m.kind.successful()).count();
+    let outages = recent
+        .iter()
+        .filter(|m| {
+            matches!(
+                m.kind,
+                MeasurementKind::BootstrapFailure | MeasurementKind::ConnectionFailure
+            )
+        })
+        .count();
+    if outages >= 6 && successes == 0 {
+        return false;
+    }
+    state
+        .scores
+        .values()
+        .any(|s| s.last_success_epoch > 0 && now.saturating_sub(s.last_success_epoch) <= 3600)
+}
+fn settings_json(s: &Settings) -> String {
+    format!("{{\"health_check_seconds\":{},\"failure_threshold\":{},\"slow_latency_ms\":{},\"excellent_latency_ms\":{},\"slow_checks_threshold\":{},\"recovery_success_checks\":{},\"bootstrap_timeout_seconds\":{},\"auto_remove_low_score\":{},\"auto_remove_min_tests\":{},\"auto_remove_below_score\":{},\"tester_interval_seconds\":{},\"bridge_cooldown_seconds\":{},\"automatic_rotation\":{},\"selection_strategy\":\"{}\"}}", s.health_check_seconds,s.failure_threshold,s.slow_latency_ms,s.excellent_latency_ms,s.slow_checks_threshold,s.recovery_success_checks,s.bootstrap_timeout_seconds,s.auto_remove_low_score,s.auto_remove_min_tests,s.auto_remove_below_score,s.tester_interval_seconds,s.bridge_cooldown_seconds,s.automatic_rotation,esc(&s.selection_strategy))
+}
+fn save_scores(path: &std::path::Path, scores: &HashMap<String, Score>) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    let mut entries = scores
+        .iter()
+        .map(|(id, s)| score_entry(id, s))
+        .collect::<Vec<_>>();
+    entries.sort();
+    let text = format!("{{\"entries\":[\n{}\n]}}\n", entries.join(",\n"));
+    fs::write(&tmp, text)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+    }
+    fs::rename(tmp, path)
+}
+fn score_entry(id: &str, s: &Score) -> String {
+    let history = s
+        .history
+        .iter()
+        .map(|m| {
+            format!(
+                "{}:{}:{}:{}",
+                m.at,
+                m.kind.as_str(),
+                m.latency_ms
+                    .map(|x| x.to_string())
+                    .unwrap_or_else(|| "-".into()),
+                u8::from(m.tester)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(";");
+    format!("{{\"id\":\"{}\",\"value\":{},\"successes\":{},\"connection_failures\":{},\"bootstrap_failures\":{},\"completed_tests\":{},\"tester_tests\":{},\"avg_latency_ms\":{},\"bootstrap_reliability\":{:.4},\"connectivity_reliability\":{:.4},\"last_test_epoch\":{},\"last_tester_result\":{},\"last_success_epoch\":{},\"last_failure_epoch\":{},\"failure_streak\":{},\"rejected_at\":{},\"rejection_reason\":{},\"history\":\"{}\"}}", esc(id),s.value,s.successes,s.connection_failures,s.bootstrap_failures,s.completed_tests,s.tester_tests,optnum(s.avg_latency_ms),s.bootstrap_reliability,s.connectivity_reliability,s.last_test_epoch,optstr(&s.last_tester_result.map(|k|k.as_str().to_string())),s.last_success_epoch,s.last_failure_epoch,s.failure_streak,optnum(s.rejected_at),optstr(&s.rejection_reason),history)
+}
+fn load_scores(path: &std::path::Path) -> HashMap<String, Score> {
+    let Ok(text) = fs::read_to_string(path) else {
+        return HashMap::new();
+    };
+    let mut out = HashMap::new();
+    for line in text.lines() {
+        if let Some(id) = field(line, "id") {
+            let mut score = Score::default();
+            score.value = number(line, "value").min(100) as u8;
+            score.successes = number(line, "successes");
+            score.connection_failures =
+                number(line, "connection_failures").max(number(line, "checks_bad"));
+            score.bootstrap_failures =
+                number(line, "bootstrap_failures").max(number(line, "failures"));
+            score.completed_tests = number(line, "completed_tests");
+            score.tester_tests = number(line, "tester_tests");
+            score.avg_latency_ms = optional_number(line, "avg_latency_ms");
+            score.bootstrap_reliability = float_number(line, "bootstrap_reliability")
+                .unwrap_or(0.5)
+                .clamp(0.0, 1.0);
+            score.connectivity_reliability = float_number(line, "connectivity_reliability")
+                .unwrap_or(0.5)
+                .clamp(0.0, 1.0);
+            score.last_test_epoch = number(line, "last_test_epoch");
+            score.last_tester_result = field(line, "last_tester_result")
+                .and_then(|result| MeasurementKind::parse(&result));
+            score.last_success_epoch = number(line, "last_success_epoch");
+            score.last_failure_epoch = number(line, "last_failure_epoch");
+            score.failure_streak = number(line, "failure_streak").min(u32::MAX as u64) as u32;
+            score.rejected_at = optional_number(line, "rejected_at");
+            score.rejection_reason = field(line, "rejection_reason");
+            if let Some(history) = field(line, "history") {
+                for item in history.split(';').filter(|v| !v.is_empty()) {
+                    let p = item.split(':').collect::<Vec<_>>();
+                    if p.len() != 4 {
+                        continue;
+                    }
+                    let (Ok(at), Some(kind)) = (p[0].parse(), MeasurementKind::parse(p[1])) else {
+                        continue;
+                    };
+                    let latency_ms = if p[2] == "-" { None } else { p[2].parse().ok() };
+                    score.history.push_back(crate::scoring::Measurement {
+                        at,
+                        kind,
+                        latency_ms,
+                        tester: p[3] == "1",
+                    });
+                }
+                while score.history.len() > HISTORY_LIMIT {
+                    score.history.pop_front();
+                }
+            }
+            if score.history.is_empty() && score.value == 60 {
+                score.value = (60i64 + score.successes as i64 * 3
+                    - score.connection_failures as i64 * 8
+                    - score.bootstrap_failures as i64 * 12)
+                    .clamp(0, 100) as u8;
+            }
+            out.insert(id, score);
+        }
+    }
+    out
+}
+fn field(line: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\":\"");
+    let start = line.find(&needle)? + needle.len();
+    let end = line[start..].find('"')? + start;
+    Some(line[start..end].to_string())
+}
+fn number(line: &str, key: &str) -> u64 {
+    let needle = format!("\"{key}\":");
+    let Some(start) = line.find(&needle) else {
+        return 0;
+    };
+    let Some(rest) = line.get(start + needle.len()..) else {
+        return 0;
+    };
+    if rest.starts_with("null") {
+        return 0;
+    }
+    rest.chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect::<String>()
+        .parse()
+        .unwrap_or(0)
+}
+fn optional_number(line: &str, key: &str) -> Option<u64> {
+    let needle = format!("\"{key}\":");
+    let rest = line.get(line.find(&needle)? + needle.len()..)?;
+    if rest.starts_with("null") {
+        None
+    } else {
+        rest.chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect::<String>()
+            .parse()
+            .ok()
+    }
+}
+fn float_number(line: &str, key: &str) -> Option<f64> {
+    let needle = format!("\"{key}\":");
+    let rest = line.get(line.find(&needle)? + needle.len()..)?;
+    rest.chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == '-')
+        .collect::<String>()
+        .parse()
+        .ok()
+}
+fn short_id(id: &str) -> String {
+    let s = id.rsplit(':').next().unwrap_or(id);
+    format!(
+        "{}:{}",
+        id.split(':').next().unwrap_or("bridge"),
+        &s[..8.min(s.len())]
+    )
+}
+fn esc(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', " ")
+}
+fn optstr(s: &Option<String>) -> String {
+    s.as_ref()
+        .map(|x| format!("\"{}\"", esc(x)))
+        .unwrap_or_else(|| "null".into())
+}
+fn optnum<T: ToString>(n: Option<T>) -> String {
+    n.map(|x| x.to_string()).unwrap_or_else(|| "null".into())
+}
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn started_worker(id: usize) -> Worker {
+        let mut w = Worker::new(id);
+        w.bootstrap_started_epoch = 100;
+        w
+    }
+
+    fn sample(w: &mut Worker, latency: Option<u64>, time: u64) -> HealthEffect {
+        apply_health_sample(w, 100, true, latency, time, &Settings::default())
+    }
+
+    #[test]
+    fn three_slow_checks_start_two_check_recovery() {
+        let mut w = started_worker(1);
+        for t in 1..=3 {
+            let _ = sample(&mut w, Some(1501), 100 + t);
+        }
+        assert_eq!(w.reliability_state, "recovering");
+        assert_eq!(w.slow_checks, 3);
+        let _ = sample(&mut w, Some(999), 104);
+        assert_eq!(w.recovery_checks, 1);
+        assert_eq!(w.reliability_state, "recovering");
+        let _ = sample(&mut w, Some(999), 105);
+        assert_eq!(w.reliability_state, "healthy");
+        assert_eq!(w.recovery_checks, 0);
+    }
+
+    #[test]
+    fn failed_recovery_rotates_and_three_connection_failures_rotate() {
+        let mut slow = started_worker(1);
+        for t in 1..=3 {
+            let _ = sample(&mut slow, Some(1700), 100 + t);
+        }
+        let effect = sample(&mut slow, Some(1000), 104);
+        assert!(effect.rotate);
+        assert_eq!(effect.score, Some(MeasurementKind::RecoveryFailed));
+        assert_eq!(effect.score.unwrap().delta(), -10);
+
+        let mut disconnected = started_worker(2);
+        assert!(!sample(&mut disconnected, None, 101).rotate);
+        assert!(!sample(&mut disconnected, None, 102).rotate);
+        let third = sample(&mut disconnected, None, 103);
+        assert!(third.rotate);
+        assert_eq!(disconnected.connection_failures, 3);
+    }
+
+    #[test]
+    fn bootstrap_wait_is_not_failure_and_timeout_records_once() {
+        let mut w = started_worker(1);
+        let pending = apply_health_sample(&mut w, 35, false, None, 110, &Settings::default());
+        assert_eq!(pending.score, None);
+        let timeout = apply_health_sample(&mut w, 35, false, None, 401, &Settings::default());
+        assert_eq!(timeout.score, Some(MeasurementKind::BootstrapFailure));
+        let repeated = apply_health_sample(&mut w, 35, false, None, 402, &Settings::default());
+        assert_eq!(repeated.score, None);
+        assert_eq!(w.failures, 1);
+    }
+
+    #[test]
+    fn both_testers_claim_distinct_candidates_and_ports() {
+        let root = std::env::temp_dir().join(format!("chetor-queue-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("config")).unwrap();
+        fs::write(
+            root.join("config/bridges.txt"),
+            (0..4)
+                .map(|n| format!("obfs4 relay{n}.example:443 cert=fixture{n} iat-mode=0\n"))
+                .collect::<String>(),
+        )
+        .unwrap();
+        let m = Manager::load(root.clone()).unwrap();
+        let first = m.claim_test(5).unwrap();
+        let second = m.claim_test(6).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(Worker::new(5).port, 19064);
+        assert_eq!(Worker::new(6).port, 19065);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn bridge_import_counts_canonical_duplicates_and_persists_scores() {
+        let root = std::env::temp_dir().join(format!("chetor-import-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("config")).unwrap();
+        fs::write(
+            root.join("config/bridges.txt"),
+            (0..4)
+                .map(|n| format!("obfs4 relay{n}.example:443 cert=fixture{n} iat-mode=0\n"))
+                .collect::<String>(),
+        )
+        .unwrap();
+        let m = Manager::load(root.clone()).unwrap();
+        let counts = m.add_bridges("obfs4 relay4.example:443 cert=fixture4 iat-mode=0\nBridge obfs4 RELAY4.example:443 iat-mode=0 cert=fixture4\nsnowflake example:443\nobfs4 broken cert=x").unwrap();
+        assert_eq!(
+            counts,
+            ImportCounts {
+                added: 1,
+                duplicate: 1,
+                rejected: 1,
+                invalid: 1
+            }
+        );
+        let id = Bridge::parse("obfs4 relay4.example:443 cert=fixture4 iat-mode=0")
+            .unwrap()
+            .safe_id();
+        {
+            let mut state = m.inner.lock().unwrap();
+            let score = state.scores.get_mut(&id).unwrap();
+            score.record(MeasurementKind::Excellent, Some(500), 1234, true);
+            save_scores(&root.join("data/bridge-scores.json"), &state.scores).unwrap();
+        }
+        let loaded = load_scores(&root.join("data/bridge-scores.json"));
+        assert_eq!(loaded[&id].value, 63);
+        assert_eq!(loaded[&id].history.len(), 1);
+        assert_eq!(
+            loaded[&id].last_tester_result,
+            Some(MeasurementKind::Excellent)
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn quarantine_requires_independent_failures_and_recent_pool_success() {
+        let mut state = Inner {
+            bridges: Vec::new(),
+            scores: HashMap::new(),
+            workers: (1..=6).map(Worker::new).collect(),
+            queue: VecDeque::new(),
+            active_tests: HashSet::new(),
+            tester_paused: false,
+            settings: Settings::default(),
+            events: Vec::new(),
+            started: 1,
+        };
+        let id = "obfs4:failed".to_string();
+        let mut poor = Score::default();
+        for n in 1..=5 {
+            poor.record(MeasurementKind::BootstrapFailure, None, n, true);
+        }
+        poor.value = 0;
+        state.scores.insert(id.clone(), poor);
+        let mut pool = Score::default();
+        pool.record(MeasurementKind::Excellent, Some(700), 300, true);
+        state.scores.insert("obfs4:good".into(), pool);
+        assert!(should_reject(&state, &id, 1000));
+
+        for n in 1000..1006 {
+            state.scores.get_mut("obfs4:good").unwrap().record(
+                MeasurementKind::ConnectionFailure,
+                None,
+                n,
+                true,
+            );
+        }
+        assert!(!should_reject(&state, &id, 1006));
+    }
+
+    #[test]
+    fn sufficiently_tested_f_rank_is_quarantined_with_healthy_pool_evidence() {
+        let mut state = Inner {
+            bridges: Vec::new(),
+            scores: HashMap::new(),
+            workers: (1..=6).map(Worker::new).collect(),
+            queue: VecDeque::new(),
+            active_tests: HashSet::new(),
+            tester_paused: false,
+            settings: Settings::default(),
+            events: Vec::new(),
+            started: 1,
+        };
+        let id = "webtunnel:poor".to_string();
+        let mut poor = Score::default();
+        for n in 1..=10 {
+            poor.record(MeasurementKind::Slow, Some(2500), n, true);
+        }
+        state.scores.insert(id.clone(), poor);
+        let mut pool = Score::default();
+        pool.record(MeasurementKind::Excellent, Some(700), 990, true);
+        state.scores.insert("obfs4:good".into(), pool);
+        assert_eq!(state.scores[&id].rank(), "F");
+        assert!(should_reject(&state, &id, 1000));
+    }
+
+    #[test]
+    fn selection_prefers_recently_verified_and_avoids_duplicate_assignments() {
+        let bridges = (0..5)
+            .map(|n| {
+                Bridge::parse(&format!(
+                    "obfs4 relay{n}.example:443 cert=fixture{n} iat-mode=0"
+                ))
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let mut scores = HashMap::new();
+        for (index, b) in bridges.iter().enumerate() {
+            let mut score = Score::default();
+            score.record(
+                MeasurementKind::Excellent,
+                Some(400 + index as u64),
+                if index == 0 { now() } else { now() - 7200 },
+                true,
+            );
+            scores.insert(b.safe_id(), score);
+        }
+        let mut workers = (1..=6).map(Worker::new).collect::<Vec<_>>();
+        workers[1].bridge_id = Some(bridges[1].safe_id());
+        workers[2].bridge_id = Some(bridges[2].safe_id());
+        workers[3].bridge_id = Some(bridges[3].safe_id());
+        let state = Inner {
+            bridges,
+            scores,
+            workers,
+            queue: VecDeque::new(),
+            active_tests: HashSet::new(),
+            tester_paused: false,
+            settings: Settings::default(),
+            events: Vec::new(),
+            started: now(),
+        };
+        assert_eq!(
+            select_bridge(&state, 1, true).as_deref(),
+            Some(state.bridges[0].safe_id().as_str())
+        );
+    }
+}

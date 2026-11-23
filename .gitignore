@@ -1,0 +1,73 @@
+/data/private/
+/data/
+/target/
+/.adaptive-target/
+/.adaptive-tmp/
+/config/bridges.txt
+/config/xray.json
+/config/chetor.toml
+/config/admin.token
+/config/dev-0.2.0/
+/config/production-0.2.0/
+/config/development/*
+/config/production/*
+
+# CHETOR private runtime and deployment data
+/backups/
+/config/production/
+/config/development/
+/config/production-*/
+/config/dev-*/
+/config/frozen-*/
+**/admin.token
+**/*.key
+**/*.p12
+**/*.pfx
+**/*.csr
+**/tls.crt
+**/ca.crt
+**/.env
+**/.env.*
+!**/.env.example
+
+# Local shell history and temporary files
+/.bash_history
+/*.swp
+/*.swo
+/*~
+/*.log
+
+# All runtime configuration is private
+/config/
+
+# Precompiled dependencies pending provenance review
+/vendor/
+
+# Accidental command-output artifacts
+/pect chetor --format 
+
+# Local editor and development artifacts
+/.vscode/
+/.idea/
+/.direnv/
+/.cache/
+
+# Documentation pending public review
+/docs/
+
+# Build and release artifacts
+/dist/
+/release/
+/*.tar
+/*.tar.gz
+/*.zip
+
+# Private environment and local artifacts
+/.bash_history
+/.env
+/.env.*
+/*.pem
+/*.log
+
+# Isolated local development runtime
+/dev/

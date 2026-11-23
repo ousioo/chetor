@@ -1,0 +1,231 @@
+use crate::bridge::Bridge;
+use std::{
+    fs, io,
+    net::{TcpStream, ToSocketAddrs},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    time::{Duration, Instant},
+};
+
+#[derive(Clone, Debug)]
+pub struct Worker {
+    pub id: usize,
+    pub port: u16,
+    pub bridge_id: Option<String>,
+    pub bridge_type: Option<String>,
+    pub status: String,
+    pub bootstrap: u8,
+    pub last_progress_epoch: u64,
+    pub bootstrap_started_epoch: u64,
+    pub latency_ms: Option<u64>,
+    pub failures: u32,
+    pub last_check: u64,
+    pub rotations: u64,
+    pub last_rotation_epoch: u64,
+    pub stage: String,
+    pub reliability_state: String,
+    pub slow_checks: u8,
+    pub recovery_checks: u8,
+    pub connection_failures: u32,
+    pub bootstrap_failure_recorded: bool,
+    pub rotation_reason: Option<String>,
+}
+impl Worker {
+    pub fn new(id: usize) -> Self {
+        Self {
+            id,
+            port: 19059 + id as u16,
+            bridge_id: None,
+            bridge_type: None,
+            status: if id >= 5 { "tester idle" } else { "starting" }.into(),
+            bootstrap: 0,
+            last_progress_epoch: 0,
+            bootstrap_started_epoch: 0,
+            latency_ms: None,
+            failures: 0,
+            last_check: 0,
+            rotations: 0,
+            last_rotation_epoch: 0,
+            stage: if id >= 5 { "idle" } else { "" }.into(),
+            reliability_state: if id >= 5 {
+                "tester-idle"
+            } else {
+                "bootstrapping"
+            }
+            .into(),
+            slow_checks: 0,
+            recovery_checks: 0,
+            connection_failures: 0,
+            bootstrap_failure_recorded: false,
+            rotation_reason: None,
+        }
+    }
+}
+
+pub fn write_config(
+    root: &Path,
+    id: usize,
+    port: u16,
+    control: u16,
+    bridge: &Bridge,
+) -> io::Result<PathBuf> {
+    let dir = root.join(format!("data/instances/tor{id}"));
+    fs::create_dir_all(&dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+    }
+    let state = dir.join("state");
+    fs::create_dir_all(&state)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o700))?;
+    }
+    let config = format!("ClientOnly 1\nUseBridges 1\nSocksPort 127.0.0.1:{port}\nControlPort 127.0.0.1:{control}\nCookieAuthentication 1\nCookieAuthFile {}/control_auth_cookie\nDataDirectory {}\nClientTransportPlugin obfs4,webtunnel exec /usr/bin/lyrebird\nLog notice file {}/tor.log\n{}\n", state.display(), state.display(), dir.display(), bridge.line);
+    let path = dir.join("torrc");
+    fs::write(&path, config)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn six_worker_configs_have_unique_private_state_control_cookie_and_logs() {
+        let root = std::env::temp_dir().join(format!("chetor-tor-config-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let bridge = Bridge::parse("obfs4 relay.example:443 cert=fixture iat-mode=0").unwrap();
+        let mut controls = Vec::new();
+        let mut cookies = Vec::new();
+        let mut logs = Vec::new();
+        for id in 1..=6 {
+            let path =
+                write_config(&root, id, 19059 + id as u16, 19159 + id as u16, &bridge).unwrap();
+            let config = fs::read_to_string(&path).unwrap();
+            assert!(config.contains(&format!("SocksPort 127.0.0.1:{}", 19059 + id as u16)));
+            assert!(config.contains(&format!("ControlPort 127.0.0.1:{}", 19159 + id as u16)));
+            assert!(config.contains(&format!(
+                "CookieAuthFile {}/data/instances/tor{id}/state/control_auth_cookie",
+                root.display()
+            )));
+            assert!(config.contains(&format!(
+                "Log notice file {}/data/instances/tor{id}/tor.log",
+                root.display()
+            )));
+            controls.push(19159 + id as u16);
+            cookies.push(root.join(format!("data/instances/tor{id}/state/control_auth_cookie")));
+            logs.push(root.join(format!("data/instances/tor{id}/tor.log")));
+        }
+        controls.sort_unstable();
+        cookies.sort();
+        logs.sort();
+        controls.dedup();
+        cookies.dedup();
+        logs.dedup();
+        assert_eq!(controls.len(), 6);
+        assert_eq!(cookies.len(), 6);
+        assert_eq!(logs.len(), 6);
+        let _ = fs::remove_dir_all(root);
+    }
+}
+pub fn spawn(root: &Path, id: usize, port: u16, bridge: &Bridge) -> io::Result<Child> {
+    let control = 19160 + (id - 1) as u16;
+    let cfg = write_config(root, id, port, control, bridge)?;
+    Command::new("tor")
+        .arg("-f")
+        .arg(cfg)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+}
+#[derive(Clone, Debug, Default)]
+pub struct ProbeSummary {
+    pub latency_samples_ms: Vec<u64>,
+    pub failures: u32,
+}
+impl ProbeSummary {
+    pub fn connected(&self, required: usize) -> bool {
+        self.latency_samples_ms.len() >= required
+    }
+    pub fn representative_latency_ms(&self) -> Option<u64> {
+        if self.latency_samples_ms.is_empty() {
+            return None;
+        }
+        let mut values = self.latency_samples_ms.clone();
+        values.sort_unstable();
+        Some(values[values.len() / 2])
+    }
+}
+pub fn probe_many(port: u16, count: usize, timeout: Duration) -> ProbeSummary {
+    let mut summary = ProbeSummary::default();
+    for _ in 0..count {
+        let start = Instant::now();
+        let out = Command::new("curl")
+            .args([
+                "-q",
+                "-fsS",
+                "--max-time",
+                &timeout.as_secs().to_string(),
+                "--proxy",
+                &format!("socks5h://127.0.0.1:{port}"),
+                "--noproxy",
+                "",
+                "https://check.torproject.org/api/ip",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output();
+        match out {
+            Ok(out)
+                if out.status.success()
+                    && String::from_utf8_lossy(&out.stdout).contains("\"IsTor\":true") =>
+            {
+                summary
+                    .latency_samples_ms
+                    .push(start.elapsed().as_millis() as u64);
+            }
+            _ => summary.failures = summary.failures.saturating_add(1),
+        }
+    }
+    summary
+}
+pub fn control_status(root: &Path, id: usize) -> (u8, bool) {
+    let port = 19159 + id as u16;
+    let cookie = root.join(format!("data/instances/tor{id}/state/control_auth_cookie"));
+    let Ok(raw) = fs::read(cookie) else {
+        return (0, false);
+    };
+    let hex = raw.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let addr = format!("127.0.0.1:{port}");
+    let Ok(mut s) = addr
+        .to_socket_addrs()
+        .ok()
+        .and_then(|mut a| a.next())
+        .map(|a| TcpStream::connect_timeout(&a, Duration::from_millis(300)))
+        .unwrap_or_else(|| Err(io::ErrorKind::NotConnected.into()))
+    else {
+        return (0, false);
+    };
+    let _ = s.set_read_timeout(Some(Duration::from_secs(1)));
+    let _ = s.set_write_timeout(Some(Duration::from_secs(1)));
+    use std::io::{Read, Write};
+    let _ = write!(s, "AUTHENTICATE {hex}\r\nGETINFO status/bootstrap-phase status/circuit-established\r\nQUIT\r\n");
+    let mut b = String::new();
+    let _ = s.read_to_string(&mut b);
+    let pct = b
+        .split("PROGRESS=")
+        .nth(1)
+        .and_then(|x| x.split_whitespace().next())
+        .and_then(|x| x.parse().ok())
+        .unwrap_or(0);
+    let circuit = b.contains("status/circuit-established=1") || b.contains("circuit-established=1");
+    (pct, circuit)
+}

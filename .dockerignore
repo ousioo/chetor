@@ -1,0 +1,40 @@
+# Git and build artifacts
+.git
+target
+.adaptive-target
+.adaptive-tmp
+dist
+release
+
+# Private CHETOR state
+config
+data
+backups
+
+# Local history and development artifacts
+.bash_history
+.vscode
+.idea
+.direnv
+.cache
+
+# Secrets and local environment
+**/.env
+**/.env.*
+**/*.key
+**/*.pem
+**/*.p12
+**/*.pfx
+**/admin.token
+
+# Temporary files
+**/*.swp
+**/*.swo
+**/*~
+**/*.log
+
+# Documentation is not required inside the image
+docs
+
+# Development runtime
+dev
