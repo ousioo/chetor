@@ -44,7 +44,7 @@
 /vendor/
 
 # Accidental command-output artifacts
-/pect chetor --format 
+/pect chetor --format
 
 # Local editor and development artifacts
 /.vscode/
