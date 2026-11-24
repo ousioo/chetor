@@ -5,6 +5,12 @@ use std::{
     sync::Arc,
     thread,
 };
+
+const BRIDGE_SELECTION_JS: &str = include_str!("../web/bridge-selection.js");
+const UI_UTILS_JS: &str = include_str!("../web/ui-utils.js");
+const APP_JS: &str = include_str!("../web/app.js");
+const APP_CSS: &str = include_str!("../web/app.css");
+const HTML: &str = include_str!("../web/index.html");
 pub fn cli_request(
     method: &str,
     path: &str,
@@ -32,18 +38,55 @@ fn cli_request_bytes(method: &str, path: &str, body: &str, token: &str) -> Strin
 
 pub fn serve(m: Arc<Manager>, addr: &str) -> std::io::Result<()> {
     let l = TcpListener::bind(addr)?;
+    let authentication_required = authentication_required(
+        &std::env::var("CHETOR_MANAGEMENT_AUTH_REQUIRED").unwrap_or_default(),
+        &std::env::var("CHETOR_ENV").unwrap_or_default(),
+        &std::env::var("CHETOR_DEV_CONTAINER_AUTHLESS").unwrap_or_default(),
+        addr,
+    );
+    if !authentication_required
+        && !development_bind_allowed(
+            addr,
+            &std::env::var("CHETOR_DEV_CONTAINER_AUTHLESS").unwrap_or_default(),
+        )
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "token-free management requires an approved development bind",
+        ));
+    }
     eprintln!("CHETOR management listening at {addr}");
     for c in l.incoming() {
         if let Ok(s) = c {
             let x = Arc::clone(&m);
             thread::spawn(move || {
-                let _ = handle(s, x);
+                let _ = handle_with_options(s, x, authentication_required);
             });
         }
     }
     Ok(())
 }
-fn handle(mut stream: TcpStream, m: Arc<Manager>) -> std::io::Result<()> {
+fn authentication_required(
+    option: &str,
+    environment: &str,
+    container_opt_in: &str,
+    addr: &str,
+) -> bool {
+    if !option.eq_ignore_ascii_case("false") || !environment.eq_ignore_ascii_case("development") {
+        return true;
+    }
+    !development_bind_allowed(addr, container_opt_in)
+}
+fn development_bind_allowed(addr: &str, container_opt_in: &str) -> bool {
+    addr.parse::<std::net::SocketAddr>()
+        .is_ok_and(|socket| socket.ip().is_loopback())
+        || (container_opt_in.eq_ignore_ascii_case("true") && addr == "0.0.0.0:28780")
+}
+fn handle_with_options(
+    mut stream: TcpStream,
+    m: Arc<Manager>,
+    authentication_required: bool,
+) -> std::io::Result<()> {
     stream.set_read_timeout(Some(std::time::Duration::from_secs(10)))?;
     let mut data = vec![0; 65536];
     let mut n = 0usize;
@@ -95,9 +138,107 @@ fn handle(mut stream: TcpStream, m: Arc<Manager>) -> std::io::Result<()> {
     let method = first.next().unwrap_or("GET");
     let path = first.next().unwrap_or("/");
     let body = req.get(end + 4..).unwrap_or("");
-    let (status, ctype, out) = route(method, path, head, body, &m);
+    if !authentication_required && !development_request_allowed(method, path, head) {
+        return respond(
+            &mut stream,
+            403,
+            "application/json",
+            "{\"error\":\"cross-origin request rejected\"}",
+        );
+    }
+    if method == "GET" && path == "/api/events" {
+        if !stream_authorized(head, &m, authentication_required) {
+            return respond(
+                &mut stream,
+                401,
+                "application/json",
+                "{\"error\":\"unauthorized\"}",
+            );
+        }
+        return stream_events(stream, &m);
+    }
+    let (status, ctype, out) =
+        route_with_options(method, path, head, body, &m, authentication_required);
     respond(&mut stream, status, ctype, &out)
 }
+fn stream_authorized(head: &str, m: &Manager, authentication_required: bool) -> bool {
+    !authentication_required || authorization_token(head).is_some_and(|token| token == m.token())
+}
+fn development_request_allowed(method: &str, path: &str, head: &str) -> bool {
+    let host = header_values(head, "host");
+    if host.len() != 1 || !matches!(host[0].as_str(), "127.0.0.1:28782" | "localhost:28782") {
+        return false;
+    }
+    let origins = header_values(head, "origin");
+    if origins.len() > 1 {
+        return false;
+    }
+    if let Some(origin) = origins.first() {
+        let expected = format!("http://{}", host[0]);
+        if origin != &expected {
+            return false;
+        }
+    }
+    let fetch_site = header_values(head, "sec-fetch-site");
+    if fetch_site.len() > 1 {
+        return false;
+    }
+    let is_api = path.starts_with("/api/");
+    let state_changing = method != "GET" && method != "HEAD";
+    if state_changing {
+        return origins.len() == 1 && fetch_site.first().is_some_and(|site| site == "same-origin");
+    }
+    if is_api {
+        return fetch_site.first().is_some_and(|site| site == "same-origin");
+    }
+    fetch_site
+        .first()
+        .is_none_or(|site| site == "none" || site == "same-origin")
+}
+fn header_values(head: &str, wanted: &str) -> Vec<String> {
+    head.lines()
+        .skip(1)
+        .filter_map(|line| {
+            let (name, value) = line.trim().split_once(':')?;
+            name.trim()
+                .eq_ignore_ascii_case(wanted)
+                .then(|| value.trim().to_owned())
+        })
+        .collect()
+}
+fn snapshot(m: &Manager) -> (u64, String) {
+    loop {
+        let before = m.revision();
+        let body = m.status_json();
+        let after = m.revision();
+        if before == after {
+            return (after, body);
+        }
+    }
+}
+fn write_sse<W: Write>(writer: &mut W, event: &str, id: &str, data: &str) -> std::io::Result<()> {
+    write!(writer, "id: {id}\nevent: {event}\ndata: {data}\n\n")?;
+    writer.flush()
+}
+fn stream_events(mut stream: TcpStream, m: &Manager) -> std::io::Result<()> {
+    stream.set_write_timeout(Some(std::time::Duration::from_secs(10)))?;
+    stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache, no-store\r\nConnection: keep-alive\r\nX-Accel-Buffering: no\r\n\r\n")?;
+    let (mut revision, body) = snapshot(m);
+    let mut id = format!("{}:{revision}", m.stream_id());
+    write_sse(&mut stream, "sync", &id, &body)?;
+    loop {
+        let next = m.wait_for_update(revision, std::time::Duration::from_secs(15));
+        if next > revision {
+            let (actual, body) = snapshot(m);
+            revision = actual;
+            id = format!("{}:{revision}", m.stream_id());
+            write_sse(&mut stream, "state", &id, &body)?;
+        } else {
+            write_sse(&mut stream, "heartbeat", &id, "{}")?;
+        }
+    }
+}
+#[cfg(test)]
 fn route(
     method: &str,
     path: &str,
@@ -105,9 +246,42 @@ fn route(
     body: &str,
     m: &Arc<Manager>,
 ) -> (u16, &'static str, String) {
-    let authorized = authorization_token(head).is_some_and(|token| token == m.token());
+    route_with_options(method, path, head, body, m, true)
+}
+fn route_with_options(
+    method: &str,
+    path: &str,
+    head: &str,
+    body: &str,
+    m: &Arc<Manager>,
+    authentication_required: bool,
+) -> (u16, &'static str, String) {
+    let authorized = !authentication_required
+        || authorization_token(head).is_some_and(|token| token == m.token());
     if method == "GET" && path == "/" {
-        return (200, "text/html; charset=utf-8", HTML.to_string());
+        let html = HTML.replace(
+            "__CHETOR_AUTH_REQUIRED__",
+            if authentication_required {
+                "true"
+            } else {
+                "false"
+            },
+        );
+        return (200, "text/html; charset=utf-8", html);
+    }
+    if method == "GET" {
+        let asset = match path {
+            "/assets/app.css" => Some(("text/css; charset=utf-8", APP_CSS)),
+            "/assets/app.js" => Some(("text/javascript; charset=utf-8", APP_JS)),
+            "/assets/bridge-selection.js" => {
+                Some(("text/javascript; charset=utf-8", BRIDGE_SELECTION_JS))
+            }
+            "/assets/ui-utils.js" => Some(("text/javascript; charset=utf-8", UI_UTILS_JS)),
+            _ => None,
+        };
+        if let Some((content_type, body)) = asset {
+            return (200, content_type, body.to_string());
+        }
     }
     if method == "POST" && path == "/api/login" {
         return if body.trim() == m.token() {
@@ -129,6 +303,14 @@ fn route(
     }
     match (method, path) {
         ("GET", "/api/status") => (200, "application/json", m.status_json()),
+        ("POST", "/api/initialize") => match m.initialize_pool() {
+            Ok(()) => (202, "application/json", "{\"initialized\":true}".into()),
+            Err(_) => (
+                409,
+                "application/json",
+                "{\"error\":\"four eligible bridges required\"}".into(),
+            ),
+        },
         ("POST", "/api/refresh") => {
             let id = if body.trim().is_empty() {
                 None
@@ -200,6 +382,16 @@ fn route(
                 "{\"error\":\"bridge cannot be removed or identifier invalid\"}".into(),
             ),
         },
+        ("POST", "/api/remove-confirmed") => {
+            match m.remove_bridge_with_confirmation(body.trim(), true) {
+                Ok(()) => (200, "application/json", "{\"ok\":true}".into()),
+                Err(_) => (
+                    409,
+                    "application/json",
+                    "{\"error\":\"bridge cannot be removed or identifier invalid\"}".into(),
+                ),
+            }
+        }
         ("POST", "/api/recover") => match m.recover_bridge(body) {
             Ok(()) => (200, "application/json", "{\"ok\":true}".into()),
             Err(_) => (
@@ -252,57 +444,11 @@ fn authorization_token<'a>(head: &'a str) -> Option<&'a str> {
 fn respond(s: &mut TcpStream, status: u16, ctype: &str, body: &str) -> std::io::Result<()> {
     write!(s,"HTTP/1.1 {status} {}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{body}",if status==200{"OK"}else if status==202{"Accepted"}else if status==401{"Unauthorized"}else if status==409{"Conflict"}else if status==400{"Bad Request"}else if status==413{"Payload Too Large"}else{"Not Found"},body.len())
 }
-const HTML: &str = r##"<!doctype html>
-<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>CHETOR</title>
-<style>
-:root{color-scheme:dark;font:15px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif;background:#0b1217;color:#e4edf0;--panel:#121e24;--panel-raised:#17262d;--line:#2a3c44;--muted:#adbec4;--accent:#64e0c0;--accent-ink:#06231d;--danger:#ff9b88;--focus:#f4c96b}*{box-sizing:border-box}body{max-width:1480px;margin:0 auto;padding:clamp(16px,3vw,36px)}h1,h2,h3,p{margin-top:0}h1{font-size:clamp(1.5rem,3vw,2rem);line-height:1.15;margin:0;color:#f2f7f8}h2{font-size:1.2rem;margin:0 0 14px}h3{font-size:1rem;margin:24px 0 8px}.eyebrow{color:var(--accent);font-size:.72rem;font-weight:750;letter-spacing:.13em;text-transform:uppercase;margin:0 0 5px}.topbar{display:flex;justify-content:space-between;align-items:center;gap:20px;padding-bottom:22px;border-bottom:1px solid var(--line);margin-bottom:22px}.top-actions,.button-row{display:flex;flex-wrap:wrap;align-items:center;gap:8px}.top-actions{justify-content:flex-end}.primary,button,select{font:inherit;border:1px solid var(--line);border-radius:8px;min-height:42px;padding:9px 13px;background:var(--panel-raised);color:#e4edf0}button{cursor:pointer;transition:background-color .15s,border-color .15s,color .15s}button:hover:not(:disabled){border-color:#68828b;background:#20343c}button:disabled{opacity:.55;cursor:wait}.primary{background:var(--accent);border-color:var(--accent);color:var(--accent-ink);font-weight:750}.primary:hover:not(:disabled){background:#8cebd4;border-color:#8cebd4;color:var(--accent-ink)}.danger{color:var(--danger)}button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-visible,summary:focus-visible{outline:3px solid var(--focus);outline-offset:2px}#summary{background:#12261f;border:1px solid #285546;color:#c9f5e8;border-radius:10px;padding:14px 16px;margin:0 0 24px;font-variant-numeric:tabular-nums}.section{margin:0 0 30px}.worker-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}.card{min-width:0;background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:16px}.card strong{font-size:1rem}.card p{margin:10px 0}.card small{display:block;color:var(--muted);line-height:1.7}.state{display:inline-flex;align-items:center;gap:7px;font-weight:700}.state:before{content:"";width:8px;height:8px;border-radius:50%;background:currentColor}.ok{color:var(--accent)}.bad{color:var(--danger)}progress{display:block;width:100%;height:8px;margin:8px 0 12px;border:0;border-radius:99px;overflow:hidden;background:#26383f;accent-color:var(--accent)}progress::-webkit-progress-bar{background:#26383f;border-radius:99px}progress::-webkit-progress-value{background:var(--accent);border-radius:99px}progress::-moz-progress-bar{background:var(--accent);border-radius:99px}.scroll{overflow:auto;border:1px solid var(--line);border-radius:10px;background:var(--panel)}table{width:100%;min-width:1080px;border-collapse:collapse;font-size:.88rem}th,td{text-align:left;vertical-align:top;padding:11px 10px;border-bottom:1px solid var(--line)}th{position:sticky;top:0;background:#17262d;color:#c5d6db;font-size:.75rem;letter-spacing:.04em;text-transform:uppercase;white-space:nowrap}tr:last-child td{border-bottom:0}tbody tr:hover{background:#17252b}td small{color:var(--muted)}input,textarea{width:100%;min-height:42px;border:1px solid #40545d;border-radius:7px;background:#0c161b;color:#eef5f6;padding:10px;font:inherit}textarea{min-height:120px;resize:vertical}.form-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px 16px}.form-grid label{display:grid;gap:5px;color:#c7d5d9;font-size:.88rem}.inline-label{display:flex!important;align-items:center;gap:9px}.inline-label input{width:20px;min-height:20px;accent-color:var(--accent)}.section-tools h2{margin:0}.section-tools{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:12px}.section-tools label{display:flex;align-items:center;gap:8px;color:var(--muted)}.section-tools select{min-width:180px}#login{max-width:430px;margin:12vh auto;background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:clamp(22px,4vw,34px);box-shadow:0 18px 55px #0005}#login h1{margin-bottom:10px}#login p{color:var(--muted)}#login input[type=password]{margin:7px 0 12px}#login form button{width:100%}#login-error,#action-message{min-height:1.5em;color:var(--danger)}#action-message{margin:0 0 14px}[hidden]{display:none!important}details{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:16px}.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}.worker-head{display:flex;justify-content:space-between;align-items:flex-start;gap:10px}.worker-kind{color:var(--muted);font-size:.75rem;font-weight:700;text-transform:uppercase;letter-spacing:.06em}.worker-tag{border:1px solid var(--line);border-radius:99px;padding:3px 8px;color:var(--muted);font-size:.72rem;white-space:nowrap}.worker-stats{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px 12px;margin:12px 0}.worker-stats div{min-width:0}.worker-stats dt{color:var(--muted);font-size:.72rem;text-transform:uppercase;letter-spacing:.05em}.worker-stats dd{margin:2px 0 0;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}.progress-label{display:flex;justify-content:space-between;color:var(--muted);font-size:.8rem}.status-detail{border-top:1px solid var(--line);padding-top:10px;margin-top:10px!important}summary{cursor:pointer;font-weight:700}#rejected ul{padding-left:20px;color:var(--muted)}#import-result{color:var(--accent);margin-left:8px}.muted{color:var(--muted)}.toolbar-note{font-size:.82rem;color:var(--muted);margin:8px 0 0}
-@media(max-width:900px){.worker-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
-@media(max-width:620px){body{padding:14px}.topbar{align-items:flex-start;flex-direction:column}.top-actions{justify-content:flex-start;width:100%}.top-actions button{flex:1 1 42%}.worker-grid,.form-grid{grid-template-columns:1fr}.card{padding:14px}.section-tools{align-items:flex-start}.section-tools label{width:100%;justify-content:space-between}.section-tools select{flex:1;min-width:0}.scroll{margin-inline:-2px}td,th{padding:9px 8px}.button-row button{flex:1 1 auto}}
-@media(prefers-reduced-motion:reduce){*,*:before,*:after{scroll-behavior:auto!important;transition:none!important}}
-</style>
-<section id="login" aria-labelledby="login-title"><p class="eyebrow">Private network control</p><h1 id="login-title">CHETOR sign in</h1><p>Enter the management token to view worker and bridge status.</p><form id="login-form"><label for="token">Management token</label><input id="token" type="password" autocomplete="current-password" required><button class="primary" type="submit">Sign in</button></form><p id="login-error" role="alert" aria-live="assertive"></p></section>
-<main id="app" hidden>
-<header class="topbar"><div><p class="eyebrow">Tor network operations</p><h1>CHETOR pool</h1></div><div class="top-actions"><button onclick="load()">Refresh status</button><button class="primary" onclick="post('/api/refresh','')">Refresh connections</button><button onclick="post('/api/test-all','')">Retest bridges</button><button onclick="logout()">Log out</button></div></header>
-<p id="action-message" role="status" aria-live="polite"></p><p id="summary" aria-live="polite">Loading pool status…</p>
-<section class="section" aria-labelledby="workers-heading"><h2 id="workers-heading">Worker pool <span class="muted">· 4 serving, 2 testing</span></h2><div id="workers" class="worker-grid"></div></section>
-<section class="section" aria-labelledby="bridges-heading"><div class="section-tools"><h2 id="bridges-heading">Bridge inventory</h2><label for="sort">Sort bridges <select id="sort" onchange="renderBridges()"><option value="rank">Rank / score</option><option value="latency">Latency</option><option value="reliability">Reliability</option><option value="last_test">Last tested</option></select></label></div>
-<div class="scroll" role="region" aria-label="Bridge inventory table" tabindex="0"><table><thead><tr><th scope="col">Select</th><th scope="col">Identifier</th><th scope="col">Endpoint</th><th scope="col">Transport</th><th scope="col">Rank</th><th scope="col">Latency history</th><th scope="col">Success / failures</th><th scope="col">Reliability</th><th scope="col">Last tested</th><th scope="col">Result</th><th scope="col">Assigned</th><th scope="col"><span class="muted">Actions</span></th></tr></thead><tbody id="bridges"></tbody></table></div>
-<div class="button-row" style="margin-top:12px"><button onclick="testSelected()">Test selected</button><button class="danger" onclick="removeSelected()">Remove selected</button></div></section>
-<section class="section card" aria-labelledby="add-heading"><h2 id="add-heading">Add bridges</h2><p class="muted">Paste one or more obfs4 or WebTunnel lines. New bridges enter the shared tester queue.</p><label class="sr-only" for="input">Bridge lines</label><textarea id="input" placeholder="Paste bridge lines" spellcheck="false"></textarea><div class="button-row" style="margin-top:10px"><button class="primary" onclick="addBridges()">Add and queue bridges</button><span id="import-result" role="status" aria-live="polite"></span></div></section>
-<section class="section card" aria-labelledby="rejected-heading"><h2 id="rejected-heading">Quarantined bridges</h2><p class="muted">Restore requires the complete bridge line and management authentication. Saved score history remains.</p><label for="recover-input">Bridge line</label><input id="recover-input" type="password" autocomplete="off" placeholder="Paste rejected bridge line"><button style="margin-top:9px" onclick="recoverBridge()">Restore bridge</button><div id="rejected"></div></section>
-<details class="section"><summary>Settings and testers</summary><p class="toolbar-note">Both testers share one synchronized queue. Neither tester routes client traffic.</p><form id="settings" class="form-grid"><label>Health-check interval (seconds)<input name="health_check_seconds" type="number" min="5" max="3600"></label><label>Connection failure threshold<input name="failure_threshold" type="number" min="1" max="20"></label><label>Slow latency threshold (ms)<input name="slow_latency_ms" type="number" min="100" max="60000"></label><label>Excellent latency threshold (ms)<input name="excellent_latency_ms" type="number" min="100" max="60000"></label><label>Slow checks before recovery<input name="slow_checks_threshold" type="number" min="1" max="10"></label><label>Good checks to recover<input name="recovery_success_checks" type="number" min="1" max="10"></label><label>Bootstrap timeout (seconds)<input name="bootstrap_timeout_seconds" type="number" min="30" max="3600"></label><label>Tester interval (seconds)<input name="tester_interval_seconds" type="number" min="5" max="86400"></label><label>Bridge cooldown (seconds)<input name="bridge_cooldown_seconds" type="number" min="0" max="86400"></label><label>Minimum tests before quarantine<input name="auto_remove_min_tests" type="number" min="3" max="100"></label><label>Quarantine below score<input name="auto_remove_below_score" type="number" min="0" max="100"></label><label class="inline-label"><input name="auto_remove_low_score" type="checkbox">Automatically quarantine low-ranked bridges</label><label class="inline-label"><input name="automatic_rotation" type="checkbox">Rotate unhealthy workers automatically</label><label>Preferred Xray strategy<select name="selection_strategy"><option>leastPing</option><option>leastLoad</option></select></label><div class="button-row"><button class="primary" type="button" onclick="saveSettings()">Save settings</button><button id="tester-toggle" type="button" onclick="post('/api/tester-toggle','')">Pause testers</button></div></form></details>
-</main>
-<script>
-
-let token='';const login=document.querySelector('#login'),app=document.querySelector('#app'),error=document.querySelector('#login-error');let dashboardData=null;
-function showMessage(message,isError=false){const el=document.querySelector('#action-message');el.textContent=message;el.style.color=isError?'var(--danger)':'var(--accent)';}
-function showLogin(message=''){token='';app.hidden=true;login.hidden=false;error.textContent=message;document.querySelector('#token').value='';document.querySelector('#workers').replaceChildren();document.querySelector('#bridges').replaceChildren();document.querySelector('#rejected').replaceChildren();document.querySelector('#summary').textContent='';document.querySelector('#action-message').textContent='';document.querySelector('#input').value='';document.querySelector('#recover-input').value='';document.querySelector('#settings').reset();dashboardData=null;}
-function escapeHtml(value){return String(value??'').replace(/[&<>"']/g,char=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));}
-function endpoint(bridge){const host=String(bridge.endpoint_host||'');return `${host.includes(':')?'['+escapeHtml(host)+']':escapeHtml(host)}:${bridge.endpoint_port??'?'}`;}
-function formatTime(epoch){return epoch?new Date(epoch*1000).toLocaleString():'Never';}
-async function request(url,options={}){options.headers={...(options.headers||{})};if(token)options.headers.Authorization='Bearer '+token;return fetch(url,options);}
-async function call(url,options={}){try{const response=await request(url,options);if(response.status===401){showLogin('Session expired or token rejected. Sign in again.');return null;}return response;}catch(_){showMessage('Cannot reach CHETOR. Check the connection and try again.',true);return null;}}
-async function post(url,body){const button=document.activeElement instanceof HTMLButtonElement?document.activeElement:null;if(button)button.disabled=true;try{const response=await call(url,{method:'POST',body});if(!response)return null;const data=await response.json().catch(()=>({}));if(!response.ok){showMessage(data.error||'Request failed. Check the settings and retry.',true);return null;}showMessage(url==='/api/refresh'?'Connection refresh queued.':url==='/api/test-all'?'Bridge retests queued.':url==='/api/tester-toggle'?'Tester control updated.':'Request completed.');await load();return data;}finally{if(button)button.disabled=false;}}
-async function logout(){showLogin('You have been logged out.');}
-document.querySelector('#login-form').addEventListener('submit',async event=>{event.preventDefault();error.textContent='';const supplied=document.querySelector('#token').value;try{const response=await request('/api/login',{method:'POST',body:supplied});if(!response.ok){showLogin('Invalid management token. Try again.');return;}token=supplied;document.querySelector('#token').value='';login.hidden=true;app.hidden=false;await load();}catch(_){showLogin('Cannot reach CHETOR. Check the connection and try again.');}});
-async function addBridges(){const result=await post('/api/bridges',document.querySelector('#input').value);if(result){document.querySelector('#import-result').textContent=`Added ${result.added}; duplicates ${result.duplicate}; rejected ${result.rejected}; invalid ${result.invalid}.`;document.querySelector('#input').value='';}}
-async function recoverBridge(){const input=document.querySelector('#recover-input');const line=input.value.trim();if(!line){showMessage('Paste a complete bridge line to restore it.',true);return;}const result=await post('/api/recover',line);if(result)input.value='';}
-async function testSelected(){const ids=[...document.querySelectorAll('#bridges input:checked')].map(input=>input.dataset.id);if(!ids.length){showMessage('Select one or more bridges first.',true);return;}const result=await post('/api/test-selected',ids.join(','));if(result)showMessage(`${result.queued??0} selected bridge tests queued.`);}
-async function removeSelected(){const ids=[...document.querySelectorAll('#bridges input:checked')].map(input=>input.dataset.id);if(!ids.length){showMessage('Select one or more bridges first.',true);return;}for(const id of ids){const response=await call('/api/remove',{method:'POST',body:id});if(!response)return;if(!response.ok){const data=await response.json().catch(()=>({}));showMessage(data.error||'Bridge removal failed.',true);await load();return;}}showMessage(`${ids.length} bridge${ids.length===1?'':'s'} removed.`);await load();}
-async function saveSettings(){const form=document.querySelector('#settings');const keys=['health_check_seconds','failure_threshold','slow_latency_ms','excellent_latency_ms','slow_checks_threshold','recovery_success_checks','bootstrap_timeout_seconds','tester_interval_seconds','bridge_cooldown_seconds','auto_remove_min_tests','auto_remove_below_score'];const rows=keys.map(key=>`${key}=${form.elements[key].value}`);rows.push(`auto_remove_low_score=${form.elements.auto_remove_low_score.checked}`,`automatic_rotation=${form.elements.automatic_rotation.checked}`,`selection_strategy=${form.elements.selection_strategy.value}`);const result=await post('/api/settings',rows.join('\n'));if(result)showMessage('Settings saved.');}
-function sortedBridges(items){const key=document.querySelector('#sort').value;return [...items].sort((a,b)=>{if(key==='latency')return (a.avg_latency_ms??Infinity)-(b.avg_latency_ms??Infinity);if(key==='reliability'){const rate=x=>x.successes/Math.max(1,x.successes+x.connection_failures+x.bootstrap_failures);return rate(b)-rate(a);}if(key==='last_test')return b.last_test-a.last_test;return b.score-a.score;});}
-function renderBridges(){if(!dashboardData)return;const body=document.querySelector('#bridges');const bridges=sortedBridges(dashboardData.bridges||[]);if(!bridges.length){body.innerHTML='<tr><td colspan="12" class="muted">No eligible bridges. Add bridge lines above to start testing.</td></tr>';return;}body.innerHTML=bridges.map(bridge=>`<tr><td><input type="checkbox" aria-label="Select ${escapeHtml(bridge.short_id)}" data-id="${escapeHtml(bridge.id)}"></td><td><strong>${escapeHtml(bridge.short_id)}</strong></td><td>${endpoint(bridge)}${bridge.webtunnel_host?`<br><small>WebTunnel host: ${escapeHtml(bridge.webtunnel_host)}</small>`:''}</td><td>${escapeHtml(bridge.type)}${bridge.transport_mode?`<br><small>Mode: ${escapeHtml(bridge.transport_mode)}</small>`:''}<br><small>Credentials hidden</small></td><td><strong>${escapeHtml(bridge.rank)}</strong> · ${bridge.score}/100<br><small>weighted ${Number(bridge.rank_score).toFixed(1)}</small></td><td>${(bridge.latency_history||[]).filter(sample=>sample.latency_ms!=null).map(sample=>`${sample.latency_ms} ms`).join('<br>')||'—'}</td><td>${bridge.successes} / ${bridge.connection_failures+bridge.bootstrap_failures}<br><small>${bridge.tester_tests} independent tests</small></td><td>Bootstrap ${Math.round(bridge.bootstrap_reliability*100)}%<br>Connectivity ${Math.round(bridge.connectivity_reliability*100)}%<br><small>Failure streak ${bridge.failure_streak}</small></td><td>${formatTime(bridge.last_test)}</td><td>${escapeHtml(bridge.result)}</td><td>${bridge.assigned_worker??'—'}</td><td><div class="button-row"><button aria-label="Test ${escapeHtml(bridge.short_id)}" onclick="post('/api/test','${escapeHtml(bridge.id)}')">Test</button><button class="danger" aria-label="Remove ${escapeHtml(bridge.short_id)}" onclick="post('/api/remove','${escapeHtml(bridge.id)}')">Remove</button></div></td></tr>`).join('');}
-function renderWorkers(data){const el=document.querySelector('#workers');el.innerHTML=(data.workers||[]).map(worker=>{const bridge=(data.bridges||[]).find(candidate=>candidate.id===worker.bridge_key);const tester=worker.id>=5;const statusOkay=/healthy|acceptable|passed|success/i.test(worker.status);return `<section class="card"><div class="worker-head"><div><span class="worker-kind">${tester?'Bridge tester':'Serving worker'}</span><br><strong>Tor ${worker.id}</strong></div><span class="worker-tag">${escapeHtml(worker.bridge_type||'No bridge')}</span></div><p class="state ${statusOkay?'ok':'bad'}">${escapeHtml(worker.status)}</p><label class="progress-label" for="bootstrap-${worker.id}"><span>Bootstrap</span><strong>${worker.bootstrap}%</strong></label><progress id="bootstrap-${worker.id}" max="100" value="${worker.bootstrap}" aria-label="Tor ${worker.id} bootstrap progress">${worker.bootstrap}%</progress><dl class="worker-stats"><div><dt>Bridge</dt><dd>${escapeHtml(worker.bridge_id||'—')}</dd></div><div><dt>Latency</dt><dd>${worker.latency_ms==null?'—':`${worker.latency_ms} ms`}</dd></div><div><dt>Endpoint</dt><dd>${bridge?endpoint(bridge):'—'}</dd></div><div><dt>Failures</dt><dd>${worker.failures} total · ${worker.connection_failures} connection</dd></div><div><dt>Reliability</dt><dd>${escapeHtml(worker.reliability_state)} · ${worker.slow_checks} slow</dd></div><div><dt>Recovery</dt><dd>${worker.recovery_checks}/${worker.recovery_required} checks</dd></div><div><dt>Stage</dt><dd>${escapeHtml(worker.stage||'—')}</dd></div><div><dt>Rotations / last</dt><dd>${worker.rotations} · ${formatTime(worker.last_rotation)}</dd></div></dl><small class="status-detail">${tester?`Queue ${data.tester_queue} · ${data.active_tests} tests active`:`Rotation: ${escapeHtml(worker.rotation_reason||'—')}`}<br>Last check ${formatTime(worker.last_check)}</small><div class="button-row" style="margin-top:10px">${tester?(worker.bridge_key?`<button onclick="post('/api/test','${escapeHtml(worker.bridge_key)}')">Retest candidate</button>`:''):`<button onclick="post('/api/refresh','${worker.id}')">Refresh worker</button><button onclick="post('/api/rotate','${worker.id}')">Rotate bridge</button>`}</div></section>`;}).join('');}
-function renderRejected(items){const el=document.querySelector('#rejected');if(!items?.length){el.innerHTML='<p class="muted">No quarantined bridges.</p>';return;}el.innerHTML='<ul>'+items.map(bridge=>`<li><strong>${escapeHtml(bridge.id)}</strong> · ${bridge.score}/100 (${escapeHtml(bridge.rank)}) · ${escapeHtml(bridge.reason)} · ${formatTime(bridge.rejected_at)}</li>`).join('')+'</ul>';}
-async function load(){if(!token)return;const response=await call('/api/status');if(!response)return;if(!response.ok){showMessage('Status refresh failed. Try again.',true);return;}try{const data=await response.json();dashboardData=data;document.querySelector('#summary').textContent=`${data.healthy_workers}/4 serving healthy · ${data.bridge_count} eligible bridges · ${data.active_tests} tests active · queue ${data.tester_queue} · testers ${data.tester_paused?'paused':'running'} · Xray ${data.xray_running?'up':'down'} · preferred ${data.xray_selected||'unknown'} · uptime ${data.uptime_seconds}s · CPU ${data.metrics.cpu_percent??'—'}% · memory ${data.metrics.memory_bytes?Math.round(data.metrics.memory_bytes/1048576)+' MiB':'—'}`;renderWorkers(data);renderBridges();renderRejected(data.rejected_bridges);for(const [key,value] of Object.entries(data.settings)){const field=document.querySelector('#settings').elements[key];if(!field)continue;if(field.type==='checkbox')field.checked=value;else if(!field.matches(':focus'))field.value=value;}document.querySelector('#tester-toggle').textContent=data.tester_paused?'Resume testers':'Pause testers';}catch(_){showMessage('CHETOR returned an unreadable status response.',true);}}
-setInterval(()=>{if(token)load();},5000);
-
-</script>"##;
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
+    use std::{fs, time::Duration};
 
     fn manager() -> Arc<Manager> {
         let root = std::env::temp_dir().join(format!(
@@ -322,6 +468,54 @@ mod tests {
         Arc::new(Manager::load(root).unwrap())
     }
 
+    fn empty_manager() -> Arc<Manager> {
+        let root = std::env::temp_dir().join(format!(
+            "chetor-api-empty-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(root.join("config")).unwrap();
+        fs::write(root.join("config/bridges.txt"), "").unwrap();
+        Arc::new(Manager::load(root).unwrap())
+    }
+
+    #[test]
+    fn empty_inventory_dashboard_imports_and_requires_authenticated_pool_initialization() {
+        let m = empty_manager();
+        assert!(m
+            .status_json()
+            .contains("\"pool_state\":\"setup-required\""));
+        assert_eq!(
+            request_status(&m, "POST /api/initialize HTTP/1.1\r\n\r\n"),
+            401
+        );
+        let (status, _, _) = route(
+            "POST",
+            "/api/initialize",
+            &format!(
+                "POST /api/initialize HTTP/1.1\r\nAuthorization: Bearer {}\r\n\r\n",
+                m.token()
+            ),
+            "",
+            &m,
+        );
+        assert_eq!(status, 409);
+        let (status, _, result) = route(
+            "POST", "/api/bridges",
+            &format!("POST /api/bridges HTTP/1.1\r\nAuthorization: Bearer {}\r\n\r\n", m.token()),
+            "obfs4 a.example:443 cert=a\nobfs4 b.example:443 cert=b\nwebtunnel c.example:443 url=https://c.example/\nobfs4 d.example:443 cert=d",
+            &m,
+        );
+        assert_eq!(status, 200);
+        assert!(result.contains("\"added\":4"));
+        assert!(m.status_json().contains("\"pool_state\":\"ready\""));
+        assert!(m.status_json().contains("\"pool_can_initialize\":true"));
+        fs::remove_dir_all(&m.root).unwrap();
+    }
+
     fn request(manager: &Arc<Manager>, request: &str) -> (u16, String) {
         let (head, body) = request.split_once("\r\n\r\n").unwrap_or((request, ""));
         let mut first = head.lines().next().unwrap().split_whitespace();
@@ -338,10 +532,29 @@ mod tests {
         assert_eq!(status, 200);
         assert!(html.contains("id=\"login-form\""));
         assert!(html.contains("Management token"));
-        assert!(html.contains("onclick=\"logout()\""));
+        assert!(html.contains("data-view=\"settings\""));
+        assert!(html.contains("/assets/app.js"));
+        assert!(html.contains("/assets/app.css"));
         assert!(!html.contains("localStorage"));
         assert!(!html.contains("prompt("));
-        assert!(!html.contains("worker data"));
+        assert!(html.contains("id=\"view-root\""));
+        fs::remove_dir_all(&m.root).unwrap();
+    }
+
+    #[test]
+    fn static_frontend_assets_are_public_but_operational_data_remains_protected() {
+        let m = manager();
+        for (path, expected) in [
+            ("/assets/app.css", "--purple"),
+            ("/assets/app.js", "connectLive"),
+            ("/assets/bridge-selection.js", "reconcile"),
+            ("/assets/ui-utils.js", "validateSettings"),
+        ] {
+            let (status, _, body) = route("GET", path, "GET / HTTP/1.1\r\n\r\n", "", &m);
+            assert_eq!(status, 200, "{path}");
+            assert!(body.contains(expected), "{path}");
+        }
+        assert_eq!(request_status(&m, "GET /api/status HTTP/1.1\r\n\r\n"), 401);
         fs::remove_dir_all(&m.root).unwrap();
     }
 
@@ -363,6 +576,157 @@ mod tests {
         assert_eq!(status, 401);
         assert!(body.contains("invalid management token"));
         fs::remove_dir_all(&m.root).unwrap();
+    }
+
+    #[test]
+    fn authless_mode_defaults_on_and_container_mode_requires_explicit_opt_in() {
+        let local = "127.0.0.1:28780";
+        assert!(authentication_required("", "development", "", local));
+        assert!(authentication_required("true", "development", "", local));
+        assert!(!authentication_required("false", "development", "", local));
+        assert!(authentication_required("false", "", "true", local));
+        assert!(authentication_required(
+            "false",
+            "production",
+            "true",
+            local
+        ));
+        assert!(authentication_required(
+            "false",
+            "development",
+            "",
+            "0.0.0.0:28780"
+        ));
+        assert!(authentication_required(
+            "false",
+            "development",
+            "",
+            "192.168.1.4:28780"
+        ));
+        assert!(authentication_required(
+            "false",
+            "development",
+            "",
+            "[::]:28780"
+        ));
+        assert!(!authentication_required(
+            "false",
+            "development",
+            "true",
+            "0.0.0.0:28780"
+        ));
+        assert!(authentication_required(
+            "false",
+            "development",
+            "true",
+            "0.0.0.0:28781"
+        ));
+        assert!(authentication_required(
+            "false",
+            "development",
+            "false",
+            "0.0.0.0:28780"
+        ));
+    }
+
+    #[test]
+    fn production_auth_stays_required_for_status_actions_and_sse() {
+        let m = manager();
+        let auth_required =
+            authentication_required("false", "production", "true", "127.0.0.1:28780");
+        assert!(auth_required);
+        let request = "GET /api/status HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        assert_eq!(request_status(&m, request), 401);
+        assert!(!stream_authorized(
+            "GET /api/events HTTP/1.1\r\n\r\n",
+            &m,
+            auth_required
+        ));
+        let (status, _, _) = route_with_options(
+            "POST",
+            "/api/tester-toggle",
+            "POST /api/tester-toggle HTTP/1.1\r\n\r\n",
+            "",
+            &m,
+            auth_required,
+        );
+        assert_eq!(status, 401);
+        assert!(m.status_json().contains("\"tester_paused\":false"));
+        fs::remove_dir_all(&m.root).unwrap();
+    }
+
+    #[test]
+    fn configured_loopback_development_authless_mode_loads_ui_status_sse_and_actions() {
+        let m = manager();
+        assert!(!authentication_required(
+            "false",
+            "development",
+            "",
+            "127.0.0.1:28780"
+        ));
+        let same_origin = "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:28782\r\nOrigin: http://127.0.0.1:28782\r\nSec-Fetch-Site: same-origin\r\n\r\n";
+        let (status, _, html) =
+            route_with_options("GET", "/", "GET / HTTP/1.1\r\n\r\n", "", &m, false);
+        assert_eq!(status, 200);
+        assert!(html.contains("window.ChetorAuthenticationRequired = false"));
+        assert!(html.contains("classList.add('authless-dev')"));
+        assert!(stream_authorized(same_origin, &m, false));
+        let (status, _, body) =
+            route_with_options("GET", "/api/status", same_origin, "", &m, false);
+        assert_eq!(status, 200);
+        assert!(body.contains("\"workers\""));
+        let (status, _, _) = route_with_options(
+            "POST",
+            "/api/tester-toggle",
+            "POST /api/tester-toggle HTTP/1.1\r\nHost: 127.0.0.1:28782\r\nOrigin: http://127.0.0.1:28782\r\nSec-Fetch-Site: same-origin\r\n\r\n",
+            "",
+            &m,
+            false,
+        );
+        assert_eq!(status, 200);
+        assert!(m.status_json().contains("\"tester_paused\":true"));
+        fs::remove_dir_all(&m.root).unwrap();
+    }
+
+    #[test]
+    fn token_free_mode_rejects_cross_origin_and_unexpected_hosts() {
+        assert!(!development_request_allowed("POST", "/api/refresh", "POST /api/refresh HTTP/1.1\r\nHost: 127.0.0.1:28782\r\nOrigin: http://evil.example\r\nSec-Fetch-Site: cross-site\r\n\r\n"));
+        assert!(!development_request_allowed("POST", "/api/refresh", "POST /api/refresh HTTP/1.1\r\nHost: evil.example\r\nOrigin: http://127.0.0.1:28782\r\nSec-Fetch-Site: same-origin\r\n\r\n"));
+        assert!(!development_request_allowed("POST", "/api/refresh", "POST /api/refresh HTTP/1.1\r\nHost: 127.0.0.1:28782\r\nOrigin: http://127.0.0.1:28782\r\nSec-Fetch-Site: cross-site\r\n\r\n"));
+        assert!(!development_request_allowed("POST", "/api/refresh", "POST /api/refresh HTTP/1.1\r\nHost: localhost:28782\r\nOrigin: http://127.0.0.1:28782\r\nSec-Fetch-Site: same-origin\r\n\r\n"));
+        assert!(!development_request_allowed("POST", "/api/refresh", "POST /api/refresh HTTP/1.1\r\nHost: 127.0.0.1:28782\r\nOrigin: http://127.0.0.1:28782\r\nOrigin: http://127.0.0.1:28782\r\nSec-Fetch-Site: same-origin\r\n\r\n"));
+        assert!(development_request_allowed("POST", "/api/refresh", "POST /api/refresh HTTP/1.1\r\nHost: 127.0.0.1:28782\r\nOrigin: http://127.0.0.1:28782\r\nSec-Fetch-Site: same-origin\r\n\r\n"));
+        assert!(!development_request_allowed(
+            "GET",
+            "/api/status",
+            "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:28782\r\n\r\n"
+        ));
+        assert!(development_request_allowed(
+            "GET",
+            "/api/status",
+            "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:28782\r\nSec-Fetch-Site: same-origin\r\n\r\n"
+        ));
+        assert!(development_request_allowed(
+            "GET",
+            "/",
+            "GET / HTTP/1.1\r\nHost: 127.0.0.1:28782\r\n\r\n"
+        ));
+        assert!(development_request_allowed(
+            "GET",
+            "/",
+            "GET / HTTP/1.1\r\nHost: 127.0.0.1:28782\r\nSec-Fetch-Site: none\r\n\r\n"
+        ));
+        assert!(!development_request_allowed(
+            "GET",
+            "/api/status",
+            "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:28782\r\nOrigin: http://127.0.0.1:28782\r\nSec-Fetch-Site: none\r\n\r\n"
+        ));
+    }
+
+    fn request_status(m: &Arc<Manager>, request: &str) -> u16 {
+        let (head, body) = request.split_once("\r\n\r\n").unwrap();
+        let (status, _, _) = route("GET", "/api/status", head, body, m);
+        status
     }
 
     #[test]
@@ -394,6 +758,79 @@ mod tests {
         let token = m.token().to_owned();
         let request = cli_request_bytes("GET", "/api/status", "", &token);
         assert_eq!(authorization_token(&request), Some(token.as_str()));
+        fs::remove_dir_all(&m.root).unwrap();
+    }
+
+    #[test]
+    fn event_stream_requires_bearer_header_and_never_accepts_url_credentials() {
+        let m = manager();
+        assert!(!stream_authorized(
+            "GET /api/events HTTP/1.1\r\n\r\n",
+            &m,
+            true
+        ));
+        assert!(!stream_authorized(
+            "GET /api/events?token=secret HTTP/1.1\r\n\r\n",
+            &m,
+            true
+        ));
+        assert!(!stream_authorized(
+            "GET /api/events HTTP/1.1\r\nAuthorization: Bearer bad\r\n\r\n",
+            &m,
+            true
+        ));
+        let request = format!(
+            "GET /api/events HTTP/1.1\r\n aUtHoRiZaTiOn: bEaReR {}\r\n\r\n",
+            m.token()
+        );
+        assert!(stream_authorized(&request, &m, true));
+        fs::remove_dir_all(&m.root).unwrap();
+    }
+
+    #[test]
+    fn reconnect_always_gets_full_sync_after_disconnect() {
+        let m = manager();
+        let (revision, first) = snapshot(&m);
+        assert!(first.contains("\"workers\""));
+        assert!(first.contains("\"stream_id\""));
+        m.publish_update();
+        let (next_revision, reconnect) = snapshot(&m);
+        assert!(next_revision > revision);
+        assert!(reconnect.contains("\"workers\""));
+        assert!(reconnect.contains(m.stream_id()));
+        let mut frame = Vec::new();
+        write_sse(&mut frame, "sync", "session:1", &reconnect).unwrap();
+        assert!(String::from_utf8(frame)
+            .unwrap()
+            .starts_with("id: session:1\nevent: sync\ndata: {"));
+        fs::remove_dir_all(&m.root).unwrap();
+    }
+
+    #[test]
+    fn event_stream_write_failure_ends_stream_cleanly() {
+        struct Closed;
+        impl Write for Closed {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        assert_eq!(
+            write_sse(&mut Closed, "state", "session:1", "{} ")
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::BrokenPipe
+        );
+    }
+
+    #[test]
+    fn manager_waiters_wake_on_state_change_and_survive_timeout() {
+        let m = manager();
+        assert_eq!(m.wait_for_update(0, Duration::from_millis(1)), 0);
+        m.publish_update();
+        assert_eq!(m.wait_for_update(0, Duration::from_secs(1)), 1);
         fs::remove_dir_all(&m.root).unwrap();
     }
 }

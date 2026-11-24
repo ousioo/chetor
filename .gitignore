@@ -71,3 +71,7 @@
 
 # Isolated local development runtime
 /dev/
+!/dev/
+/dev/*
+!/dev/ui-v2-prototype/
+!/dev/ui-v2-prototype/**

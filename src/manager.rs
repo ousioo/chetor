@@ -11,7 +11,7 @@ use std::{
     process::Child,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
     },
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -46,6 +46,9 @@ pub struct Manager {
     operations: Mutex<()>,
     running: AtomicBool,
     token: String,
+    updates: Mutex<u64>,
+    updates_changed: Condvar,
+    stream_id: String,
 }
 impl Manager {
     pub fn load(root: PathBuf) -> io::Result<Self> {
@@ -68,12 +71,6 @@ impl Manager {
                 .get(&b.safe_id())
                 .is_some_and(|s| s.rejected_at.is_some())
         });
-        if bridges.len() < ACTIVE_WORKERS {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "at least four eligible bridge entries required",
-            ));
-        }
         for b in &bridges {
             scores.entry(b.safe_id()).or_default();
         }
@@ -100,6 +97,7 @@ impl Manager {
             x
         };
         save_scores(&root.join("data/bridge-scores.json"), &scores)?;
+        let started = now();
         Ok(Self {
             root,
             inner: Mutex::new(Inner {
@@ -118,19 +116,55 @@ impl Manager {
             operations: Mutex::new(()),
             running: AtomicBool::new(false),
             token,
+            updates: Mutex::new(0),
+            updates_changed: Condvar::new(),
+            stream_id: format!("{}-{started}", std::process::id()),
         })
     }
     pub fn token(&self) -> &str {
         self.token.trim()
     }
+    pub fn stream_id(&self) -> &str {
+        &self.stream_id
+    }
+    pub fn revision(&self) -> u64 {
+        *self.updates.lock().unwrap()
+    }
+    pub fn publish_update(&self) {
+        let mut revision = self.updates.lock().unwrap();
+        *revision = revision.saturating_add(1);
+        self.updates_changed.notify_all();
+    }
+    pub fn wait_for_update(&self, after: u64, timeout: Duration) -> u64 {
+        let revision = self.updates.lock().unwrap();
+        let (revision, _) = self
+            .updates_changed
+            .wait_timeout_while(revision, timeout, |value| *value <= after)
+            .unwrap();
+        *revision
+    }
     pub fn start(self: &Arc<Self>) {
-        if self.running.swap(true, Ordering::SeqCst) {
+        if self.eligible_bridge_count() < ACTIVE_WORKERS {
+            self.event("setup required: four eligible bridges needed".into());
             return;
+        }
+        let _ = self.initialize_pool();
+    }
+    pub fn initialize_pool(self: &Arc<Self>) -> Result<(), String> {
+        let _operation = self.operations.lock().unwrap();
+        if self.running.load(Ordering::SeqCst) {
+            return Ok(());
         }
         let assignments = {
             let s = self.inner.lock().unwrap();
             initial_assignments(&s.bridges, &s.scores)
         };
+        if assignments.iter().flatten().count() < ACTIVE_WORKERS {
+            return Err("four eligible bridges required to initialize worker pool".into());
+        }
+        if self.running.swap(true, Ordering::SeqCst) {
+            return Ok(());
+        }
         {
             let assigned = assignments
                 .iter()
@@ -155,6 +189,24 @@ impl Manager {
             let manager = Arc::clone(self);
             thread::spawn(move || manager.tester_loop(id));
         }
+        self.event("worker pool initialization started".into());
+        Ok(())
+    }
+    fn eligible_bridge_count_locked(state: &Inner) -> usize {
+        state
+            .bridges
+            .iter()
+            .filter(|bridge| {
+                bridge.enabled
+                    && !state
+                        .scores
+                        .get(&bridge.safe_id())
+                        .is_some_and(|score| score.rejected_at.is_some())
+            })
+            .count()
+    }
+    pub fn eligible_bridge_count(&self) -> usize {
+        Self::eligible_bridge_count_locked(&self.inner.lock().unwrap())
     }
     fn launch_xray(&self) {
         let config = self.root.join("data/private/xray.json");
@@ -231,7 +283,7 @@ impl Manager {
                 .events
                 .push(format!("Tor {id} assigned {} bridge", bridge.transport));
         }
-        match result {
+        let launched = match result {
             Ok(child) => {
                 self.children.lock().unwrap()[id - 1] = Some(child);
                 true
@@ -242,7 +294,9 @@ impl Manager {
                 state.workers[id - 1].reliability_state = "disconnected".into();
                 false
             }
-        }
+        };
+        self.publish_update();
+        launched
     }
     pub fn refresh(self: &Arc<Self>, id: Option<usize>) {
         let manager = Arc::clone(self);
@@ -341,11 +395,14 @@ impl Manager {
             worker.reliability_state = "rotating".into();
             worker.rotation_reason = Some(reason.to_string());
         }
+        self.publish_update();
     }
     fn event(&self, event: String) {
         let mut state = self.inner.lock().unwrap();
         state.events.push(event);
         state.events.truncate(40);
+        drop(state);
+        self.publish_update();
     }
     pub fn add_bridges(&self, text: &str) -> Result<ImportCounts, String> {
         let mut state = self.inner.lock().unwrap();
@@ -392,6 +449,8 @@ impl Manager {
             "bridge import: {} added, {} duplicate, {} rejected, {} invalid",
             counts.added, counts.duplicate, counts.rejected, counts.invalid
         ));
+        drop(state);
+        self.publish_update();
         Ok(counts)
     }
     pub fn recover_bridge(&self, line: &str) -> Result<(), String> {
@@ -413,9 +472,18 @@ impl Manager {
         save_scores(&self.root.join("data/bridge-scores.json"), &state.scores)
             .map_err(|e| e.to_string())?;
         state.events.push("owner recovered rejected bridge".into());
+        drop(state);
+        self.publish_update();
         Ok(())
     }
     pub fn remove_bridge(&self, id: &str) -> Result<(), String> {
+        self.remove_bridge_with_confirmation(id, false)
+    }
+    pub fn remove_bridge_with_confirmation(
+        &self,
+        id: &str,
+        confirm_empty: bool,
+    ) -> Result<(), String> {
         let mut state = self.inner.lock().unwrap();
         if state.active_tests.contains(id)
             || state
@@ -428,10 +496,15 @@ impl Manager {
         let Some(index) = state.bridges.iter().position(|b| b.safe_id() == id) else {
             return Err("bridge identifier not found".into());
         };
+        if Self::eligible_bridge_count_locked(&state) <= 1 && !confirm_empty {
+            return Err("explicit confirmation required to remove final eligible bridge".into());
+        }
         state.bridges.remove(index);
         state.queue.retain(|candidate| candidate != id);
         bridge::save(&self.root.join("config/bridges.txt"), &state.bridges)
             .map_err(|e| e.to_string())?;
+        drop(state);
+        self.publish_update();
         Ok(())
     }
     pub fn test_all(&self) {
@@ -449,6 +522,8 @@ impl Manager {
         state
             .events
             .push("eligible bridge inventory queued for retest".into());
+        drop(state);
+        self.publish_update();
     }
     pub fn queue_tests(&self, ids: &[String]) -> Result<usize, String> {
         let mut state = self.inner.lock().unwrap();
@@ -465,6 +540,8 @@ impl Manager {
                 added += 1;
             }
         }
+        drop(state);
+        self.publish_update();
         Ok(added)
     }
     pub fn queue_test(&self, id: &str) -> Result<(), String> {
@@ -499,6 +576,8 @@ impl Manager {
         config::save(&self.root.join("config/chetor.toml"), &next).map_err(|e| e.to_string())?;
         state.settings = next;
         state.events.push("settings updated".into());
+        drop(state);
+        self.publish_update();
         Ok(())
     }
     pub fn toggle_tester(&self) {
@@ -510,6 +589,8 @@ impl Manager {
             "testers resumed"
         };
         state.events.push(event.into());
+        drop(state);
+        self.publish_update();
     }
     fn monitor(self: Arc<Self>) {
         while self.running.load(Ordering::SeqCst) {
@@ -621,6 +702,7 @@ impl Manager {
         if effect.rotate && self.inner.lock().unwrap().settings.automatic_rotation {
             self.refresh_worker(id, effect.reason.unwrap_or("reliability-failure"), true);
         }
+        self.publish_update();
     }
     fn tester_loop(self: Arc<Self>, id: usize) {
         while self.running.load(Ordering::SeqCst) {
@@ -681,6 +763,9 @@ impl Manager {
             w.stage = "queued".into();
             w.status = "tester queued".into();
             w.reliability_state = "tester-queued".into();
+            drop(state);
+            self.publish_update();
+            return Some(id.clone());
         }
         chosen
     }
@@ -712,6 +797,7 @@ impl Manager {
                     w.status = format!("tester bootstrap {pct}%");
                 }
             }
+            self.publish_update();
             if pct >= 100 && circuit {
                 bootstrapped = true;
                 break;
@@ -736,6 +822,8 @@ impl Manager {
         {
             let mut state = self.inner.lock().unwrap();
             state.workers[worker_id - 1].stage = "connectivity-probes".into();
+            drop(state);
+            self.publish_update();
         }
         let summary = worker::probe_many(19059 + worker_id as u16, 3, Duration::from_secs(12));
         let latency = summary.representative_latency_ms();
@@ -789,9 +877,12 @@ impl Manager {
             state.events.push("low-ranked bridge quarantined".into());
         }
         let _ = save_scores(&self.root.join("data/bridge-scores.json"), &state.scores);
+        drop(state);
+        self.publish_update();
     }
     pub fn status_json(&self) -> String {
         let state = self.inner.lock().unwrap();
+        let revision = self.revision();
         let workers = state.workers.iter().map(|w| format!(
             "{{\"id\":{},\"port\":{},\"status\":\"{}\",\"bridge_id\":{},\"bridge_key\":{},\"bridge_type\":{},\"latency_ms\":{},\"bootstrap\":{},\"failures\":{},\"connection_failures\":{},\"last_check\":{},\"rotations\":{},\"last_rotation\":{},\"stage\":\"{}\",\"reliability_state\":\"{}\",\"slow_checks\":{},\"recovery_checks\":{},\"recovery_required\":{},\"rotation_reason\":{}}}",
             w.id, w.port, esc(&w.status), optstr(&w.bridge_id.as_deref().map(short_id)), optstr(&w.bridge_id), optstr(&w.bridge_type), optnum(w.latency_ms), w.bootstrap, w.failures, w.connection_failures, w.last_check, w.rotations, w.last_rotation_epoch, esc(&w.stage), esc(&w.reliability_state), w.slow_checks, w.recovery_checks, state.settings.recovery_success_checks, optstr(&w.rotation_reason)
@@ -824,8 +915,16 @@ impl Manager {
             .iter()
             .filter(|w| matches!(w.reliability_state.as_str(), "healthy" | "acceptable"))
             .count();
-        format!("{{\"workers\":[{workers}],\"bridges\":[{bridges}],\"rejected_bridges\":[{rejected}],\"bridge_count\":{},\"healthy_workers\":{},\"tester_queue\":{},\"active_tests\":{},\"uptime_seconds\":{},\"tester_paused\":{},\"xray_running\":{},\"xray_selected\":{},\"metrics\":{{\"cpu_percent\":{cpu},\"memory_bytes\":{memory}}},\"settings\":{},\"events\":[{}]}}",
-            state.bridges.len(), healthy_workers, state.queue.len(), state.active_tests.len(), now()-state.started, state.tester_paused, xray_running, optstr(&xray_selected), settings_json(&state.settings), state.events.iter().rev().take(8).map(|e|format!("\"{}\"",esc(e))).collect::<Vec<_>>().join(","))
+        let eligible = Self::eligible_bridge_count_locked(&state);
+        let pool_state = if self.running.load(Ordering::SeqCst) {
+            "running"
+        } else if eligible >= ACTIVE_WORKERS {
+            "ready"
+        } else {
+            "setup-required"
+        };
+        format!("{{\"stream_id\":\"{}\",\"revision\":{revision},\"pool_state\":\"{pool_state}\",\"eligible_bridge_count\":{eligible},\"pool_required\":{ACTIVE_WORKERS},\"pool_can_initialize\":{},\"workers\":[{workers}],\"bridges\":[{bridges}],\"rejected_bridges\":[{rejected}],\"bridge_count\":{},\"healthy_workers\":{},\"tester_queue\":{},\"active_tests\":{},\"uptime_seconds\":{},\"tester_paused\":{},\"xray_running\":{},\"xray_selected\":{},\"metrics\":{{\"cpu_percent\":{cpu},\"memory_bytes\":{memory}}},\"settings\":{},\"events\":[{}]}}",
+            self.stream_id, !self.running.load(Ordering::SeqCst) && eligible >= ACTIVE_WORKERS, state.bridges.len(), healthy_workers, state.queue.len(), state.active_tests.len(), now()-state.started, state.tester_paused, xray_running, optstr(&xray_selected), settings_json(&state.settings), state.events.iter().rev().take(8).map(|e|format!("\"{}\"",esc(e))).collect::<Vec<_>>().join(","))
     }
 }
 
@@ -1229,6 +1328,64 @@ fn now() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_and_partial_inventories_keep_dashboard_available_without_starting_pool() {
+        for count in [0usize, 1, 3, 4, 6] {
+            let root =
+                std::env::temp_dir().join(format!("chetor-empty-{}-{count}", std::process::id()));
+            let _ = fs::remove_dir_all(&root);
+            fs::create_dir_all(root.join("config")).unwrap();
+            let inventory = (0..count)
+                .map(|n| format!("obfs4 relay{n}.example:443 cert=fixture{n} iat-mode=0\n"))
+                .collect::<String>();
+            fs::write(root.join("config/bridges.txt"), inventory).unwrap();
+            let manager = Arc::new(Manager::load(root.clone()).unwrap());
+            if count < ACTIVE_WORKERS {
+                manager.start();
+            }
+            let state = manager.status_json();
+            assert_eq!(manager.eligible_bridge_count(), count);
+            assert!(!manager.running.load(Ordering::SeqCst));
+            assert!(
+                state.contains("\"pool_state\":\"setup-required\"") == (count < ACTIVE_WORKERS)
+            );
+            assert!(state.contains("\"pool_can_initialize\":true") == (count >= ACTIVE_WORKERS));
+            if count < ACTIVE_WORKERS {
+                assert!(manager.initialize_pool().is_err());
+                assert!(state.contains("\"active_tests\":0"));
+                assert!(manager
+                    .status_json()
+                    .contains("\"pool_state\":\"setup-required\""));
+            }
+            // Successful initialization deliberately remains an integration action.
+            let _ = fs::remove_dir_all(root);
+        }
+    }
+
+    #[test]
+    fn final_candidate_removal_requires_confirmation_and_keeps_score_history() {
+        let root = std::env::temp_dir().join(format!("chetor-remove-last-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("config")).unwrap();
+        fs::write(
+            root.join("config/bridges.txt"),
+            "obfs4 only.example:443 cert=fixture\n",
+        )
+        .unwrap();
+        let manager = Manager::load(root.clone()).unwrap();
+        let bridge = Bridge::parse("obfs4 only.example:443 cert=fixture").unwrap();
+        let id = bridge.safe_id();
+        assert!(manager.remove_bridge(&id).is_err());
+        assert_eq!(manager.eligible_bridge_count(), 1);
+        manager.remove_bridge_with_confirmation(&id, true).unwrap();
+        assert_eq!(manager.eligible_bridge_count(), 0);
+        assert!(manager.inner.lock().unwrap().scores.contains_key(&id));
+        assert!(manager
+            .status_json()
+            .contains("\"pool_state\":\"setup-required\""));
+        let _ = fs::remove_dir_all(root);
+    }
 
     fn started_worker(id: usize) -> Worker {
         let mut w = Worker::new(id);
