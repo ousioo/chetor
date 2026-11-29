@@ -9,6 +9,7 @@ mod metrics;
 mod network_health;
 mod network_identity;
 mod scoring;
+mod serving;
 mod worker;
 mod xray;
 

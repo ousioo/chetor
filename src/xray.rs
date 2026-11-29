@@ -1,3 +1,4 @@
+use crate::serving::EligibleServingWorker;
 use std::{
     fs, io,
     path::Path,
@@ -262,6 +263,306 @@ pub fn configure_custom_workers(
     Ok(())
 }
 
+/// Generate one immutable-template-based Xray config for both worker pools.
+pub fn configure_shared_workers(
+    template: &Path,
+    output: &Path,
+    workers: &[EligibleServingWorker],
+) -> io::Result<()> {
+    let mut workers = workers.to_vec();
+    workers.sort();
+    let mut tags = std::collections::HashSet::new();
+    for worker in &workers {
+        let port_valid = match worker.subsystem {
+            crate::serving::WorkerSubsystem::Default => match worker.id.as_str() {
+                "direct" => worker.socks_port == 20000,
+                "obfs4" => worker.socks_port == 20001,
+                "snowflake" => worker.socks_port == 20002,
+                "meek" => worker.socks_port == 20004,
+                _ => false,
+            },
+            crate::serving::WorkerSubsystem::Custom => {
+                (19060..=19069).contains(&worker.socks_port)
+                    && worker
+                        .id
+                        .parse::<usize>()
+                        .is_ok_and(|id| (1..=10).contains(&id))
+                    && worker.socks_port == 19059 + worker.id.parse::<u16>().unwrap_or(0)
+            }
+        };
+        if !port_valid || !tags.insert(worker.outbound_tag()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid or duplicate shared serving worker",
+            ));
+        }
+    }
+
+    let mut text = fs::read_to_string(template)?;
+    let outbounds = property_array(&text, "outbounds", "outbounds")?;
+    let outbounds_end = matching(&text, outbounds, '[', ']')?;
+    let mut outbound_objects = array_objects(&text[outbounds + 1..outbounds_end])?;
+    outbound_objects
+        .retain(|object| string_property(object, "tag").is_none_or(|tag| !tag.starts_with("tor-")));
+    if let Some(blocked) = outbound_objects
+        .iter()
+        .find(|object| string_property(object, "tag") == Some("blocked"))
+    {
+        if string_property(blocked, "protocol") != Some("blackhole") {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "shared Xray config requires 'blocked' blackhole outbound",
+            ));
+        }
+    } else {
+        outbound_objects.push(r#"{"tag":"blocked","protocol":"blackhole"}"#.into());
+    }
+    for worker in &workers {
+        outbound_objects.push(format!(
+            "{{\"tag\":\"{}\",\"protocol\":\"socks\",\"settings\":{{\"servers\":[{{\"address\":\"127.0.0.1\",\"port\":{}}}]}}}}",
+            worker.outbound_tag(),
+            worker.socks_port
+        ));
+    }
+    text.replace_range(
+        outbounds..=outbounds_end,
+        &format!("[{}]", outbound_objects.join(",")),
+    );
+
+    let routing = property_object(&text, "routing", "routing")?;
+    let routing_end = matching(&text, routing, '{', '}')?;
+    let mut routing_object = text[routing..=routing_end].to_string();
+    let mut balancers = match property_array(&routing_object, "balancers", "routing.balancers") {
+        Ok(start) => {
+            let end = matching(&routing_object, start, '[', ']')?;
+            array_objects(&routing_object[start + 1..end])?
+        }
+        Err(_) if routing_object.contains("\"balancers\"") => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Xray field 'routing.balancers' malformed",
+            ));
+        }
+        Err(_) => Vec::new(),
+    };
+    let worker_balancers = balancers
+        .iter()
+        .filter_map(|object| {
+            let tag = string_property(object, "tag")?;
+            let worker_selector = object.contains("tor-");
+            ((tag == "tor-pool") || worker_selector).then(|| tag.to_string())
+        })
+        .collect::<std::collections::HashSet<_>>();
+    balancers.retain(|object| {
+        !string_property(object, "tag").is_some_and(|tag| worker_balancers.contains(tag))
+    });
+
+    let inbounds = property_array(&text, "inbounds", "inbounds")?;
+    let inbounds_end = matching(&text, inbounds, '[', ']')?;
+    let inbound_objects = array_objects(&text[inbounds + 1..inbounds_end])?;
+    let proxy_tags = inbound_objects
+        .iter()
+        .filter_map(|object| string_property(object, "tag"))
+        .filter(|tag| *tag != "chetor-api")
+        .map(str::to_string)
+        .collect::<std::collections::BTreeSet<_>>();
+    if proxy_tags.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "shared Xray config has no tagged proxy inbounds",
+        ));
+    }
+
+    let rules_start = property_array(&routing_object, "rules", "routing.rules")?;
+    let rules_end = matching(&routing_object, rules_start, '[', ']')?;
+    let rules = array_objects(&routing_object[rules_start + 1..rules_end])?;
+    let mut routed = std::collections::BTreeSet::new();
+    let mut proxy_rules = Vec::new();
+    let mut remaining_rules = Vec::new();
+    let (use_balancer, target) = match workers.len() {
+        0 => (false, "blocked".to_string()),
+        1 => (false, workers[0].outbound_tag()),
+        _ => (true, "tor-shared-pool".to_string()),
+    };
+    for mut rule in rules {
+        let tags = string_array_property(&rule, "inboundTag")?;
+        let matched = tags
+            .iter()
+            .filter(|tag| proxy_tags.contains(*tag))
+            .cloned()
+            .collect::<Vec<_>>();
+        let targets_worker = string_property(&rule, "balancerTag")
+            .is_some_and(|tag| worker_balancers.contains(tag) || tag == "tor-shared-pool")
+            || string_property(&rule, "outboundTag").is_some_and(|tag| tag.starts_with("tor-"));
+        if matched.is_empty() && !targets_worker {
+            remaining_rules.push(rule);
+            continue;
+        }
+        routed.extend(matched);
+        set_route_target(&mut rule, use_balancer, &target);
+        if tags.iter().any(|tag| proxy_tags.contains(tag)) {
+            proxy_rules.push(rule);
+        } else {
+            remaining_rules.push(rule);
+        }
+    }
+    let mut additions = proxy_tags
+        .difference(&routed)
+        .map(|tag| {
+            format!(
+                "{{\"type\":\"field\",\"inboundTag\":[\"{}\"],\"{}\":\"{}\"}}",
+                json_escape(tag),
+                if use_balancer {
+                    "balancerTag"
+                } else {
+                    "outboundTag"
+                },
+                target
+            )
+        })
+        .collect::<Vec<_>>();
+    proxy_rules.append(&mut additions);
+    proxy_rules.append(&mut remaining_rules);
+    routing_object.replace_range(
+        rules_start..=rules_end,
+        &format!("[{}]", proxy_rules.join(",")),
+    );
+
+    if workers.len() > 1 {
+        let selectors = workers
+            .iter()
+            .map(|worker| format!("\"{}\"", worker.outbound_tag()))
+            .collect::<Vec<_>>()
+            .join(",");
+        balancers.push(format!(
+            "{{\"tag\":\"tor-shared-pool\",\"selector\":[{selectors}],\"strategy\":{{\"type\":\"leastPing\"}}}}"
+        ));
+    }
+    replace_or_add_array_property(
+        &mut routing_object,
+        "balancers",
+        &format!("[{}]", balancers.join(",")),
+    )?;
+    text.replace_range(routing..=routing_end, &routing_object);
+
+    if let Some(parent) = output.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = output.with_extension("json.tmp");
+    fs::write(&tmp, text)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+    }
+    validate_shared_worker_config(&tmp, &workers)?;
+    fs::rename(tmp, output)?;
+    Ok(())
+}
+
+pub fn validate_shared_worker_config(
+    path: &Path,
+    workers: &[EligibleServingWorker],
+) -> io::Result<()> {
+    let text = fs::read_to_string(path)?;
+    let outbounds = property_array(&text, "outbounds", "outbounds")?;
+    let end = matching(&text, outbounds, '[', ']')?;
+    let objects = array_objects(&text[outbounds + 1..end])?;
+    if !objects.iter().any(|object| {
+        string_property(object, "tag") == Some("blocked")
+            && string_property(object, "protocol") == Some("blackhole")
+    }) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "shared Xray config missing fail-closed blackhole outbound",
+        ));
+    }
+    for worker in workers {
+        let tag = worker.outbound_tag();
+        let outbound = objects
+            .iter()
+            .find(|object| string_property(object, "tag") == Some(tag.as_str()))
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "shared worker outbound missing")
+            })?;
+        if !has_port_value(outbound, worker.socks_port) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "shared worker outbound port mismatch",
+            ));
+        }
+    }
+    let routing = property_object(&text, "routing", "routing")?;
+    let routing_end = matching(&text, routing, '{', '}')?;
+    let routing = &text[routing..=routing_end];
+    let rules = property_array(routing, "rules", "routing.rules")?;
+    let rules_end = matching(routing, rules, '[', ']')?;
+    let rules = array_objects(&routing[rules + 1..rules_end])?;
+    let tags = workers
+        .iter()
+        .map(EligibleServingWorker::outbound_tag)
+        .collect::<Vec<_>>();
+    let expected_target = match tags.len() {
+        0 => "blocked".to_string(),
+        1 => tags[0].clone(),
+        _ => "tor-shared-pool".to_string(),
+    };
+    let inbound_start = property_array(&text, "inbounds", "inbounds")?;
+    let inbound_end = matching(&text, inbound_start, '[', ']')?;
+    let inbound_objects = array_objects(&text[inbound_start + 1..inbound_end])?;
+    let proxy_tags = inbound_objects
+        .iter()
+        .filter_map(|object| string_property(object, "tag"))
+        .filter(|tag| *tag != "chetor-api")
+        .collect::<Vec<_>>();
+    for inbound in proxy_tags {
+        let matching_rule = rules.iter().any(|rule| {
+            string_array_property(rule, "inboundTag")
+                .is_ok_and(|tags| tags.iter().any(|tag| tag == inbound))
+                && if tags.len() > 1 {
+                    string_property(rule, "balancerTag") == Some(expected_target.as_str())
+                } else {
+                    string_property(rule, "outboundTag") == Some(expected_target.as_str())
+                }
+        });
+        if !matching_rule {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("proxy inbound '{inbound}' lacks shared worker or blocked route"),
+            ));
+        }
+    }
+    if tags.len() > 1 {
+        let balancers = property_array(routing, "balancers", "routing.balancers")?;
+        let end = matching(routing, balancers, '[', ']')?;
+        let objects = array_objects(&routing[balancers + 1..end])?;
+        let pool = objects
+            .iter()
+            .find(|object| string_property(object, "tag") == Some("tor-shared-pool"))
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "shared Xray balancer missing")
+            })?;
+        let selector = property_array(pool, "selector", "routing.balancers[].selector")?;
+        let selector_end = matching(pool, selector, '[', ']')?;
+        let selected = pool[selector + 1..selector_end]
+            .split(',')
+            .map(|value| value.trim().trim_matches('"'))
+            .filter(|value| !value.is_empty())
+            .collect::<std::collections::BTreeSet<_>>();
+        let expected = tags
+            .iter()
+            .map(String::as_str)
+            .collect::<std::collections::BTreeSet<_>>();
+        if selected != expected {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "shared Xray balancer selector mismatch",
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn validate_custom_worker_config(path: &Path, workers: &[(usize, u16)]) -> io::Result<()> {
     let text = fs::read_to_string(path)?;
     let start = property_array(&text, "outbounds", "outbounds")?;
@@ -425,6 +726,50 @@ fn string_property<'a>(object: &'a str, key: &str) -> Option<&'a str> {
     let value = value.strip_prefix('"')?;
     let end = value.find('"')?;
     Some(&value[..end])
+}
+
+fn string_array_property(object: &str, key: &str) -> io::Result<Vec<String>> {
+    if !object.contains(&format!("\"{key}\"")) {
+        return Ok(Vec::new());
+    }
+    let start = property_array(object, key, key)?;
+    let end = matching(object, start, '[', ']')?;
+    let mut values = Vec::new();
+    let mut chars = object[start + 1..end].char_indices().peekable();
+    while let Some((offset, ch)) = chars.next() {
+        if ch != '"' {
+            continue;
+        }
+        let mut value = String::new();
+        let mut escaped = false;
+        let mut closed = false;
+        for (_, ch) in chars.by_ref() {
+            if escaped {
+                value.push(ch);
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                closed = true;
+                break;
+            } else {
+                value.push(ch);
+            }
+        }
+        if !closed {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Xray field '{key}' contains an unterminated string"),
+            ));
+        }
+        values.push(value);
+        let _ = offset;
+    }
+    Ok(values)
+}
+
+fn json_escape(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
 fn custom_worker_tag_id(tag: &str) -> Option<usize> {
@@ -936,6 +1281,127 @@ mod tests {
         assert!(generated.contains("\"selector\":[\"tor-1\"]"));
         assert!(generated.contains("\"balancerTag\":\"tor-pool\""));
         assert!(validate_custom_worker_config(&output, &[(1, 19060)]).is_ok());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    fn shared_fixture(label: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir =
+            std::env::temp_dir().join(format!("chetor-shared-xray-{label}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let template = dir.join("template.json");
+        let output = dir.join("runtime/xray.json");
+        fs::write(&template, custom_template()).unwrap();
+        (template, output)
+    }
+
+    #[test]
+    fn shared_generator_routes_mixed_pool_and_preserves_template_security() {
+        use crate::serving::{EligibleServingWorker as Worker, WorkerSubsystem as Pool};
+        let (template, output) = shared_fixture("mixed");
+        let original = fs::read_to_string(&template).unwrap();
+        let workers = vec![
+            Worker {
+                subsystem: Pool::Custom,
+                id: "1".into(),
+                socks_port: 19060,
+            },
+            Worker {
+                subsystem: Pool::Default,
+                id: "snowflake".into(),
+                socks_port: 20002,
+            },
+        ];
+        configure_shared_workers(&template, &output, &workers).unwrap();
+        let generated = fs::read_to_string(&output).unwrap();
+        assert_eq!(fs::read_to_string(&template).unwrap(), original);
+        assert!(generated.contains("fixture-id"));
+        assert!(generated.contains("fixture-cert") && generated.contains("fixture-key"));
+        assert!(generated.contains("\"tag\":\"tor-shared-default-snowflake\""));
+        assert!(generated.contains("\"tag\":\"tor-shared-custom-1\""));
+        assert!(!generated.contains("\"tag\":\"tor-default-snowflake\""));
+        assert!(!generated.contains("\"tag\":\"tor-1\""));
+        assert!(generated.contains("\"tag\":\"tor-shared-pool\""));
+        assert!(generated
+            .contains("\"selector\":[\"tor-shared-default-snowflake\",\"tor-shared-custom-1\"]"));
+        assert_eq!(
+            generated
+                .matches("\"balancerTag\":\"tor-shared-pool\"")
+                .count(),
+            2
+        );
+        assert!(validate_shared_worker_config(&output, &workers).is_ok());
+        let _ = fs::remove_dir_all(template.parent().unwrap());
+    }
+
+    #[test]
+    fn shared_generator_supports_single_worker_and_empty_fail_closed_pool() {
+        use crate::serving::{EligibleServingWorker as Worker, WorkerSubsystem as Pool};
+        let (template, output) = shared_fixture("single-empty");
+        let single = vec![Worker {
+            subsystem: Pool::Default,
+            id: "direct".into(),
+            socks_port: 20000,
+        }];
+        configure_shared_workers(&template, &output, &single).unwrap();
+        let generated = fs::read_to_string(&output).unwrap();
+        assert!(generated.contains("\"outboundTag\":\"tor-shared-default-direct\""));
+        assert!(!generated.contains("tor-shared-pool"));
+        assert!(validate_shared_worker_config(&output, &single).is_ok());
+
+        configure_shared_workers(&template, &output, &[]).unwrap();
+        let blocked = fs::read_to_string(&output).unwrap();
+        assert_eq!(blocked.matches("\"outboundTag\":\"blocked\"").count(), 2);
+        assert!(!blocked.contains("tor-shared-default-direct"));
+        assert!(!blocked.contains("tor-shared-pool"));
+        assert!(blocked.contains("\"protocol\":\"blackhole\""));
+        assert!(validate_shared_worker_config(&output, &[]).is_ok());
+        let _ = fs::remove_dir_all(template.parent().unwrap());
+    }
+
+    #[test]
+    fn shared_generator_rejects_invalid_pool_and_bad_blackhole_configuration() {
+        use crate::serving::{EligibleServingWorker as Worker, WorkerSubsystem as Pool};
+        let (template, output) = shared_fixture("invalid");
+        let invalid_port = Worker {
+            subsystem: Pool::Default,
+            id: "direct".into(),
+            socks_port: 19060,
+        };
+        assert!(configure_shared_workers(&template, &output, &[invalid_port]).is_err());
+        let source = fs::read_to_string(&template).unwrap();
+        fs::write(
+            &template,
+            source.replace("\"protocol\":\"blackhole\"", "\"protocol\":\"freedom\""),
+        )
+        .unwrap();
+        assert!(configure_shared_workers(&template, &output, &[]).is_err());
+        let _ = fs::remove_dir_all(template.parent().unwrap());
+    }
+
+    #[test]
+    fn shared_routes_precede_direct_fallback_rules() {
+        use crate::serving::{EligibleServingWorker as Worker, WorkerSubsystem as Pool};
+        let dir = std::env::temp_dir().join(format!("chetor-shared-order-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let template = dir.join("template.json");
+        let output = dir.join("runtime.json");
+        fs::write(
+            &template,
+            r#"{"inbounds":[{"tag":"proxy-in"}],"outbounds":[{"tag":"freedom","protocol":"freedom"},{"tag":"blocked","protocol":"blackhole"}],"routing":{"rules":[{"type":"field","outboundTag":"freedom"},{"type":"field","inboundTag":["proxy-in"],"outboundTag":"freedom"}]}}"#,
+        )
+        .unwrap();
+        let worker = Worker {
+            subsystem: Pool::Custom,
+            id: "1".into(),
+            socks_port: 19060,
+        };
+        configure_shared_workers(&template, &output, &[worker]).unwrap();
+        let generated = fs::read_to_string(&output).unwrap();
+        let routing = generated.split("\"routing\":").nth(1).unwrap();
+        assert!(routing.find("inboundTag").unwrap() < routing.find("outboundTag").unwrap());
+        assert!(routing.contains("\"outboundTag\":\"tor-shared-custom-1\""));
         let _ = fs::remove_dir_all(dir);
     }
     #[test]

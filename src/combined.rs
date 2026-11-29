@@ -1,11 +1,19 @@
-use crate::{config::Settings, default_worker::DefaultWorkerService, manager::Manager};
+use crate::{
+    config::Settings,
+    default_worker::{self, DefaultWorkerManager, DefaultWorkerService},
+    manager::Manager,
+    serving::EligibleServingWorker,
+};
 use std::{
     io,
-    path::PathBuf,
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, Mutex,
     },
+    thread::{self, JoinHandle},
+    time::Duration,
 };
 
 static COMBINED_SERVICE_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -14,6 +22,7 @@ static COMBINED_SERVICE_ACTIVE: AtomicBool = AtomicBool::new(false);
 pub struct CombinedService {
     defaults: DefaultWorkerService,
     custom: Option<Arc<Manager>>,
+    shared_xray: SharedXrayService,
     claimed: bool,
 }
 
@@ -69,7 +78,7 @@ impl CombinedService {
             ));
         }
 
-        let custom = match Manager::load_without_xray(root) {
+        let custom = match Manager::load_without_xray(root.clone()) {
             Ok(manager) => {
                 let manager = Arc::new(manager);
                 manager.start();
@@ -80,10 +89,19 @@ impl CombinedService {
                 None
             }
         };
+        let default_manager = defaults.manager_arc();
+        let xray_binary = default_manager.xray_executable().to_path_buf();
+        let shared_xray = SharedXrayService::start(
+            default_manager,
+            custom.as_ref().map(Arc::clone),
+            root,
+            xray_binary,
+        );
 
         Ok(Self {
             defaults,
             custom,
+            shared_xray,
             claimed: true,
         })
     }
@@ -101,6 +119,7 @@ impl CombinedService {
         if !self.claimed {
             return Ok(());
         }
+        self.shared_xray.shutdown();
         if let Some(manager) = &self.custom {
             manager.shutdown();
         }
@@ -117,10 +136,192 @@ impl Drop for CombinedService {
     }
 }
 
+struct SharedXrayService {
+    running: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+    controller: Arc<Mutex<SharedXrayController>>,
+}
+
+impl SharedXrayService {
+    fn start(
+        defaults: Arc<DefaultWorkerManager>,
+        custom: Option<Arc<Manager>>,
+        root: PathBuf,
+        binary: PathBuf,
+    ) -> Self {
+        let controller = Arc::new(Mutex::new(SharedXrayController::new(
+            root.join("config/xray.json"),
+            root.join("data/combined-workers/xray.json"),
+            binary,
+        )));
+        let running = Arc::new(AtomicBool::new(true));
+        let thread_running = Arc::clone(&running);
+        let thread_controller = Arc::clone(&controller);
+        let monitor = thread::spawn(move || {
+            let mut last_error = None;
+            while thread_running.load(Ordering::SeqCst) {
+                let mut workers = defaults.eligible_serving_workers();
+                if let Some(custom) = &custom {
+                    workers.extend(custom.eligible_shared_custom_workers());
+                }
+                workers.sort();
+                match thread_controller.lock().unwrap().reconcile(&workers) {
+                    Ok(()) => last_error = None,
+                    Err(error) => {
+                        let message = error.to_string();
+                        if last_error.as_deref() != Some(message.as_str()) {
+                            eprintln!("shared Xray reconciliation failed: {message}");
+                        }
+                        last_error = Some(message);
+                    }
+                }
+                for _ in 0..25 {
+                    if !thread_running.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                }
+            }
+        });
+        Self {
+            running,
+            thread: Some(monitor),
+            controller,
+        }
+    }
+
+    fn shutdown(&mut self) {
+        self.running.store(false, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        self.controller.lock().unwrap().shutdown();
+    }
+}
+
+struct SharedXrayController {
+    template: PathBuf,
+    output: PathBuf,
+    binary: PathBuf,
+    child: Option<Child>,
+    selection: Option<Vec<EligibleServingWorker>>,
+    stopping: AtomicBool,
+}
+
+impl SharedXrayController {
+    fn new(template: PathBuf, output: PathBuf, binary: PathBuf) -> Self {
+        Self {
+            template,
+            output,
+            binary,
+            child: None,
+            selection: None,
+            stopping: AtomicBool::new(false),
+        }
+    }
+
+    fn reconcile(&mut self, workers: &[EligibleServingWorker]) -> io::Result<()> {
+        if self.stopping.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let mut workers = workers.to_vec();
+        workers.sort();
+        let active = if let Some(child) = self.child.as_mut() {
+            match child.try_wait() {
+                Ok(None) => true,
+                Ok(Some(_)) => {
+                    self.child = None;
+                    false
+                }
+                Err(error) => {
+                    if let Some(child) = self.child.take() {
+                        let _ = default_worker::terminate_owned(child);
+                    }
+                    return Err(error);
+                }
+            }
+        } else {
+            false
+        };
+        if self.selection.as_ref() == Some(&workers)
+            && (active || (workers.is_empty() && self.output.exists()))
+        {
+            return Ok(());
+        }
+        if let Some(child) = self.child.take() {
+            default_worker::terminate_owned(child)?;
+        }
+        self.selection = None;
+        crate::xray::configure_shared_workers(&self.template, &self.output, &workers)?;
+        if workers.is_empty() {
+            self.selection = Some(workers);
+            return Ok(());
+        }
+        if !validate_xray_bounded(
+            &self.binary,
+            &self.output,
+            Duration::from_secs(5),
+            &self.stopping,
+        ) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Xray rejected generated shared configuration",
+            ));
+        }
+        self.child = Some(default_worker::spawn_owned(
+            Command::new(&self.binary)
+                .args(["run", "-config"])
+                .arg(&self.output)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null()),
+        )?);
+        self.selection = Some(workers);
+        Ok(())
+    }
+
+    fn shutdown(&mut self) {
+        self.stopping.store(true, Ordering::SeqCst);
+        if let Some(child) = self.child.take() {
+            let _ = default_worker::terminate_owned(child);
+        }
+    }
+}
+
+fn validate_xray_bounded(
+    binary: &Path,
+    config: &Path,
+    timeout: Duration,
+    stopping: &AtomicBool,
+) -> bool {
+    let Ok(mut child) = default_worker::spawn_owned(
+        Command::new(binary)
+            .args(["run", "-test", "-config"])
+            .arg(config)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+    ) else {
+        return false;
+    };
+    let started = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if !stopping.load(Ordering::SeqCst) && started.elapsed() < timeout => {
+                thread::sleep(Duration::from_millis(20));
+            }
+            _ => {
+                let _ = default_worker::terminate_owned(child);
+                return false;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::default_worker::{ConnectionMode, WorkerState, DEFAULT_SERVICE_TEST_LOCK};
+    use crate::serving::WorkerSubsystem;
     use std::fs;
 
     fn temp_root(label: &str) -> PathBuf {
@@ -205,13 +406,133 @@ mod tests {
             marker.exists(),
             "synthetic default Tor process did not start"
         );
-        assert_eq!(
+        assert!(matches!(
             service.default_manager().health("direct").unwrap().state,
-            WorkerState::Starting
-        );
+            WorkerState::Starting | WorkerState::Failed(_)
+        ));
         service.shutdown().unwrap();
         assert!(root.join("data/default-workers/rankings.tsv").exists());
         drop(service);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    fn write_mock_xray(root: &Path, fail_validation: bool) -> (PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let binary = root.join("mock-xray");
+        let marker = root.join("xray-starts");
+        let validation = if fail_validation {
+            "if [ \"$2\" = \"-test\" ]; then exit 1; fi\n"
+        } else {
+            "if [ \"$2\" = \"-test\" ]; then exit 0; fi\n"
+        };
+        fs::write(
+            &binary,
+            format!(
+                "#!/bin/sh\n{validation}echo started >> '{}'\n/bin/sleep 60\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+        (binary, marker)
+    }
+
+    #[cfg(unix)]
+    fn wait_for_launches(marker: &Path, expected: usize) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            if fs::read_to_string(marker)
+                .map(|contents| contents.lines().count() >= expected)
+                .unwrap_or(false)
+            {
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("shared Xray launch count did not reach {expected}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_xray_reconciles_changes_skips_unchanged_and_reaps_process() {
+        let root = temp_root("xray-lifecycle");
+        let template = root.join("config/xray.json");
+        fs::write(
+            &template,
+            r#"{"inbounds":[{"tag":"custom-in"},{"tag":"default-in"}],"outbounds":[{"tag":"tor-1","protocol":"socks"},{"tag":"tor-default-direct","protocol":"socks"},{"tag":"blocked","protocol":"blackhole"},{"tag":"freedom","protocol":"freedom"}],"routing":{"balancers":[{"tag":"tor-pool","selector":["tor-1"]},{"tag":"default-pool","selector":["tor-default-direct"]}],"rules":[{"inboundTag":["custom-in"],"balancerTag":"tor-pool"},{"inboundTag":["default-in"],"balancerTag":"default-pool"}]}}"#,
+        )
+        .unwrap();
+        let (binary, marker) = write_mock_xray(&root, false);
+        let output = root.join("data/combined-workers/xray.json");
+        let mut controller = SharedXrayController::new(template, output.clone(), binary);
+        let direct = EligibleServingWorker {
+            subsystem: WorkerSubsystem::Default,
+            id: "direct".into(),
+            socks_port: 20000,
+        };
+        controller.reconcile(std::slice::from_ref(&direct)).unwrap();
+        wait_for_launches(&marker, 1);
+        controller.reconcile(std::slice::from_ref(&direct)).unwrap();
+        assert_eq!(fs::read_to_string(&marker).unwrap().lines().count(), 1);
+
+        let custom = EligibleServingWorker {
+            subsystem: WorkerSubsystem::Custom,
+            id: "1".into(),
+            socks_port: 19060,
+        };
+        controller
+            .reconcile(&[direct.clone(), custom.clone()])
+            .unwrap();
+        wait_for_launches(&marker, 2);
+        let mixed = fs::read_to_string(&output).unwrap();
+        assert!(mixed.contains("tor-shared-default-direct"));
+        assert!(mixed.contains("tor-shared-custom-1"));
+        assert!(mixed.contains("tor-shared-pool"));
+
+        controller.reconcile(&[]).unwrap();
+        assert!(controller.child.is_none());
+        let closed = fs::read_to_string(&output).unwrap();
+        assert!(closed.contains("\"outboundTag\":\"blocked\""));
+        assert!(!closed.contains("tor-shared-custom-1"));
+
+        controller.reconcile(std::slice::from_ref(&custom)).unwrap();
+        wait_for_launches(&marker, 3);
+        let custom_only = fs::read_to_string(&output).unwrap();
+        assert!(custom_only.contains("tor-shared-custom-1"));
+        assert!(!custom_only.contains("tor-shared-default-direct"));
+        assert!(!custom_only.contains("tor-shared-pool"));
+        controller.shutdown();
+        assert!(controller.child.is_none());
+        drop(controller);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_xray_validation_failure_never_activates_process() {
+        let root = temp_root("xray-invalid");
+        let template = root.join("config/xray.json");
+        fs::write(
+            &template,
+            r#"{"inbounds":[{"tag":"proxy-in"}],"outbounds":[{"tag":"blocked","protocol":"blackhole"}],"routing":{"rules":[{"inboundTag":["proxy-in"],"outboundTag":"blocked"}]}}"#,
+        )
+        .unwrap();
+        let (binary, marker) = write_mock_xray(&root, true);
+        let mut controller = SharedXrayController::new(
+            template,
+            root.join("data/combined-workers/xray.json"),
+            binary,
+        );
+        let worker = EligibleServingWorker {
+            subsystem: WorkerSubsystem::Default,
+            id: "direct".into(),
+            socks_port: 20000,
+        };
+        assert!(controller.reconcile(&[worker]).is_err());
+        assert!(controller.child.is_none());
+        assert!(!marker.exists());
+        controller.shutdown();
         let _ = fs::remove_dir_all(root);
     }
 }

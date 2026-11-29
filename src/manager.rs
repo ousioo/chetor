@@ -5,6 +5,7 @@ use crate::{
     network_health::{self, NetworkHealthState, NetworkHealthTracker},
     network_identity::{IdentityStatus, NetworkIdentity, NetworkMetadata},
     scoring::{MeasurementKind, Score, HISTORY_LIMIT},
+    serving::{EligibleServingWorker, WorkerSubsystem},
     worker::{self, ProbeSummary, Worker},
 };
 use std::{
@@ -297,6 +298,44 @@ impl Manager {
                 }) && matches!(worker.reliability_state.as_str(), "healthy" | "acceptable")
             })
             .map(|worker| (worker.id, worker.port))
+            .collect()
+    }
+    pub(crate) fn eligible_shared_custom_workers(&self) -> Vec<EligibleServingWorker> {
+        let candidates = {
+            let state = self.inner.lock().unwrap();
+            state.workers[..self.serving_workers]
+                .iter()
+                .filter_map(|worker| {
+                    let id = worker.bridge_id.as_ref()?;
+                    let bridge = state
+                        .bridges
+                        .iter()
+                        .find(|bridge| bridge.safe_id() == *id)?;
+                    let score = state.scores.get(id)?;
+                    (bridge.enabled
+                        && score.rejected_at.is_none()
+                        && score.value >= 40
+                        && score
+                            .last_tester_result
+                            .is_some_and(MeasurementKind::successful)
+                        && matches!(worker.reliability_state.as_str(), "healthy" | "acceptable"))
+                    .then(|| EligibleServingWorker {
+                        subsystem: WorkerSubsystem::Custom,
+                        id: worker.id.to_string(),
+                        socks_port: worker.port,
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+        candidates
+            .into_iter()
+            .filter(|worker| {
+                worker
+                    .id
+                    .parse::<usize>()
+                    .ok()
+                    .is_some_and(|id| self.supervisor.process_alive(id).unwrap_or(false))
+            })
             .collect()
     }
     fn launch_xray(&self) {
@@ -2188,6 +2227,10 @@ mod tests {
         )
         .unwrap();
         let manager = Manager::load(root.clone()).unwrap();
+        let mock_child =
+            crate::default_worker::spawn_owned(std::process::Command::new("/bin/sleep").arg("60"))
+                .unwrap();
+        manager.supervisor.attach_child_for_test(1, mock_child);
         let bridge_id = manager.inner.lock().unwrap().bridges[0].safe_id();
         {
             let mut state = manager.inner.lock().unwrap();
@@ -2195,10 +2238,34 @@ mod tests {
             state.workers[0].reliability_state = "healthy".into();
             state.workers[1].bridge_id = Some(bridge_id.clone());
             state.workers[1].reliability_state = "bootstrapping".into();
-            state.workers[4].bridge_id = Some(bridge_id);
+            state.workers[4].bridge_id = Some(bridge_id.clone());
             state.workers[4].reliability_state = "healthy".into();
         }
         assert_eq!(manager.eligible_custom_xray_workers(), vec![(1, 19060)]);
+        assert!(manager.eligible_shared_custom_workers().is_empty());
+        {
+            let mut state = manager.inner.lock().unwrap();
+            state.scores.get_mut(&bridge_id).unwrap().record(
+                MeasurementKind::Excellent,
+                Some(500),
+                now(),
+                true,
+            );
+        }
+        let shared = manager.eligible_shared_custom_workers();
+        assert_eq!(shared.len(), 1, "tester slot must not enter shared pool");
+        assert_eq!(shared[0].id, "1");
+        assert_eq!(shared[0].socks_port, 19060);
+        manager
+            .inner
+            .lock()
+            .unwrap()
+            .scores
+            .get_mut(&bridge_id)
+            .unwrap()
+            .mark_rejected(now(), "quarantine fixture");
+        assert!(manager.eligible_shared_custom_workers().is_empty());
+        manager.supervisor.shutdown();
         let _ = fs::remove_dir_all(root);
     }
 

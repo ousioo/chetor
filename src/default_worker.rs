@@ -1,4 +1,5 @@
 use crate::config::Settings;
+use crate::serving::{EligibleServingWorker, WorkerSubsystem};
 use std::collections::VecDeque;
 use std::{
     fs,
@@ -481,6 +482,9 @@ impl DefaultWorkerService {
     pub fn manager(&self) -> &DefaultWorkerManager {
         &self.manager
     }
+    pub(crate) fn manager_arc(&self) -> Arc<DefaultWorkerManager> {
+        Arc::clone(&self.manager)
+    }
     #[cfg(test)]
     pub(crate) fn xray_enabled(&self) -> bool {
         !self.xray_disabled
@@ -789,6 +793,38 @@ impl DefaultWorkerManager {
             .collect::<Vec<_>>();
         ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         ranked
+    }
+    pub(crate) fn eligible_serving_workers(&self) -> Vec<EligibleServingWorker> {
+        self.workers
+            .iter()
+            .enumerate()
+            .filter_map(|(i, worker)| {
+                let process_alive = self.children.lock().unwrap()[i]
+                    .as_mut()
+                    .is_some_and(|child| child.try_wait().is_ok_and(|status| status.is_none()));
+                if !self.enabled[i]
+                    || !process_alive
+                    || self.health.lock().unwrap()[i].state != WorkerState::Bootstrapped
+                {
+                    return None;
+                }
+                let connected = {
+                    let connectivity = self.connectivity.lock().unwrap();
+                    connectivity[i].state == ConnectivityState::Connected
+                        && connectivity[i].consecutive_failures == 0
+                        && connectivity[i].last_success.is_some()
+                };
+                let has_history = self.rankings.lock().unwrap()[i].score().is_some();
+                (connected && has_history).then(|| EligibleServingWorker {
+                    subsystem: WorkerSubsystem::Default,
+                    id: worker.id.to_string(),
+                    socks_port: worker.socks_port,
+                })
+            })
+            .collect()
+    }
+    pub(crate) fn xray_executable(&self) -> &Path {
+        &self.xray_executable
     }
     pub fn ranking(&self, id: &str) -> Option<WorkerRanking> {
         self.workers
@@ -1320,7 +1356,7 @@ fn stop_child(child: &mut Option<Child>) -> io::Result<()> {
     Ok(())
 }
 
-fn spawn_owned(command: &mut Command) -> io::Result<Child> {
+pub(crate) fn spawn_owned(command: &mut Command) -> io::Result<Child> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -1329,7 +1365,7 @@ fn spawn_owned(command: &mut Command) -> io::Result<Child> {
     command.spawn()
 }
 
-fn terminate_owned(mut child: Child) -> io::Result<()> {
+pub(crate) fn terminate_owned(mut child: Child) -> io::Result<()> {
     #[cfg(unix)]
     {
         unsafe extern "C" {
@@ -1491,6 +1527,50 @@ mod tests {
         assert_eq!(manager.rankings().len(), 1);
         assert_eq!(manager.rankings()[0].0, "direct");
         drop(manager);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn common_default_eligibility_requires_enabled_bootstrapped_connected_history() {
+        let root = std::env::temp_dir().join(format!(
+            "chetor-default-shared-eligibility-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let mut settings = Settings::default();
+        settings.default_worker_obfs4_enabled = false;
+        let manager = DefaultWorkerManager::with_executable(&root, &settings, "mock");
+        manager.children.lock().unwrap()[0] =
+            Some(spawn_owned(Command::new("/bin/sleep").arg("60")).unwrap());
+        manager.children.lock().unwrap()[1] =
+            Some(spawn_owned(Command::new("/bin/sleep").arg("60")).unwrap());
+        manager.health.lock().unwrap()[0].state = WorkerState::Bootstrapped;
+        manager.connectivity.lock().unwrap()[0] = ConnectivityHealth {
+            state: ConnectivityState::Connected,
+            latency_ms: Some(500),
+            last_success: Some(1),
+            consecutive_failures: 0,
+        };
+        manager.rankings.lock().unwrap()[0].record(Measurement {
+            success: true,
+            latency_ms: Some(500),
+        });
+        manager.health.lock().unwrap()[1].state = WorkerState::Bootstrapped;
+        manager.connectivity.lock().unwrap()[1] = ConnectivityHealth {
+            state: ConnectivityState::Connected,
+            latency_ms: Some(100),
+            last_success: Some(1),
+            consecutive_failures: 0,
+        };
+        manager.rankings.lock().unwrap()[1].record(Measurement {
+            success: true,
+            latency_ms: Some(100),
+        });
+        let eligible = manager.eligible_serving_workers();
+        assert_eq!(eligible.len(), 1);
+        assert_eq!(eligible[0].id, "direct");
+        assert_eq!(eligible[0].socks_port, 20000);
+        manager.shutdown().unwrap();
         let _ = fs::remove_dir_all(root);
     }
 

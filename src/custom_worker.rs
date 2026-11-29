@@ -128,10 +128,26 @@ impl CustomWorkerSupervisor {
         }
     }
 
+    /// Observe process liveness without removing its handle; the lifecycle loop can still reap it.
+    pub fn process_alive(&self, id: usize) -> io::Result<bool> {
+        let index = self.slot(id)?;
+        let mut children = self.children.lock().unwrap();
+        let Some(child) = children[index].as_mut() else {
+            return Ok(false);
+        };
+        child.try_wait().map(|status| status.is_none())
+    }
+
     #[cfg(test)]
     fn child_id(&self, id: usize) -> Option<u32> {
         let index = self.slot(id).ok()?;
         self.children.lock().unwrap()[index].as_ref().map(Child::id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn attach_child_for_test(&self, id: usize, child: Child) {
+        let index = self.slot(id).unwrap();
+        self.children.lock().unwrap()[index] = Some(child);
     }
 
     /// Reject future starts, then terminate and reap every owned process group.
