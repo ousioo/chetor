@@ -75,6 +75,10 @@ pub struct Score {
     pub failure_streak: u32,
     pub rejected_at: Option<u64>,
     pub rejection_reason: Option<String>,
+    pub last_quarantined_at: Option<u64>,
+    pub last_quarantine_reason: Option<String>,
+    pub recovery_attempts: u32,
+    pub next_recovery_epoch: u64,
     pub history: VecDeque<Measurement>,
 }
 impl Default for Score {
@@ -96,6 +100,10 @@ impl Default for Score {
             failure_streak: 0,
             rejected_at: None,
             rejection_reason: None,
+            last_quarantined_at: None,
+            last_quarantine_reason: None,
+            recovery_attempts: 0,
+            next_recovery_epoch: 0,
             history: VecDeque::new(),
         }
     }
@@ -179,10 +187,16 @@ impl Score {
     pub fn mark_rejected(&mut self, now: u64, reason: &str) {
         self.rejected_at = Some(now);
         self.rejection_reason = Some(reason.to_string());
+        self.last_quarantined_at = Some(now);
+        self.last_quarantine_reason = Some(reason.to_string());
+        self.recovery_attempts = 0;
+        self.next_recovery_epoch = 0;
     }
     pub fn recover(&mut self) {
         self.rejected_at = None;
         self.rejection_reason = None;
+        self.recovery_attempts = 0;
+        self.next_recovery_epoch = 0;
     }
 }
 fn ewma(old: f64, sample: f64, alpha: f64) -> f64 {

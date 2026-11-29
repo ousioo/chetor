@@ -38,6 +38,7 @@ struct Inner {
     workers: Vec<Worker>,
     queue: VecDeque<String>,
     active_tests: HashSet<String>,
+    active_recovery_tests: HashSet<String>,
     tester_paused: bool,
     settings: Settings,
     events: Vec<String>,
@@ -155,6 +156,7 @@ impl Manager {
                 workers,
                 queue,
                 active_tests: HashSet::new(),
+                active_recovery_tests: HashSet::new(),
                 tester_paused: false,
                 settings,
                 events: vec!["manager loaded".into()],
@@ -1049,30 +1051,43 @@ impl Manager {
     }
     fn claim_test(&self, worker_id: usize) -> Option<(String, u64, u64)> {
         let mut state = self.inner.lock().unwrap();
-        if state.tester_paused || state.network_health.state != NetworkHealthState::Available {
+        if state.tester_paused
+            || state.network_health.state != NetworkHealthState::Available
+            || !(self.serving_workers + 1..=self.serving_workers + self.tester_workers)
+                .contains(&worker_id)
+        {
             return None;
         }
-        let mut chosen = None;
-        let queued = state.queue.len();
-        for _ in 0..queued {
-            let Some(id) = state.queue.pop_front() else {
-                break;
-            };
-            if state.active_tests.contains(&id) {
-                state.queue.push_back(id);
-            } else if state.bridges.iter().any(|b| b.safe_id() == id)
-                && !state
-                    .scores
-                    .get(&id)
-                    .is_some_and(|score| score.rejected_at.is_some())
-            {
-                chosen = Some(id);
-                break;
+        let now = now();
+        let mut chosen = recovery_candidate(
+            &state.bridges,
+            &state.scores,
+            &state.active_tests,
+            now,
+            state.settings.quarantine_retest_interval_seconds,
+        );
+        let is_recovery = chosen.is_some();
+        if chosen.is_none() {
+            let queued = state.queue.len();
+            for _ in 0..queued {
+                let Some(id) = state.queue.pop_front() else {
+                    break;
+                };
+                if state.active_tests.contains(&id) {
+                    state.queue.push_back(id);
+                } else if state.bridges.iter().any(|b| b.safe_id() == id)
+                    && !state
+                        .scores
+                        .get(&id)
+                        .is_some_and(|score| score.rejected_at.is_some())
+                {
+                    chosen = Some(id);
+                    break;
+                }
             }
         }
         if chosen.is_none() {
             let cooldown = state.settings.bridge_cooldown_seconds;
-            let now = now();
             chosen = state
                 .bridges
                 .iter()
@@ -1097,6 +1112,9 @@ impl Manager {
             let network_generation = state.network_generation;
             let health_generation = state.network_health.generation;
             state.active_tests.insert(id.clone());
+            if is_recovery {
+                state.active_recovery_tests.insert(id.clone());
+            }
             let w = &mut state.workers[worker_id - 1];
             w.bridge_id = Some(id.clone());
             w.stage = "queued".into();
@@ -1122,6 +1140,7 @@ impl Manager {
                 || state.network_health.generation != health_generation
             {
                 state.active_tests.remove(bridge_id);
+                state.active_recovery_tests.remove(bridge_id);
                 if state
                     .scores
                     .get(bridge_id)
@@ -1232,6 +1251,13 @@ impl Manager {
         let mut state = self.inner.lock().unwrap();
         let score_permitted = state.network_generation == network_generation
             && state.network_health.permits_measurements(health_generation);
+        let was_recovery_test = state.active_recovery_tests.remove(bridge_id);
+        let recovery_still_quarantined = score_permitted
+            && was_recovery_test
+            && state
+                .scores
+                .get(bridge_id)
+                .is_some_and(|score| score.rejected_at.is_some());
         if score_permitted {
             if let Some(score) = state.scores.get_mut(bridge_id) {
                 score.record(kind, latency, now, true);
@@ -1265,9 +1291,33 @@ impl Manager {
             .events
             .push(format!("Tor {worker_id} bridge test {stage}"));
         if score_permitted {
-            if let Some(reason) = quarantine_reason(&state, bridge_id, now) {
+            if recovery_still_quarantined {
+                let eligible = state
+                    .bridges
+                    .iter()
+                    .find(|bridge| bridge.safe_id() == bridge_id)
+                    .zip(state.scores.get(bridge_id))
+                    .is_some_and(|(bridge, score)| recovery_eligible(bridge, score));
+                if eligible {
+                    if let Some(score) = state.scores.get_mut(bridge_id) {
+                        score.recover();
+                    }
+                    state.events.push(
+                        "quarantined bridge recovered after successful local tester verification"
+                            .into(),
+                    );
+                } else {
+                    let interval = state.settings.quarantine_retest_interval_seconds;
+                    if let Some(score) = state.scores.get_mut(bridge_id) {
+                        schedule_recovery_retry(score, now, interval, !kind.successful());
+                    }
+                    state.events.push("quarantined bridge recovery did not meet serving eligibility; retry scheduled".into());
+                }
+            } else if let Some(reason) = quarantine_reason(&state, bridge_id, now) {
+                let interval = state.settings.quarantine_retest_interval_seconds;
                 if let Some(score) = state.scores.get_mut(bridge_id) {
                     score.mark_rejected(now, &reason);
+                    score.next_recovery_epoch = now.saturating_add(interval.min(86_400));
                 }
                 state.queue.retain(|id| id != bridge_id);
                 state.events.push(format!("bridge quarantined: {reason}"));
@@ -1518,6 +1568,63 @@ fn freshness(age: u64) -> i32 {
         0
     }
 }
+fn recovery_due_at(score: &Score, interval_seconds: u64) -> Option<u64> {
+    let quarantined_at = score.rejected_at?;
+    Some(if score.next_recovery_epoch == 0 {
+        quarantined_at.saturating_add(interval_seconds)
+    } else {
+        score.next_recovery_epoch
+    })
+}
+fn recovery_candidate(
+    bridges: &[Bridge],
+    scores: &HashMap<String, Score>,
+    active_tests: &HashSet<String>,
+    now: u64,
+    interval_seconds: u64,
+) -> Option<String> {
+    bridges
+        .iter()
+        .filter(|bridge| bridge.enabled)
+        .filter_map(|bridge| {
+            let id = bridge.safe_id();
+            if active_tests.contains(&id) {
+                return None;
+            }
+            let score = scores.get(&id)?;
+            let rejected_at = score.rejected_at?;
+            let due_at = recovery_due_at(score, interval_seconds)?;
+            (due_at <= now).then_some((rejected_at, id))
+        })
+        .min_by(|(left_at, left_id), (right_at, right_id)| {
+            left_at.cmp(right_at).then_with(|| left_id.cmp(right_id))
+        })
+        .map(|(_, id)| id)
+}
+fn recovery_eligible(bridge: &Bridge, score: &Score) -> bool {
+    bridge.enabled
+        && score.value >= 40
+        && score
+            .last_tester_result
+            .is_some_and(MeasurementKind::successful)
+}
+fn recovery_backoff_seconds(interval_seconds: u64, attempts: u32) -> u64 {
+    let multiplier = 1u64
+        .checked_shl(attempts.saturating_sub(1).min(31))
+        .unwrap_or(u64::MAX);
+    interval_seconds.saturating_mul(multiplier).min(86_400)
+}
+fn schedule_recovery_retry(score: &mut Score, now: u64, interval_seconds: u64, failed: bool) {
+    if failed {
+        score.recovery_attempts = score.recovery_attempts.saturating_add(1);
+    }
+    let delay = if failed {
+        recovery_backoff_seconds(interval_seconds, score.recovery_attempts.max(1))
+    } else {
+        interval_seconds.min(86_400)
+    };
+    score.next_recovery_epoch = now.saturating_add(delay);
+}
 fn quarantine_reason(state: &Inner, bridge_id: &str, now: u64) -> Option<String> {
     let settings = &state.settings;
     if !settings.auto_remove_low_score {
@@ -1562,7 +1669,7 @@ fn quarantine_reason(state: &Inner, bridge_id: &str, now: u64) -> Option<String>
     })
 }
 fn settings_json(s: &Settings) -> String {
-    format!("{{\"health_check_seconds\":{},\"failure_threshold\":{},\"slow_latency_ms\":{},\"excellent_latency_ms\":{},\"slow_checks_threshold\":{},\"recovery_success_checks\":{},\"bootstrap_timeout_seconds\":{},\"auto_remove_low_score\":{},\"auto_remove_min_tests\":{},\"auto_remove_below_score\":{},\"tester_interval_seconds\":{},\"bridge_cooldown_seconds\":{},\"automatic_rotation\":{},\"selection_strategy\":\"{}\",\"custom_serving_workers\":{},\"custom_tester_workers\":{},\"network_probe_destinations\":\"{}\"}}", s.health_check_seconds,s.failure_threshold,s.slow_latency_ms,s.excellent_latency_ms,s.slow_checks_threshold,s.recovery_success_checks,s.bootstrap_timeout_seconds,s.auto_remove_low_score,s.auto_remove_min_tests,s.auto_remove_below_score,s.tester_interval_seconds,s.bridge_cooldown_seconds,s.automatic_rotation,esc(&s.selection_strategy),s.custom_serving_workers,s.custom_tester_workers,esc(&s.network_probe_destinations))
+    format!("{{\"health_check_seconds\":{},\"failure_threshold\":{},\"slow_latency_ms\":{},\"excellent_latency_ms\":{},\"slow_checks_threshold\":{},\"recovery_success_checks\":{},\"bootstrap_timeout_seconds\":{},\"auto_remove_low_score\":{},\"auto_remove_min_tests\":{},\"auto_remove_below_score\":{},\"tester_interval_seconds\":{},\"bridge_cooldown_seconds\":{},\"automatic_rotation\":{},\"selection_strategy\":\"{}\",\"custom_serving_workers\":{},\"custom_tester_workers\":{},\"network_probe_destinations\":\"{}\",\"quarantine_retest_interval_seconds\":{}}}", s.health_check_seconds,s.failure_threshold,s.slow_latency_ms,s.excellent_latency_ms,s.slow_checks_threshold,s.recovery_success_checks,s.bootstrap_timeout_seconds,s.auto_remove_low_score,s.auto_remove_min_tests,s.auto_remove_below_score,s.tester_interval_seconds,s.bridge_cooldown_seconds,s.automatic_rotation,esc(&s.selection_strategy),s.custom_serving_workers,s.custom_tester_workers,esc(&s.network_probe_destinations),s.quarantine_retest_interval_seconds)
 }
 fn network_health_name(state: NetworkHealthState) -> &'static str {
     match state {
@@ -1804,7 +1911,7 @@ fn score_entry(id: &str, s: &Score) -> String {
         })
         .collect::<Vec<_>>()
         .join(";");
-    format!("{{\"id\":\"{}\",\"value\":{},\"successes\":{},\"connection_failures\":{},\"bootstrap_failures\":{},\"completed_tests\":{},\"tester_tests\":{},\"avg_latency_ms\":{},\"bootstrap_reliability\":{:.4},\"connectivity_reliability\":{:.4},\"last_test_epoch\":{},\"last_tester_result\":{},\"last_success_epoch\":{},\"last_failure_epoch\":{},\"failure_streak\":{},\"rejected_at\":{},\"rejection_reason\":{},\"history\":\"{}\"}}", esc(id),s.value,s.successes,s.connection_failures,s.bootstrap_failures,s.completed_tests,s.tester_tests,optnum(s.avg_latency_ms),s.bootstrap_reliability,s.connectivity_reliability,s.last_test_epoch,optstr(&s.last_tester_result.map(|k|k.as_str().to_string())),s.last_success_epoch,s.last_failure_epoch,s.failure_streak,optnum(s.rejected_at),optstr(&s.rejection_reason),history)
+    format!("{{\"id\":\"{}\",\"value\":{},\"successes\":{},\"connection_failures\":{},\"bootstrap_failures\":{},\"completed_tests\":{},\"tester_tests\":{},\"avg_latency_ms\":{},\"bootstrap_reliability\":{:.4},\"connectivity_reliability\":{:.4},\"last_test_epoch\":{},\"last_tester_result\":{},\"last_success_epoch\":{},\"last_failure_epoch\":{},\"failure_streak\":{},\"rejected_at\":{},\"rejection_reason\":{},\"last_quarantined_at\":{},\"last_quarantine_reason\":{},\"recovery_attempts\":{},\"next_recovery_epoch\":{},\"history\":\"{}\"}}", esc(id),s.value,s.successes,s.connection_failures,s.bootstrap_failures,s.completed_tests,s.tester_tests,optnum(s.avg_latency_ms),s.bootstrap_reliability,s.connectivity_reliability,s.last_test_epoch,optstr(&s.last_tester_result.map(|k|k.as_str().to_string())),s.last_success_epoch,s.last_failure_epoch,s.failure_streak,optnum(s.rejected_at),optstr(&s.rejection_reason),optnum(s.last_quarantined_at),optstr(&s.last_quarantine_reason),s.recovery_attempts,s.next_recovery_epoch,history)
 }
 fn load_scores(path: &std::path::Path) -> HashMap<String, Score> {
     let Ok(text) = fs::read_to_string(path) else {
@@ -1837,6 +1944,12 @@ fn load_scores(path: &std::path::Path) -> HashMap<String, Score> {
             score.failure_streak = number(line, "failure_streak").min(u32::MAX as u64) as u32;
             score.rejected_at = optional_number(line, "rejected_at");
             score.rejection_reason = field(line, "rejection_reason");
+            score.last_quarantined_at =
+                optional_number(line, "last_quarantined_at").or(score.rejected_at);
+            score.last_quarantine_reason =
+                field(line, "last_quarantine_reason").or_else(|| score.rejection_reason.clone());
+            score.recovery_attempts = number(line, "recovery_attempts").min(u32::MAX as u64) as u32;
+            score.next_recovery_epoch = number(line, "next_recovery_epoch");
             if let Some(history) = field(line, "history") {
                 for item in history.split(';').filter(|v| !v.is_empty()) {
                     let p = item.split(':').collect::<Vec<_>>();
@@ -2162,6 +2275,256 @@ mod tests {
     }
 
     #[test]
+    fn recovery_scheduler_chooses_oldest_due_quarantine_and_skips_active() {
+        assert_eq!(recovery_backoff_seconds(1800, 1), 1800);
+        assert_eq!(recovery_backoff_seconds(1800, 2), 3600);
+        assert_eq!(recovery_backoff_seconds(1800, 20), 86_400);
+        let bridges = ["old", "new", "future"]
+            .into_iter()
+            .map(|name| {
+                Bridge::parse(&format!("obfs4 {name}.example:443 cert=x iat-mode=0")).unwrap()
+            })
+            .collect::<Vec<_>>();
+        let mut scores = HashMap::new();
+        for (bridge, quarantined_at, due) in [
+            (&bridges[0], 100, 200),
+            (&bridges[1], 150, 200),
+            (&bridges[2], 50, 201),
+        ] {
+            let mut score = Score::default();
+            score.mark_rejected(quarantined_at, "fixture");
+            score.next_recovery_epoch = due;
+            scores.insert(bridge.safe_id(), score);
+        }
+        let active = HashSet::new();
+        assert_eq!(
+            recovery_candidate(&bridges, &scores, &active, 200, 1800),
+            Some(bridges[0].safe_id())
+        );
+        let active = HashSet::from([bridges[0].safe_id()]);
+        assert_eq!(
+            recovery_candidate(&bridges, &scores, &active, 200, 1800),
+            Some(bridges[1].safe_id())
+        );
+    }
+
+    #[test]
+    fn quarantined_bridge_recovery_requires_success_and_persists_retry_state() {
+        let root = std::env::temp_dir().join(format!("chetor-recovery-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("config")).unwrap();
+        let line = "obfs4 recovery.example:443 cert=fixture iat-mode=0";
+        fs::write(root.join("config/bridges.txt"), format!("{line}\n")).unwrap();
+        fs::write(
+            root.join("config/chetor.toml"),
+            "quarantine_retest_interval_seconds=60\n",
+        )
+        .unwrap();
+        let bridge = Bridge::parse(line).unwrap();
+        let id = bridge.safe_id();
+        let manager = Manager::load(root.clone()).unwrap();
+        {
+            let mut state = manager.inner.lock().unwrap();
+            mark_network_available(&mut state.network_health);
+            let score = state.scores.get_mut(&id).unwrap();
+            score.mark_rejected(now().saturating_sub(3600), "prior failure");
+            score.next_recovery_epoch = now().saturating_sub(1);
+        }
+        let claimed = manager
+            .claim_test(5)
+            .expect("due quarantine should claim tester");
+        assert_eq!(claimed.0, id);
+        assert!(
+            manager.claim_test(6).is_none(),
+            "same quarantined bridge cannot be tested twice"
+        );
+        manager.finish_tester(
+            5,
+            &id,
+            MeasurementKind::ConnectionFailure,
+            None,
+            "synthetic failure",
+            claimed.1,
+            claimed.2,
+        );
+        {
+            let state = manager.inner.lock().unwrap();
+            let score = &state.scores[&id];
+            assert!(score.rejected_at.is_some());
+            assert_eq!(score.last_quarantined_at, score.rejected_at);
+            assert_eq!(score.recovery_attempts, 1);
+            assert!(score.next_recovery_epoch >= now() + 60);
+            assert!(score.history.back().unwrap().kind == MeasurementKind::ConnectionFailure);
+        }
+        let score_path = manager.inner.lock().unwrap().score_path.clone();
+        drop(manager);
+        let unknown = NetworkIdentity::new(None, NetworkMetadata::default()).unwrap();
+        let restored = load_network_scores(&root, &unknown, &score_path);
+        assert_eq!(restored[&id].recovery_attempts, 1);
+        assert!(restored[&id].rejected_at.is_some());
+        assert!(restored[&id].next_recovery_epoch > now());
+
+        let restarted = Manager::load(root.clone()).unwrap();
+        {
+            let mut state = restarted.inner.lock().unwrap();
+            mark_network_available(&mut state.network_health);
+            state.scores.get_mut(&id).unwrap().next_recovery_epoch = now().saturating_sub(1);
+            save_scores(&state.score_path, &state.scores).unwrap();
+        }
+        let claimed = restarted.claim_test(5).unwrap();
+        assert_eq!(claimed.0, id);
+        restarted.finish_tester(
+            5,
+            &id,
+            MeasurementKind::Excellent,
+            Some(400),
+            "synthetic success",
+            claimed.1,
+            claimed.2,
+        );
+        let state = restarted.inner.lock().unwrap();
+        let score = &state.scores[&id];
+        assert!(
+            score.rejected_at.is_none(),
+            "successful eligible test releases quarantine"
+        );
+        assert!(
+            score.last_quarantined_at.is_some(),
+            "historical quarantine remains"
+        );
+        assert_eq!(
+            score.last_quarantine_reason.as_deref(),
+            Some("prior failure")
+        );
+        assert!(!state.active_tests.contains(&id));
+        drop(state);
+        drop(restarted);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn recovery_waits_for_available_network_and_existing_tester_workers() {
+        let root =
+            std::env::temp_dir().join(format!("chetor-recovery-gates-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("config")).unwrap();
+        let line = "obfs4 gate.example:443 cert=fixture iat-mode=0";
+        fs::write(root.join("config/bridges.txt"), format!("{line}\n")).unwrap();
+        let manager = Manager::load(root.clone()).unwrap();
+        let id = Bridge::parse(line).unwrap().safe_id();
+        {
+            let mut state = manager.inner.lock().unwrap();
+            let score = state.scores.get_mut(&id).unwrap();
+            score.mark_rejected(now().saturating_sub(3600), "fixture");
+            score.next_recovery_epoch = now().saturating_sub(1);
+            assert_eq!(state.network_health.state, NetworkHealthState::Unknown);
+        }
+        assert!(manager.claim_test(5).is_none());
+        assert!(
+            manager.claim_test(1).is_none(),
+            "serving workers cannot claim tester work"
+        );
+        drop(manager);
+
+        fs::write(
+            root.join("config/chetor.toml"),
+            "custom_serving_workers=1\ncustom_tester_workers=0\n",
+        )
+        .unwrap();
+        let no_testers = Manager::load(root.clone()).unwrap();
+        mark_network_available(&mut no_testers.inner.lock().unwrap().network_health);
+        assert_eq!(no_testers.claim_test(2), None);
+        assert_eq!(no_testers.tester_workers, 0);
+        drop(no_testers);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn recovery_result_crossing_health_transition_is_discarded() {
+        let root =
+            std::env::temp_dir().join(format!("chetor-recovery-stale-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("config")).unwrap();
+        let line = "obfs4 stale-recovery.example:443 cert=fixture iat-mode=0";
+        fs::write(root.join("config/bridges.txt"), format!("{line}\n")).unwrap();
+        let manager = Manager::load(root.clone()).unwrap();
+        let id = Bridge::parse(line).unwrap().safe_id();
+        {
+            let mut state = manager.inner.lock().unwrap();
+            mark_network_available(&mut state.network_health);
+            let score = state.scores.get_mut(&id).unwrap();
+            score.mark_rejected(now().saturating_sub(3600), "fixture");
+            score.next_recovery_epoch = now().saturating_sub(1);
+        }
+        let claimed = manager.claim_test(5).unwrap();
+        {
+            let mut state = manager.inner.lock().unwrap();
+            state.network_health.generation = state.network_health.generation.wrapping_add(1);
+        }
+        manager.finish_tester(
+            5,
+            &id,
+            MeasurementKind::Excellent,
+            Some(100),
+            "stale success",
+            claimed.1,
+            claimed.2,
+        );
+        let state = manager.inner.lock().unwrap();
+        let score = &state.scores[&id];
+        assert!(score.rejected_at.is_some());
+        assert_eq!(score.recovery_attempts, 0);
+        assert!(score.history.is_empty());
+        assert!(!state.active_tests.contains(&id));
+        assert!(!state.active_recovery_tests.contains(&id));
+        drop(state);
+        drop(manager);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn recovery_scheduling_and_quarantine_are_network_specific() {
+        let root =
+            std::env::temp_dir().join(format!("chetor-recovery-network-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let bridge = Bridge::parse("obfs4 network.example:443 cert=fixture iat-mode=0").unwrap();
+        let id = bridge.safe_id();
+        let network_a =
+            NetworkIdentity::new(Some("network-a"), NetworkMetadata::default()).unwrap();
+        let network_b =
+            NetworkIdentity::new(Some("network-b"), NetworkMetadata::default()).unwrap();
+        let mut score = Score::default();
+        score.mark_rejected(100, "network-a only");
+        score.next_recovery_epoch = 200;
+        let path_a = network_scores_path(&root, &network_a);
+        save_scores(&path_a, &HashMap::from([(id.clone(), score)])).unwrap();
+        let scores_a = load_network_scores(&root, &network_a, &path_a);
+        let path_b = network_scores_path(&root, &network_b);
+        let scores_b = load_network_scores(&root, &network_b, &path_b);
+        assert_eq!(
+            recovery_candidate(
+                std::slice::from_ref(&bridge),
+                &scores_a,
+                &HashSet::new(),
+                200,
+                1800
+            ),
+            Some(id)
+        );
+        assert_eq!(
+            recovery_candidate(
+                std::slice::from_ref(&bridge),
+                &scores_b,
+                &HashSet::new(),
+                200,
+                1800
+            ),
+            None
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn bridge_import_counts_canonical_duplicates_and_persists_scores() {
         let root = std::env::temp_dir().join(format!("chetor-import-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
@@ -2216,6 +2579,7 @@ mod tests {
             workers: (1..=6).map(Worker::new).collect(),
             queue: VecDeque::new(),
             active_tests: HashSet::new(),
+            active_recovery_tests: HashSet::new(),
             tester_paused: false,
             settings: Settings::default(),
             events: Vec::new(),
@@ -2257,6 +2621,7 @@ mod tests {
             workers: (1..=6).map(Worker::new).collect(),
             queue: VecDeque::new(),
             active_tests: HashSet::new(),
+            active_recovery_tests: HashSet::new(),
             tester_paused: false,
             settings: Settings::default(),
             events: Vec::new(),
@@ -2414,6 +2779,7 @@ mod tests {
             workers,
             queue: VecDeque::new(),
             active_tests: HashSet::new(),
+            active_recovery_tests: HashSet::new(),
             tester_paused: false,
             settings: Settings::default(),
             events: Vec::new(),
@@ -2966,6 +3332,7 @@ mod tests {
             workers: (1..=6).map(Worker::new).collect(),
             queue: VecDeque::new(),
             active_tests: HashSet::new(),
+            active_recovery_tests: HashSet::new(),
             tester_paused: false,
             settings: Settings::default(),
             events: Vec::new(),
