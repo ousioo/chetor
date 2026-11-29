@@ -48,7 +48,61 @@ Five permanent worker modes have dedicated SOCKS ports `20000`–`20004`, contro
 
 Run `chetor serve-combined` to supervise default and custom Tor workers in one daemon. Both subsystems keep separate managers, process ownership, health, rankings and recovery policies; either subsystem can operate while the other has no eligible workers. Combined mode suppresses both private Xray processes and runs one shared Xray gateway. Its immutable source template is `config/xray.json`; generated runtime config is `data/combined-workers/xray.json`. Only healthy, enabled, verified serving workers enter the shared pool; custom testers and quarantined bridges stay excluded. Candidate ordering is stable: default modes first, then custom worker ID. Xray uses one `leastPing` balancer for multiple workers, and a direct outbound for one worker. Subsystem ranking formulas are not compared. Empty pools route proxy inbounds to the `blocked` blackhole; invalid generation or Xray validation leaves Xray stopped. Routing reconciles every 2.5 seconds and unchanged worker sets do not restart Xray. Combined mode supports the management API and coordinated SIGTERM/SIGINT shutdown. Standalone modes retain their existing private Xray routing.
 
-Combined Xray generation rejects missing or duplicate inbound tags, missing listener addresses, unsupported inbound types, unauthenticated client-facing HTTP/SOCKS/mixed/VLESS listeners, and non-loopback protocol fallback targets. Every accepted proxy inbound routes only to the eligible shared Tor pool; configured blackhole rules stay ahead of worker routes. Empty pools use the `blocked` blackhole. Set `CHETOR_XRAY_ALLOW_WILDCARD_BIND=true` only when Xray must bind a container wildcard; this does not authorize host-side port publication or replace host firewall controls. Unauthenticated loopback test inbounds require both `CHETOR_ENV=development` and `CHETOR_XRAY_DEV_ALLOW_UNAUTHENTICATED_LOOPBACK=true`; non-loopback listeners still require authentication.
+Combined Xray generation rejects missing or duplicate inbound tags, missing listener addresses, unsupported inbound types, unauthenticated client-facing HTTP/SOCKS/mixed/VLESS listeners, and non-loopback protocol fallback targets. Every accepted proxy inbound routes only to the eligible shared Tor pool; generated private, loopback, and link-local IP blocks route to the `blocked` blackhole before worker routes. `routing.domainStrategy` is set to `IPOnDemand` so domain destinations resolving to blocked ranges receive the same protection. Empty pools use the `blocked` blackhole. Set `CHETOR_XRAY_ALLOW_WILDCARD_BIND=true` only when Xray must bind a container wildcard; this does not authorize host-side port publication or replace host firewall controls. Unauthenticated loopback test inbounds require both `CHETOR_ENV=development` and `CHETOR_XRAY_DEV_ALLOW_UNAUTHENTICATED_LOOPBACK=true`; non-loopback listeners still require authentication.
+
+### Unified VLESS TLS, HTTPS CONNECT, and mixed proxy listeners
+
+Combined mode accepts a VLESS TCP+TLS inbound with an ALPN `http/1.1` fallback to a separately declared, authenticated HTTP inbound bound only to `127.0.0.1`. Xray then serves VLESS and HTTPS CONNECT on the VLESS TLS socket. A distinct Xray `mixed` inbound accepts authenticated HTTP proxy and SOCKS5 on one listener; set `udp` to `false`. Example template fragment (synthetic credentials and certificate paths only):
+
+```json
+{
+  "inbounds": [
+    {
+      "tag": "vless-tls",
+      "listen": "127.0.0.1",
+      "port": 443,
+      "protocol": "vless",
+      "settings": {
+        "clients": [{"id": "00000000-0000-4000-8000-000000000001"}],
+        "decryption": "none",
+        "fallbacks": [{"alpn": "http/1.1", "dest": "127.0.0.1:18080"}]
+      },
+      "streamSettings": {
+        "network": "tcp",
+        "security": "tls",
+        "tlsSettings": {
+          "alpn": ["http/1.1"],
+          "certificates": [{"certificateFile": "/run/chetor-secrets/tls.crt", "keyFile": "/run/chetor-secrets/tls.key"}]
+        }
+      }
+    },
+    {
+      "tag": "https-connect-fallback",
+      "listen": "127.0.0.1",
+      "port": 18080,
+      "protocol": "http",
+      "settings": {"accounts": [{"user": "synthetic-user", "pass": "synthetic-password"}]}
+    },
+    {
+      "tag": "mixed-proxy",
+      "listen": "127.0.0.1",
+      "port": 21080,
+      "protocol": "mixed",
+      "settings": {
+        "auth": "password",
+        "accounts": [{"user": "synthetic-user", "pass": "synthetic-password"}],
+        "udp": false
+      }
+    }
+  ],
+  "outbounds": [{"tag": "blocked", "protocol": "blackhole"}],
+  "routing": {"rules": []}
+}
+```
+
+Replace synthetic UUID/passwords and certificate paths outside tracked files. Keep fallback listener loopback-only. VLESS clients need UUID and TLS server-name validation. HTTPS proxy clients need HTTP Basic credentials and must trust the TLS certificate; HTTP proxy software that cannot speak TLS to its proxy cannot use this shared TLS endpoint. Mixed clients use ordinary authenticated HTTP proxy or SOCKS5. SOCKS5-over-TLS is not provided. Do not publish the internal fallback port. Xray resolves domain destinations for private-range routing through its configured/system resolver; DNS query privacy depends on that resolver setup.
+
+Local C03.3 acceptance used the bundled Xray 26.9.9 binary. Its configuration validator accepted the synthetic VLESS TLS fallback and mixed listener structure. Runtime checks forwarded VLESS, HTTPS CONNECT on the same TLS listener, mixed HTTP, and mixed SOCKS5 through an allowlist-only mock SOCKS upstream to local HTTP/TLS fixtures. Missing or incorrect credentials and untrusted proxy certificates were rejected; loopback, `localhost`, RFC1918, and link-local destinations and empty-pool traffic were blocked. Xray exited cleanly on SIGTERM. Tests used temporary certificates, synthetic credentials, loopback listeners, and a TEST-NET destination mapped only to local fixtures. No Tor worker or external destination was used. This verifies Xray protocol behavior and mock forwarding, not live Tor connectivity.
 
 ### Acceptance status and limitations
 
@@ -60,6 +114,7 @@ Combined Xray generation rejects missing or duplicate inbound tags, missing list
 - Snowflake AMP parameters are unavailable; Snowflake AMP remains unsupported.
 - Upstream redistribution licensing for bundled bridge configuration, and Lyrebird provenance, remain unresolved. Confirm both before publication or redistribution.
 - Production HTTPS and VLESS integration have not been live-tested with the new default-worker implementation.
+- DNS queries for private-range checks use Xray's configured/system resolver; DNS query privacy depends on that resolver and remains unverified.
 
 ## Installation
 

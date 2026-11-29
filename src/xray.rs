@@ -381,6 +381,7 @@ pub fn configure_shared_workers_with_policy(
 
     let (routing, routing_end) = direct_object_property_range(&text, "routing")?;
     let mut routing_object = text[routing..=routing_end].to_string();
+    replace_or_add_string_property(&mut routing_object, "domainStrategy", "IPOnDemand")?;
     let mut balancers = match property_array(&routing_object, "balancers", "routing.balancers") {
         Ok(start) => {
             let end = matching(&routing_object, start, '[', ']')?;
@@ -479,6 +480,21 @@ pub fn configure_shared_workers_with_policy(
             )
         })
         .collect::<Vec<_>>();
+    let private_ranges = private_destination_ranges();
+    let private_tags = proxy_tags
+        .iter()
+        .map(|tag| format!("\"{}\"", json_escape(tag)))
+        .collect::<Vec<_>>()
+        .join(",");
+    let private_rule = format!(
+        "{{\"type\":\"field\",\"inboundTag\":[{private_tags}],\"ip\":[{}],\"outboundTag\":\"blocked\"}}",
+        private_ranges
+            .iter()
+            .map(|range| format!("\"{range}\""))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    deny_rules.insert(0, private_rule);
     deny_rules.append(&mut proxy_rules);
     deny_rules.append(&mut additions);
     deny_rules.append(&mut remaining_rules);
@@ -562,6 +578,11 @@ pub fn validate_shared_worker_config_with_policy(
     }
     let (routing, routing_end) = direct_object_property_range(&text, "routing")?;
     let routing = &text[routing..=routing_end];
+    if direct_string_property(routing, "domainStrategy")? != Some("IPOnDemand") {
+        return Err(invalid_xray(
+            "shared Xray routing must resolve destinations for private-range blocking",
+        ));
+    }
     let rules = property_array(routing, "rules", "routing.rules")?;
     let rules_end = matching(routing, rules, '[', ']')?;
     let rules = array_objects(&routing[rules + 1..rules_end])?;
@@ -631,6 +652,33 @@ pub fn validate_shared_worker_config_with_policy(
                 "client-facing Xray inbound lacks its unconditional shared worker route",
             ));
         }
+    }
+    let private_rule = rules.iter().find(|rule| {
+        string_property(rule, "outboundTag") == Some("blocked")
+            && private_destination_ranges().iter().all(|range| {
+                string_array_property(rule, "ip").is_ok_and(|ips| ips.iter().any(|ip| ip == range))
+            })
+            && proxy_tags.iter().all(|tag| {
+                string_array_property(rule, "inboundTag")
+                    .is_ok_and(|tags| tags.iter().any(|candidate| candidate == tag))
+            })
+    });
+    let Some(private_rule) = private_rule else {
+        return Err(invalid_xray(
+            "client-facing inbounds lack private, loopback, and link-local destination blocks",
+        ));
+    };
+    let private_rule_position = rules
+        .iter()
+        .position(|rule| rule == private_rule)
+        .unwrap_or(usize::MAX);
+    if catch_all_positions
+        .iter()
+        .any(|position| private_rule_position >= *position)
+    {
+        return Err(invalid_xray(
+            "private destination blocks must precede shared worker routes",
+        ));
     }
     for catch_all in catch_all_positions.iter().copied() {
         for rule in rules.iter().take(catch_all) {
@@ -1095,7 +1143,17 @@ fn validate_shared_proxy_inbounds(
                     ));
                 }
                 proxy_tags.insert(tag.clone());
+                if protocol == "mixed"
+                    && raw_property(settings, "udp").is_none_or(|value| value.trim() != "false")
+                {
+                    return Err(invalid_xray(
+                        "mixed inbound UDP forwarding must be disabled",
+                    ));
+                }
                 validate_fallbacks(settings, &fallback_listeners, *address)?;
+                if protocol == "vless" && direct_property_value(settings, "fallbacks")?.is_some() {
+                    validate_vless_tls_http_fallback(inbound, settings)?;
+                }
             }
             "dokodemo-door" if tag == "chetor-api" && address.ip.is_loopback() => {}
             _ => {
@@ -1248,8 +1306,9 @@ fn validate_fallbacks(
         let raw = raw_property(fallback, "dest")
             .ok_or_else(|| invalid_xray("protocol fallback destination is missing"))?;
         let (ip, port) = parse_loopback_destination(raw)?;
-        let has_loopback_listener = listeners.iter().any(|(_, listener)| {
-            listener.ip.is_loopback()
+        let has_loopback_listener = listeners.iter().any(|(protocol, listener)| {
+            protocol == "http"
+                && listener.ip.is_loopback()
                 && *listener != source
                 && (listener.ports.0..=listener.ports.1).contains(&port)
                 && listener.ip == ip
@@ -1261,6 +1320,73 @@ fn validate_fallbacks(
         }
     }
     Ok(())
+}
+
+fn validate_vless_tls_http_fallback(inbound: &str, settings: &str) -> io::Result<()> {
+    let stream = direct_object_property_slice(inbound, "streamSettings")?;
+    if direct_string_property(stream, "network")? != Some("tcp")
+        || direct_string_property(stream, "security")? != Some("tls")
+    {
+        return Err(invalid_xray(
+            "HTTP protocol fallback requires VLESS TCP with TLS",
+        ));
+    }
+    let tls = direct_object_property_slice(stream, "tlsSettings")?;
+    if !string_array_property(tls, "alpn")?
+        .iter()
+        .any(|alpn| alpn == "http/1.1")
+    {
+        return Err(invalid_xray(
+            "VLESS TLS listener must offer ALPN http/1.1 for HTTPS CONNECT",
+        ));
+    }
+    let certificates = array_object_slices(direct_array_property_slice(tls, "certificates")?)?;
+    let has_material = |object: &str, field: &str| {
+        direct_property_value(object, field)
+            .ok()
+            .flatten()
+            .is_some_and(|(_, value)| {
+                let value = value.trim();
+                value != "\"\"" && value != "[]" && !value.is_empty()
+            })
+    };
+    if certificates.is_empty()
+        || certificates.iter().any(|certificate| {
+            (!has_material(certificate, "certificate")
+                && !has_material(certificate, "certificateFile"))
+                || (!has_material(certificate, "key") && !has_material(certificate, "keyFile"))
+        })
+    {
+        return Err(invalid_xray(
+            "VLESS TLS fallback requires certificate and key material",
+        ));
+    }
+    let fallbacks = array_object_slices(direct_array_property_slice(settings, "fallbacks")?)?;
+    if fallbacks.is_empty()
+        || fallbacks.iter().any(|fallback| {
+            direct_string_property(fallback, "alpn").ok().flatten() != Some("http/1.1")
+        })
+    {
+        return Err(invalid_xray(
+            "HTTPS CONNECT fallback requires ALPN http/1.1",
+        ));
+    }
+    Ok(())
+}
+
+fn private_destination_ranges() -> &'static [&'static str] {
+    &[
+        "0.0.0.0/8",
+        "10.0.0.0/8",
+        "100.64.0.0/10",
+        "127.0.0.0/8",
+        "169.254.0.0/16",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "::1/128",
+        "fc00::/7",
+        "fe80::/10",
+    ]
 }
 
 fn parse_loopback_destination(raw: &str) -> io::Result<(IpAddr, u16)> {
@@ -1440,6 +1566,20 @@ fn replace_or_add_array_property(object: &mut String, key: &str, value: &str) ->
             object.insert_str(close, &format!("{prefix}\"{key}\":{value}"));
         }
     }
+    Ok(())
+}
+
+fn replace_or_add_string_property(object: &mut String, key: &str, value: &str) -> io::Result<()> {
+    if direct_property_value(object, key)?.is_some() {
+        return set_string_property(object, key, value);
+    }
+    let close = matching(object, 0, '{', '}')?;
+    let prefix = if object[..close].trim_end().ends_with('{') {
+        ""
+    } else {
+        ","
+    };
+    object.insert_str(close, &format!("{prefix}\"{key}\":\"{value}\""));
     Ok(())
 }
 
@@ -1705,8 +1845,11 @@ mod tests {
     fn valid_proxy_inbound(protocol: &str) -> String {
         let settings = match protocol {
             "http" => r#"{"users":[{"user":"synthetic-user","pass":"synthetic-password"}]}"#,
-            "socks" | "mixed" => {
+            "socks" => {
                 r#"{"auth":"password","users":[{"user":"synthetic-user","pass":"synthetic-password"}]}"#
+            }
+            "mixed" => {
+                r#"{"auth":"password","users":[{"user":"synthetic-user","pass":"synthetic-password"}],"udp":false}"#
             }
             "vless" => {
                 r#"{"clients":[{"id":"00000000-0000-4000-8000-000000000001"}],"decryption":"none"}"#
@@ -1775,6 +1918,13 @@ mod tests {
                 21080,
                 "socks",
                 r#"{"auth":"noauth"}"#,
+            ),
+            test_inbound(
+                "mixed-in",
+                "10.20.30.40",
+                21080,
+                "mixed",
+                r#"{"auth":"password","udp":false}"#,
             ),
             test_inbound(
                 "vless-in",
@@ -1895,14 +2045,18 @@ mod tests {
             "10.20.30.40",
             443,
             "vless",
-            r#"{"clients":[{"id":"00000000-0000-4000-8000-000000000001"}],"decryption":"none","fallbacks":[{"dest":"8.8.8.8:18080"}]}"#,
+            r#"{"clients":[{"id":"00000000-0000-4000-8000-000000000001"}],"decryption":"none","fallbacks":[{"alpn":"http/1.1","dest":"8.8.8.8:18080"}]}"#,
+        );
+        let vless = vless.replace(
+            "\"settings\":",
+            "\"streamSettings\":{\"network\":\"tcp\",\"security\":\"tls\",\"tlsSettings\":{\"alpn\":[\"http/1.1\"],\"certificates\":[{\"certificateFile\":\"fixture-cert\",\"keyFile\":\"fixture-key\"}]}},\"settings\":",
         );
         let http = test_inbound(
             "http-in",
             "127.0.0.1",
             18080,
             "http",
-            r#"{"users":[{"user":"synthetic-user","pass":"synthetic-password"}]}"#,
+            r#"{"accounts":[{"user":"synthetic-user","pass":"synthetic-password"}]}"#,
         );
         assert!(validate_shared_proxy_inbounds(
             &inbound_document(&[vless.clone(), http.clone()]),
@@ -1916,6 +2070,19 @@ mod tests {
             InboundValidationPolicy::default(),
         )
         .is_ok());
+
+        let socks_fallback = test_inbound(
+            "socks-fallback",
+            "127.0.0.1",
+            18080,
+            "socks",
+            r#"{"auth":"password","accounts":[{"user":"synthetic-user","pass":"synthetic-password"}]}"#,
+        );
+        assert!(validate_shared_proxy_inbounds(
+            &inbound_document(&[local_vless.clone(), socks_fallback]),
+            InboundValidationPolicy::default(),
+        )
+        .is_err());
 
         let wildcard_http = test_inbound(
             "http-in",
@@ -1945,6 +2112,62 @@ mod tests {
             InboundValidationPolicy::default(),
         )
         .is_err());
+    }
+
+    #[test]
+    fn mixed_inbound_rejects_udp_forwarding() {
+        let mixed = test_inbound(
+            "mixed-in",
+            "127.0.0.1",
+            21880,
+            "mixed",
+            r#"{"auth":"password","accounts":[{"user":"synthetic","pass":"synthetic"}],"udp":true}"#,
+        );
+        assert!(validate_shared_proxy_inbounds(
+            &inbound_document(&[mixed]),
+            InboundValidationPolicy::default(),
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("UDP forwarding must be disabled"));
+        let missing = test_inbound(
+            "mixed-in",
+            "127.0.0.1",
+            21880,
+            "mixed",
+            r#"{"auth":"password","accounts":[{"user":"synthetic","pass":"synthetic"}]}"#,
+        );
+        assert!(validate_shared_proxy_inbounds(
+            &inbound_document(&[missing]),
+            InboundValidationPolicy::default(),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn shared_generator_adds_and_validator_requires_private_destination_blocks() {
+        use crate::serving::{EligibleServingWorker as Worker, WorkerSubsystem as Pool};
+        let (template, output) = shared_fixture("mandatory-private-blocks");
+        let worker = Worker {
+            subsystem: Pool::Custom,
+            id: "1".into(),
+            socks_port: 19060,
+        };
+        configure_shared_workers(&template, &output, std::slice::from_ref(&worker)).unwrap();
+        let generated = fs::read_to_string(&output).unwrap();
+        assert!(generated.contains("\"domainStrategy\":\"IPOnDemand\""));
+        for range in private_destination_ranges() {
+            assert!(generated.contains(range));
+        }
+        assert!(validate_shared_worker_config(&output, std::slice::from_ref(&worker)).is_ok());
+
+        fs::write(&output, generated.replace("0.0.0.0/8", "0.0.0.0/32")).unwrap();
+        let error =
+            validate_shared_worker_config(&output, std::slice::from_ref(&worker)).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("private, loopback, and link-local"));
+        let _ = fs::remove_dir_all(template.parent().unwrap());
     }
     #[test]
     fn updates_custom_pool_strategy_without_changing_other_balancers() {
@@ -2193,7 +2416,8 @@ mod tests {
 
         configure_shared_workers(&template, &output, &[]).unwrap();
         let blocked = fs::read_to_string(&output).unwrap();
-        assert_eq!(blocked.matches("\"outboundTag\":\"blocked\"").count(), 2);
+        assert_eq!(blocked.matches("\"outboundTag\":\"blocked\"").count(), 3);
+        assert!(blocked.contains("\"ip\":[\"0.0.0.0/8\""));
         assert!(!blocked.contains("tor-shared-default-direct"));
         assert!(!blocked.contains("tor-shared-pool"));
         assert!(blocked.contains("\"protocol\":\"blackhole\""));
@@ -2254,7 +2478,7 @@ mod tests {
         let worker_route = rules.find("tor-shared-custom-1").unwrap();
         let direct_fallback = rules.find("freedom").unwrap();
         assert!(blocked < worker_route && worker_route < direct_fallback);
-        assert!(validate_shared_worker_config(&output, &[worker]).is_ok());
+        assert!(validate_shared_worker_config(&output, std::slice::from_ref(&worker)).is_ok());
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -2283,7 +2507,7 @@ mod tests {
         let generated = fs::read_to_string(&output).unwrap();
         let rules = generated.split("\"rules\":").nth(1).unwrap();
         assert!(rules.find("geoip:private").unwrap() < rules.find("tor-shared-custom-1").unwrap());
-        assert!(validate_shared_worker_config(&output, &[worker]).is_ok());
+        assert!(validate_shared_worker_config(&output, std::slice::from_ref(&worker)).is_ok());
         let _ = fs::remove_dir_all(dir);
     }
 
