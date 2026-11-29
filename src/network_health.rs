@@ -1,12 +1,12 @@
-use std::{
-    collections::HashSet,
-    net::{SocketAddr, TcpStream},
-    thread,
-    time::Duration,
-};
+use std::{collections::HashSet, net::SocketAddr, sync::Arc};
+#[cfg(not(test))]
+use std::{net::TcpStream, thread, time::Duration};
+
+pub type NetworkHealthSource = Arc<dyn Fn() -> NetworkHealthTracker + Send + Sync>;
 
 pub const FAILURE_THRESHOLD: u32 = 3;
 pub const RECOVERY_THRESHOLD: u32 = 3;
+#[cfg(not(test))]
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const MIN_DESTINATIONS: usize = 2;
 const MAX_DESTINATIONS: usize = 8;
@@ -127,6 +127,7 @@ pub fn parse_destinations(value: &str) -> Result<Vec<SocketAddr>, String> {
 
 /// Probe configured numeric TCP endpoints directly, outside Tor and Xray.
 /// All sockets run concurrently; every connect attempt has a fixed timeout.
+#[cfg(not(test))]
 pub fn probe_destinations(value: &str, timeout: Duration) -> ProbeRound {
     let Ok(addresses) = parse_destinations(value) else {
         return ProbeRound::default();

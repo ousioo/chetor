@@ -1,5 +1,8 @@
-use crate::config::Settings;
 use crate::serving::{EligibleServingWorker, WorkerSubsystem};
+use crate::{
+    config::Settings,
+    network_health::{self, NetworkHealthSource, NetworkHealthState, NetworkHealthTracker},
+};
 use std::collections::VecDeque;
 use std::{
     fs,
@@ -12,7 +15,7 @@ use std::{
         Arc, Mutex,
     },
     thread::{self, JoinHandle},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -316,7 +319,7 @@ pub struct ConnectivityHealth {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RestartHealth {
     pub count: u64,
-    pub last_restart: Option<u64>,
+    pub last_restart: Option<Instant>,
     pub reason: Option<String>,
     pub failures: u32,
     pub pending_reason: Option<String>,
@@ -372,6 +375,15 @@ pub struct DefaultWorkerManager {
     restart_cooldown: u64,
     restarts: Mutex<Vec<RestartHealth>>,
     restarting: Mutex<Vec<bool>>,
+    pending_restarts: Mutex<Vec<Option<String>>>,
+    last_restart_started: Mutex<Option<Instant>>,
+    restart_stagger: Duration,
+    network_health: Mutex<NetworkHealthTracker>,
+    #[cfg(not(test))]
+    network_health_clock: Instant,
+    #[cfg(not(test))]
+    network_probe_destinations: String,
+    network_health_source: Option<NetworkHealthSource>,
     rankings: Mutex<Vec<WorkerRanking>>,
     ranking_path: PathBuf,
     stopping: AtomicBool,
@@ -396,6 +408,37 @@ impl DefaultWorkerService {
     }
     pub fn start_without_xray(root: impl Into<PathBuf>, settings: &Settings) -> Self {
         Self::start_with_xray(root, settings, false)
+    }
+    pub(crate) fn start_without_xray_with_network_health(
+        root: impl Into<PathBuf>,
+        settings: &Settings,
+        source: NetworkHealthSource,
+    ) -> Self {
+        Self::start_with_manager_and_xray(
+            Arc::new(DefaultWorkerManager::with_network_health_source(
+                root, settings, source,
+            )),
+            false,
+        )
+    }
+    #[cfg(test)]
+    pub(crate) fn start_without_xray_with_executable_and_network_health(
+        root: impl Into<PathBuf>,
+        settings: &Settings,
+        executable: impl Into<PathBuf>,
+        source: NetworkHealthSource,
+    ) -> Self {
+        Self::start_with_manager_and_xray(
+            Arc::new(
+                DefaultWorkerManager::with_executable_and_network_health_source(
+                    root,
+                    settings,
+                    executable,
+                    Some(source),
+                ),
+            ),
+            false,
+        )
     }
     #[cfg(test)]
     pub(crate) fn start_without_xray_with_executable(
@@ -676,6 +719,23 @@ impl DefaultWorkerManager {
         settings: &Settings,
         executable: impl Into<PathBuf>,
     ) -> Self {
+        Self::with_executable_and_network_health_source(root, settings, executable, None)
+    }
+
+    pub(crate) fn with_network_health_source(
+        root: impl Into<PathBuf>,
+        settings: &Settings,
+        source: NetworkHealthSource,
+    ) -> Self {
+        Self::with_executable_and_network_health_source(root, settings, "tor", Some(source))
+    }
+
+    pub(crate) fn with_executable_and_network_health_source(
+        root: impl Into<PathBuf>,
+        settings: &Settings,
+        executable: impl Into<PathBuf>,
+        network_health_source: Option<NetworkHealthSource>,
+    ) -> Self {
         let root = root.into();
         let workers = definitions(root.clone());
         let enabled = [
@@ -719,6 +779,22 @@ impl DefaultWorkerManager {
             .unwrap()
             .join("rankings.tsv");
         let rankings = load_rankings(&ranking_path);
+        #[cfg(test)]
+        let network_health = {
+            let mut tracker = NetworkHealthTracker::default();
+            for tick in 1..=network_health::RECOVERY_THRESHOLD {
+                tracker.observe(
+                    network_health::ProbeRound {
+                        succeeded: 2,
+                        failed: 0,
+                    },
+                    u64::from(tick),
+                );
+            }
+            tracker
+        };
+        #[cfg(not(test))]
+        let network_health = NetworkHealthTracker::default();
         Self {
             root,
             workers,
@@ -742,6 +818,15 @@ impl DefaultWorkerManager {
             restart_cooldown: settings.restart_cooldown_seconds,
             restarts: Mutex::new((0..5).map(|_| RestartHealth::default()).collect()),
             restarting: Mutex::new(vec![false; 5]),
+            pending_restarts: Mutex::new((0..5).map(|_| None).collect()),
+            last_restart_started: Mutex::new(None),
+            restart_stagger: Duration::from_secs(5),
+            network_health: Mutex::new(network_health),
+            #[cfg(not(test))]
+            network_health_clock: Instant::now(),
+            #[cfg(not(test))]
+            network_probe_destinations: settings.network_probe_destinations.clone(),
+            network_health_source,
             rankings: Mutex::new(rankings),
             ranking_path,
             stopping: AtomicBool::new(false),
@@ -795,6 +880,9 @@ impl DefaultWorkerManager {
         ranked
     }
     pub(crate) fn eligible_serving_workers(&self) -> Vec<EligibleServingWorker> {
+        if self.network_snapshot().state != NetworkHealthState::Available {
+            return Vec::new();
+        }
         self.workers
             .iter()
             .enumerate()
@@ -825,6 +913,12 @@ impl DefaultWorkerManager {
     }
     pub(crate) fn xray_executable(&self) -> &Path {
         &self.xray_executable
+    }
+    pub(crate) fn uses_network_health_source(&self) -> bool {
+        self.network_health_source.is_some()
+    }
+    pub(crate) fn network_health_snapshot(&self) -> NetworkHealthTracker {
+        self.network_snapshot()
     }
     pub fn ranking(&self, id: &str) -> Option<WorkerRanking> {
         self.workers
@@ -923,6 +1017,8 @@ impl DefaultWorkerManager {
             .position(|w| w.id == id)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "unknown default worker"))?;
         stop_child(&mut self.children.lock().unwrap()[i])?;
+        self.pending_restarts.lock().unwrap()[i] = None;
+        self.restarts.lock().unwrap()[i].pending_reason = None;
         self.set_health(
             i,
             if self.enabled[i] {
@@ -943,6 +1039,10 @@ impl DefaultWorkerManager {
     }
 
     pub fn shutdown(&self) -> io::Result<()> {
+        self.pending_restarts.lock().unwrap().fill(None);
+        for restart in self.restarts.lock().unwrap().iter_mut() {
+            restart.pending_reason = None;
+        }
         let mut children = self.children.lock().unwrap();
         let mut first_error = None;
         for child in children.iter_mut() {
@@ -994,6 +1094,7 @@ impl DefaultWorkerManager {
     }
 
     fn monitor_once_with(&self, mut after_worker: impl FnMut()) {
+        self.refresh_network_health();
         for i in 0..self.workers.len() {
             if self.stopping.load(Ordering::SeqCst) {
                 break;
@@ -1067,9 +1168,64 @@ impl DefaultWorkerManager {
             }
             after_worker();
         }
+        self.process_pending_restart();
     }
+
+    pub(crate) fn refresh_network_health(&self) {
+        if let Some(source) = &self.network_health_source {
+            self.apply_network_health_snapshot(source());
+        } else {
+            #[cfg(not(test))]
+            {
+                let round = network_health::probe_destinations(
+                    &self.network_probe_destinations,
+                    network_health::PROBE_TIMEOUT,
+                );
+                let now_ms = self
+                    .network_health_clock
+                    .elapsed()
+                    .as_millis()
+                    .min(u128::from(u64::MAX)) as u64;
+                self.observe_network_round(round, now_ms);
+            }
+        }
+    }
+
+    fn observe_network_round(&self, round: network_health::ProbeRound, now_ms: u64) {
+        let mut observed = self.network_health.lock().unwrap().clone();
+        observed.observe(round, now_ms);
+        self.apply_network_health_snapshot(observed);
+    }
+
+    fn apply_network_health_snapshot(&self, observed: NetworkHealthTracker) {
+        let mut current = self.network_health.lock().unwrap();
+        let changed = current.state != observed.state || current.generation != observed.generation;
+        *current = observed;
+        if changed {
+            let offline = current.state != NetworkHealthState::Available;
+            drop(current);
+            if offline {
+                for i in 0..self.workers.len() {
+                    self.invalidate_connectivity(i);
+                }
+            }
+        }
+    }
+
+    fn network_snapshot(&self) -> NetworkHealthTracker {
+        self.network_health_source
+            .as_ref()
+            .map(|source| source())
+            .unwrap_or_else(|| self.network_health.lock().unwrap().clone())
+    }
+
     fn measure_worker(&self, i: usize) {
         if !self.enabled[i] || self.health.lock().unwrap()[i].state != WorkerState::Bootstrapped {
+            return;
+        }
+        let initial_health = self.network_snapshot();
+        let health_generation = initial_health.generation;
+        if !initial_health.permits_measurements(health_generation) {
             return;
         }
         let result = probe_socks(
@@ -1080,6 +1236,13 @@ impl DefaultWorkerManager {
             Duration::from_secs(8),
             &self.stopping,
         );
+        self.refresh_network_health();
+        if !self
+            .network_snapshot()
+            .permits_measurements(health_generation)
+        {
+            return;
+        }
         let mut all = self.connectivity.lock().unwrap();
         let previous = &all[i];
         all[i] = match result {
@@ -1133,20 +1296,71 @@ impl DefaultWorkerManager {
         {
             return;
         }
-        let now = epoch();
-        let mut stats = self.restarts.lock().unwrap();
-        stats[i].pending_reason = Some(reason);
-        if !restart_due(&stats[i], now, self.restart_cooldown) {
+        if reason != "unexpected process exit"
+            && self.network_snapshot().state != NetworkHealthState::Available
+        {
             return;
         }
-        let reason = stats[i].pending_reason.take().unwrap();
-        drop(stats);
-        let mut active = self.restarting.lock().unwrap();
-        if active[i] {
-            return;
+        let mut pending = self.pending_restarts.lock().unwrap();
+        if pending[i].is_none() {
+            pending[i] = Some(reason.clone());
         }
-        active[i] = true;
-        drop(active);
+        self.restarts.lock().unwrap()[i].pending_reason = pending[i].clone();
+    }
+
+    fn process_pending_restart(&self) {
+        self.process_pending_restart_at(Instant::now());
+    }
+
+    fn process_pending_restart_at(&self, now: Instant) -> Option<usize> {
+        if self.stopping.load(Ordering::SeqCst) {
+            return None;
+        }
+        if self
+            .last_restart_started
+            .lock()
+            .unwrap()
+            .is_some_and(|last| now.saturating_duration_since(last) < self.restart_stagger)
+        {
+            return None;
+        }
+        let candidate = {
+            let mut pending = self.pending_restarts.lock().unwrap();
+            let mut stats = self.restarts.lock().unwrap();
+            (0..self.workers.len()).find_map(|i| {
+                let reason = pending[i].as_ref()?;
+                if !self.enabled[i]
+                    || !matches!(
+                        self.workers[i].mode,
+                        ConnectionMode::Direct
+                            | ConnectionMode::Obfs4
+                            | ConnectionMode::Snowflake
+                            | ConnectionMode::Meek
+                    )
+                    || !restart_due(&stats[i], now, Duration::from_secs(self.restart_cooldown))
+                {
+                    if !self.enabled[i] {
+                        pending[i] = None;
+                        stats[i].pending_reason = None;
+                    }
+                    return None;
+                }
+                let reason = reason.clone();
+                pending[i] = None;
+                stats[i].pending_reason = None;
+                Some((i, reason))
+            })
+        };
+        let (i, reason) = candidate?;
+        {
+            let mut active = self.restarting.lock().unwrap();
+            if active[i] {
+                self.pending_restarts.lock().unwrap()[i] = Some(reason.clone());
+                self.restarts.lock().unwrap()[i].pending_reason = Some(reason);
+                return None;
+            }
+            active[i] = true;
+        }
         let _ = stop_child(&mut self.children.lock().unwrap()[i]);
         self.set_health(i, WorkerState::Starting, 0, None);
         self.invalidate_connectivity(i);
@@ -1154,25 +1368,33 @@ impl DefaultWorkerManager {
         let mut stats = self.restarts.lock().unwrap();
         stats[i].count = stats[i].count.saturating_add(1);
         stats[i].last_restart = Some(now);
-        stats[i].reason = Some(reason);
+        stats[i].reason = Some(reason.clone());
         if result.is_err() {
             stats[i].failures = stats[i].failures.saturating_add(1);
+            stats[i].pending_reason = Some(reason.clone());
         } else {
             stats[i].failures = 0;
         }
+        let retry = result.is_err().then_some(reason);
+        drop(stats);
+        if let Some(reason) = retry {
+            self.pending_restarts.lock().unwrap()[i] = Some(reason);
+        }
+        *self.last_restart_started.lock().unwrap() = Some(now);
         self.restarting.lock().unwrap()[i] = false;
+        Some(i)
     }
 }
 
-fn restart_due(state: &RestartHealth, now: u64, cooldown: u64) -> bool {
+fn restart_due(state: &RestartHealth, now: Instant, cooldown: Duration) -> bool {
     let backoff = if state.failures == 0 {
-        0
+        Duration::ZERO
     } else {
-        2u64.saturating_pow(state.failures.min(10)).min(900)
+        Duration::from_secs(2u64.saturating_pow(state.failures.min(10)).min(900))
     };
     state
         .last_restart
-        .is_none_or(|last| now.saturating_sub(last) >= cooldown.max(backoff))
+        .is_none_or(|last| now.saturating_duration_since(last) >= cooldown.max(backoff))
 }
 fn latency_restart_required(latency_ms: u64) -> bool {
     latency_ms >= 2000
@@ -2133,21 +2355,205 @@ mod tests {
     }
 
     #[test]
+    fn network_outage_freezes_default_rankings_and_staggers_restart_recovery() {
+        let root =
+            std::env::temp_dir().join(format!("chetor-default-outage-{}", std::process::id()));
+        let mut manager =
+            DefaultWorkerManager::with_executable(&root, &Settings::default(), mock_tor(&root));
+        let curl = root.join("curl-success");
+        fs::write(&curl, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&curl, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        manager.curl = curl;
+        manager.health.lock().unwrap()[0].state = WorkerState::Bootstrapped;
+        manager.health.lock().unwrap()[1].state = WorkerState::Bootstrapped;
+        manager.rankings.lock().unwrap()[0].record(Measurement {
+            success: true,
+            latency_ms: Some(700),
+        });
+        manager.connectivity.lock().unwrap()[0] = ConnectivityHealth {
+            state: ConnectivityState::Connected,
+            latency_ms: Some(700),
+            last_success: Some(1),
+            consecutive_failures: 0,
+        };
+
+        for tick in 1..=network_health::FAILURE_THRESHOLD {
+            manager.observe_network_round(
+                network_health::ProbeRound {
+                    succeeded: 0,
+                    failed: 2,
+                },
+                100 + u64::from(tick),
+            );
+        }
+        assert_eq!(
+            manager.network_health.lock().unwrap().state,
+            NetworkHealthState::Unavailable
+        );
+        assert_eq!(
+            manager.connectivity("direct").unwrap().state,
+            ConnectivityState::Untested
+        );
+        manager.measure_worker(0);
+        assert_eq!(manager.ranking("direct").unwrap().history.len(), 1);
+        manager.request_restart(0, "latency at least 2000 ms".into());
+        manager.request_restart(1, "bootstrap failure".into());
+        assert!(manager
+            .pending_restarts
+            .lock()
+            .unwrap()
+            .iter()
+            .all(Option::is_none));
+
+        manager.request_restart(0, "unexpected process exit".into());
+        manager.request_restart(1, "unexpected process exit".into());
+        let now = Instant::now();
+        assert_eq!(manager.process_pending_restart_at(now), Some(0));
+        assert_eq!(
+            manager.process_pending_restart_at(now + Duration::from_secs(4)),
+            None
+        );
+        assert_eq!(
+            manager.process_pending_restart_at(now + Duration::from_secs(5)),
+            Some(1)
+        );
+        assert!(manager.children.lock().unwrap()[0].is_some());
+        assert!(manager.children.lock().unwrap()[1].is_some());
+
+        for tick in 1..=network_health::RECOVERY_THRESHOLD {
+            manager.observe_network_round(
+                network_health::ProbeRound {
+                    succeeded: 2,
+                    failed: 0,
+                },
+                200 + u64::from(tick),
+            );
+        }
+        assert_eq!(
+            manager.network_health.lock().unwrap().state,
+            NetworkHealthState::Available
+        );
+        manager.health.lock().unwrap()[0].state = WorkerState::Bootstrapped;
+        manager.measure_worker(0);
+        assert_eq!(manager.ranking("direct").unwrap().history.len(), 2);
+        manager.shutdown().unwrap();
+        assert!(manager.children.lock().unwrap().iter().all(Option::is_none));
+        drop(manager);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn connectivity_measurement_spanning_health_generation_is_discarded() {
+        use std::sync::atomic::AtomicUsize;
+        let root = std::env::temp_dir().join(format!(
+            "chetor-default-stale-measurement-{}",
+            std::process::id()
+        ));
+        let mut available = NetworkHealthTracker::default();
+        for tick in 1..=network_health::RECOVERY_THRESHOLD {
+            available.observe(
+                network_health::ProbeRound {
+                    succeeded: 2,
+                    failed: 0,
+                },
+                u64::from(tick),
+            );
+        }
+        let mut unavailable = available.clone();
+        for tick in 1..=network_health::FAILURE_THRESHOLD {
+            unavailable.observe(
+                network_health::ProbeRound {
+                    succeeded: 0,
+                    failed: 2,
+                },
+                100 + u64::from(tick),
+            );
+        }
+        let calls = Arc::new(AtomicUsize::new(0));
+        let source_calls = Arc::clone(&calls);
+        let available_snapshot = available.clone();
+        let unavailable_snapshot = unavailable.clone();
+        let source: NetworkHealthSource = Arc::new(move || {
+            if source_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                available_snapshot.clone()
+            } else {
+                unavailable_snapshot.clone()
+            }
+        });
+        let mut manager = DefaultWorkerManager::with_executable_and_network_health_source(
+            &root,
+            &Settings::default(),
+            mock_tor(&root),
+            Some(source),
+        );
+        let curl = root.join("curl-success");
+        fs::write(&curl, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&curl, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        manager.curl = curl;
+        manager.health.lock().unwrap()[0].state = WorkerState::Bootstrapped;
+        manager.rankings.lock().unwrap()[0].record(Measurement {
+            success: true,
+            latency_ms: Some(500),
+        });
+        manager.measure_worker(0);
+        assert_eq!(manager.ranking("direct").unwrap().history.len(), 1);
+        assert_eq!(
+            manager.connectivity("direct").unwrap().state,
+            ConnectivityState::Untested
+        );
+        assert_eq!(
+            manager.network_health.lock().unwrap().generation,
+            unavailable.generation
+        );
+        let _ = manager.shutdown();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn restart_policy_threshold_cooldown_and_backoff_are_bounded() {
         assert!(!latency_restart_required(1999));
         assert!(latency_restart_required(2000));
         assert!(latency_restart_required(2001));
+        let start = Instant::now();
         let mut state = RestartHealth {
-            last_restart: Some(100),
+            last_restart: Some(start),
             ..RestartHealth::default()
         };
-        assert!(!restart_due(&state, 159, 60));
-        assert!(restart_due(&state, 160, 60));
+        assert!(!restart_due(
+            &state,
+            start + Duration::from_secs(59),
+            Duration::from_secs(60)
+        ));
+        assert!(restart_due(
+            &state,
+            start + Duration::from_secs(60),
+            Duration::from_secs(60)
+        ));
         state.failures = 3;
-        assert!(!restart_due(&state, 107, 1));
-        assert!(restart_due(&state, 108, 1));
+        assert!(!restart_due(
+            &state,
+            start + Duration::from_secs(7),
+            Duration::from_secs(1)
+        ));
+        assert!(restart_due(
+            &state,
+            start + Duration::from_secs(8),
+            Duration::from_secs(1)
+        ));
         state.failures = 20;
-        assert!(restart_due(&state, 1000, 60));
+        assert!(restart_due(
+            &state,
+            start + Duration::from_secs(1000),
+            Duration::from_secs(60)
+        ));
     }
 
     #[test]

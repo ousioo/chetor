@@ -1,7 +1,10 @@
+#[cfg(test)]
+use crate::network_health;
 use crate::{
     config::Settings,
     default_worker::{self, DefaultWorkerManager, DefaultWorkerService},
     manager::Manager,
+    network_health::NetworkHealthSource,
     serving::EligibleServingWorker,
 };
 use std::{
@@ -55,11 +58,29 @@ impl CombinedService {
             ));
         }
 
+        let custom = match Manager::load_without_xray(root.clone()) {
+            Ok(manager) => Some(Arc::new(manager)),
+            Err(error) => {
+                eprintln!("custom worker subsystem unavailable: {error}");
+                None
+            }
+        };
+        let health_source: Option<NetworkHealthSource> = custom.as_ref().map(|manager| {
+            let manager = Arc::clone(manager);
+            Arc::new(move || manager.network_health_snapshot()) as NetworkHealthSource
+        });
         let defaults = match tor_executable {
             #[cfg(test)]
-            Some(executable) => DefaultWorkerService::start_without_xray_with_executable(
-                &root, settings, executable,
-            ),
+            Some(executable) => match health_source {
+                Some(source) => {
+                    DefaultWorkerService::start_without_xray_with_executable_and_network_health(
+                        &root, settings, executable, source,
+                    )
+                }
+                None => DefaultWorkerService::start_without_xray_with_executable(
+                    &root, settings, executable,
+                ),
+            },
             #[cfg(not(test))]
             Some(_) => {
                 COMBINED_SERVICE_ACTIVE.store(false, Ordering::SeqCst);
@@ -68,7 +89,12 @@ impl CombinedService {
                     "custom Tor executable injection is test-only",
                 ));
             }
-            None => DefaultWorkerService::start_without_xray(&root, settings),
+            None => match health_source {
+                Some(source) => DefaultWorkerService::start_without_xray_with_network_health(
+                    &root, settings, source,
+                ),
+                None => DefaultWorkerService::start_without_xray(&root, settings),
+            },
         };
         if !defaults.is_active() {
             COMBINED_SERVICE_ACTIVE.store(false, Ordering::SeqCst);
@@ -78,17 +104,9 @@ impl CombinedService {
             ));
         }
 
-        let custom = match Manager::load_without_xray(root.clone()) {
-            Ok(manager) => {
-                let manager = Arc::new(manager);
-                manager.start();
-                Some(manager)
-            }
-            Err(error) => {
-                eprintln!("custom worker subsystem unavailable: {error}");
-                None
-            }
-        };
+        if let Some(manager) = &custom {
+            manager.start();
+        }
         let default_manager = defaults.manager_arc();
         let xray_binary = default_manager.xray_executable().to_path_buf();
         let shared_xray = SharedXrayService::start(
@@ -425,6 +443,48 @@ mod tests {
         ));
         service.shutdown().unwrap();
         assert!(root.join("data/default-workers/rankings.tsv").exists());
+        drop(service);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn combined_default_workers_share_custom_network_health_assessment() {
+        let _guard = DEFAULT_SERVICE_TEST_LOCK.lock().unwrap();
+        let root = temp_root("shared-network-health");
+        let mut service = CombinedService::start(&root, &disabled_defaults()).unwrap();
+        let custom = service.custom_manager().unwrap();
+        let defaults = service.default_manager();
+        assert!(defaults.uses_network_health_source());
+
+        for _ in 0..network_health::FAILURE_THRESHOLD {
+            custom.observe_network_health_round(network_health::ProbeRound {
+                succeeded: 0,
+                failed: 2,
+            });
+        }
+        defaults.refresh_network_health();
+        assert_eq!(
+            defaults.network_health_snapshot().state,
+            network_health::NetworkHealthState::Unavailable
+        );
+        assert_eq!(
+            defaults.network_health_snapshot().generation,
+            custom.network_health_snapshot().generation
+        );
+
+        for _ in 0..network_health::RECOVERY_THRESHOLD {
+            custom.observe_network_health_round(network_health::ProbeRound {
+                succeeded: 2,
+                failed: 0,
+            });
+        }
+        defaults.refresh_network_health();
+        assert_eq!(
+            defaults.network_health_snapshot().state,
+            network_health::NetworkHealthState::Available
+        );
+        service.shutdown().unwrap();
+        drop(custom);
         drop(service);
         let _ = fs::remove_dir_all(root);
     }

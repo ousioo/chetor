@@ -188,23 +188,39 @@ mod tests {
     use super::*;
     use std::{
         fs,
+        io::Write,
         os::unix::fs::PermissionsExt,
+        sync::atomic::{AtomicU64, Ordering},
         time::{Duration, Instant},
     };
+
+    static NEXT_FIXTURE_ID: AtomicU64 = AtomicU64::new(0);
+
+    fn write_executable(path: &Path, contents: &[u8]) {
+        let temporary = path.with_extension(format!(
+            "tmp-{}",
+            NEXT_FIXTURE_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
+            .unwrap();
+        file.write_all(contents).unwrap();
+        drop(file);
+        fs::set_permissions(&temporary, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::rename(temporary, path).unwrap();
+    }
 
     fn fixture() -> (PathBuf, CustomWorkerSupervisor, Bridge) {
         let root = std::env::temp_dir().join(format!(
             "chetor-custom-supervisor-{}-{}",
             std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
+            NEXT_FIXTURE_ID.fetch_add(1, Ordering::Relaxed)
         ));
-        fs::create_dir_all(&root).unwrap();
+        fs::create_dir(&root).unwrap();
         let script = root.join("mock-tor");
-        fs::write(&script, "#!/bin/sh\nsleep 30\n").unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        write_executable(&script, b"#!/bin/sh\nsleep 30\n");
         let supervisor = CustomWorkerSupervisor::with_executable(&root, &script, 6);
         let bridge = Bridge::parse("obfs4 relay.example:443 cert=fixture iat-mode=0").unwrap();
         (root, supervisor, bridge)
@@ -233,15 +249,14 @@ mod tests {
         let (root, _, bridge) = fixture();
         let script = root.join("mock-tor-isolation");
         let pid_file = root.join("failed-worker-descendant.pid");
-        fs::write(
+        write_executable(
             &script,
             format!(
                 "#!/bin/sh\ncase \"$2\" in *tor2*) sleep 30 & echo $! > '{}'; exit 7;; esac\nsleep 30\n",
                 pid_file.display()
-            ),
-        )
-        .unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+            )
+            .as_bytes(),
+        );
         let supervisor = CustomWorkerSupervisor::with_executable(&root, &script, 6);
         assert!(supervisor.start(1, 19060, &bridge).unwrap());
         assert!(supervisor.start(2, 19061, &bridge).unwrap());
@@ -299,15 +314,14 @@ mod tests {
         let (root, _, bridge) = fixture();
         let script = root.join("mock-tor-descendant");
         let pid_file = root.join("descendant.pid");
-        fs::write(
+        write_executable(
             &script,
             format!(
                 "#!/bin/sh\nsleep 30 &\necho $! > '{}'\nwait\n",
                 pid_file.display()
-            ),
-        )
-        .unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+            )
+            .as_bytes(),
+        );
         let supervisor = CustomWorkerSupervisor::with_executable(&root, &script, 6);
         supervisor.start(2, 19061, &bridge).unwrap();
         let deadline = Instant::now() + Duration::from_secs(2);

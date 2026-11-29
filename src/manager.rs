@@ -195,6 +195,9 @@ impl Manager {
     pub fn serving_worker_count(&self) -> usize {
         self.serving_workers
     }
+    pub(crate) fn network_health_snapshot(&self) -> NetworkHealthTracker {
+        self.inner.lock().unwrap().network_health.clone()
+    }
     pub fn revision(&self) -> u64 {
         *self.updates.lock().unwrap()
     }
@@ -990,6 +993,7 @@ impl Manager {
         self.publish_update();
     }
     fn assess_network_health(&self) {
+        #[cfg(not(test))]
         let destinations = self
             .inner
             .lock()
@@ -997,8 +1001,17 @@ impl Manager {
             .settings
             .network_probe_destinations
             .clone();
+        #[cfg(test)]
+        let round = network_health::ProbeRound {
+            succeeded: network_health::RECOVERY_THRESHOLD as usize,
+            failed: 0,
+        };
+        #[cfg(not(test))]
         let round =
             network_health::probe_destinations(&destinations, network_health::PROBE_TIMEOUT);
+        self.observe_network_health_round(round);
+    }
+    pub(crate) fn observe_network_health_round(&self, round: network_health::ProbeRound) {
         let now_ms = self
             .network_health_clock
             .elapsed()
