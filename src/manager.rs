@@ -1,6 +1,7 @@
 use crate::{
     bridge::{self, Bridge},
     config::{self, Settings},
+    custom_worker::CustomWorkerSupervisor,
     scoring::{MeasurementKind, Score, HISTORY_LIMIT},
     worker::{self, ProbeSummary, Worker},
 };
@@ -41,10 +42,11 @@ struct Inner {
 pub struct Manager {
     pub root: PathBuf,
     inner: Mutex<Inner>,
-    children: Mutex<Vec<Option<Child>>>,
+    supervisor: CustomWorkerSupervisor,
     xray: Mutex<Option<Child>>,
     operations: Mutex<()>,
     running: AtomicBool,
+    stopping: AtomicBool,
     token: String,
     updates: Mutex<u64>,
     updates_changed: Condvar,
@@ -101,6 +103,7 @@ impl Manager {
         };
         save_scores(&root.join("data/bridge-scores.json"), &scores)?;
         let started = now();
+        let supervisor = CustomWorkerSupervisor::new(root.clone());
         Ok(Self {
             root,
             inner: Mutex::new(Inner {
@@ -114,10 +117,11 @@ impl Manager {
                 events: vec!["manager loaded".into()],
                 started: now(),
             }),
-            children: Mutex::new((0..6).map(|_| None).collect()),
+            supervisor,
             xray: Mutex::new(None),
             operations: Mutex::new(()),
             running: AtomicBool::new(false),
+            stopping: AtomicBool::new(false),
             token,
             updates: Mutex::new(0),
             updates_changed: Condvar::new(),
@@ -155,6 +159,9 @@ impl Manager {
     }
     pub fn initialize_pool(self: &Arc<Self>) -> Result<(), String> {
         let _operation = self.operations.lock().unwrap();
+        if self.stopping.load(Ordering::SeqCst) {
+            return Err("manager is shutting down".into());
+        }
         if self.running.load(Ordering::SeqCst) {
             return Ok(());
         }
@@ -259,16 +266,38 @@ impl Manager {
                 .cloned()
         };
         let Some(bridge) = bridge else { return false };
-        let port = 19059 + id as u16;
-        let result = worker::spawn(&self.root, id, port, &bridge);
+        let port = Worker::new(id).port;
+        let result = self.supervisor.start(id, port, &bridge);
+        if matches!(&result, Ok(false)) {
+            return true;
+        }
+        let launched = matches!(&result, Ok(true));
         {
             let mut state = self.inner.lock().unwrap();
             let w = &mut state.workers[id - 1];
             let replacing = w.bridge_id.is_some() && id <= ACTIVE_WORKERS;
             w.bridge_id = Some(bridge_id.to_string());
             w.bridge_type = Some(bridge.transport.clone());
-            w.status = if testing { "testing" } else { "bootstrapping" }.into();
-            w.reliability_state = if testing { "testing" } else { "bootstrapping" }.into();
+            w.status = if launched {
+                if testing {
+                    "testing"
+                } else {
+                    "bootstrapping"
+                }
+            } else {
+                "disconnected"
+            }
+            .into();
+            w.reliability_state = if launched {
+                if testing {
+                    "testing"
+                } else {
+                    "bootstrapping"
+                }
+            } else {
+                "disconnected"
+            }
+            .into();
             w.bootstrap = 0;
             w.last_progress_epoch = now();
             w.bootstrap_started_epoch = now();
@@ -286,18 +315,6 @@ impl Manager {
                 .events
                 .push(format!("Tor {id} assigned {} bridge", bridge.transport));
         }
-        let launched = match result {
-            Ok(child) => {
-                self.children.lock().unwrap()[id - 1] = Some(child);
-                true
-            }
-            Err(_) => {
-                let mut state = self.inner.lock().unwrap();
-                state.workers[id - 1].status = "disconnected".into();
-                state.workers[id - 1].reliability_state = "disconnected".into();
-                false
-            }
-        };
         self.publish_update();
         launched
     }
@@ -395,16 +412,22 @@ impl Manager {
         }
     }
     fn stop(&self, id: usize, reason: &str) {
-        if let Some(mut child) = self.children.lock().unwrap()[id - 1].take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        let _ = self.supervisor.stop(id);
         if let Some(worker) = self.inner.lock().unwrap().workers.get_mut(id - 1) {
             worker.status = "rotating".into();
             worker.reliability_state = "rotating".into();
             worker.rotation_reason = Some(reason.to_string());
         }
         self.publish_update();
+    }
+    pub fn shutdown(&self) {
+        self.stopping.store(true, Ordering::SeqCst);
+        self.running.store(false, Ordering::SeqCst);
+        self.supervisor.shutdown();
+        if let Some(mut child) = self.xray.lock().unwrap().take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
     fn event(&self, event: String) {
         let mut state = self.inner.lock().unwrap();
@@ -670,20 +693,7 @@ impl Manager {
             for probe in probes {
                 let _ = probe.join();
             }
-            let exits = {
-                let mut children = self.children.lock().unwrap();
-                let mut exited = Vec::new();
-                for id in 1..=ACTIVE_WORKERS {
-                    if children[id - 1]
-                        .as_mut()
-                        .is_some_and(|c| c.try_wait().ok().flatten().is_some())
-                    {
-                        children[id - 1] = None;
-                        exited.push(id);
-                    }
-                }
-                exited
-            };
+            let exits = self.supervisor.reap_exited(1..=ACTIVE_WORKERS);
             for id in exits {
                 self.event(format!("Tor {id} process exited"));
             }
@@ -888,9 +898,7 @@ impl Manager {
                 bootstrapped = true;
                 break;
             }
-            let exited = self.children.lock().unwrap()[worker_id - 1]
-                .as_mut()
-                .is_some_and(|c| c.try_wait().ok().flatten().is_some());
+            let exited = !self.supervisor.is_running(worker_id).unwrap_or(false);
             if exited {
                 break;
             }

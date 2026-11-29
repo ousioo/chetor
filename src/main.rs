@@ -1,6 +1,7 @@
 mod api;
 mod bridge;
 mod config;
+mod custom_worker;
 mod default_worker;
 mod manager;
 mod metrics;
@@ -62,11 +63,44 @@ fn main() {
                 eprintln!("CHETOR startup failed: {e}");
                 std::process::exit(1)
             }));
-            manager.start();
             let addr = env::var("CHETOR_LISTEN").unwrap_or_else(|_| "127.0.0.1:28780".into());
-            if let Err(e) = api::serve(manager, &addr) {
-                eprintln!("management server failed: {e}");
-                std::process::exit(1);
+            #[cfg(unix)]
+            {
+                if let Err(e) = install_shutdown_signals() {
+                    eprintln!("signal setup failed: {e}");
+                    manager.shutdown();
+                    std::process::exit(1);
+                }
+                manager.start();
+                let server_manager = Arc::clone(&manager);
+                let server = std::thread::spawn(move || api::serve(server_manager, &addr));
+                while !SHUTDOWN_REQUESTED.load(Ordering::SeqCst) && !server.is_finished() {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                manager.shutdown();
+                if server.is_finished() {
+                    match server.join() {
+                        Ok(Err(e)) => {
+                            eprintln!("management server failed: {e}");
+                            std::process::exit(1);
+                        }
+                        Err(_) => {
+                            eprintln!("management server thread panicked");
+                            std::process::exit(1);
+                        }
+                        Ok(Ok(())) => {}
+                    }
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                manager.start();
+                if let Err(e) = api::serve(Arc::clone(&manager), &addr) {
+                    eprintln!("management server failed: {e}");
+                    manager.shutdown();
+                    std::process::exit(1);
+                }
+                manager.shutdown();
             }
         }
         _ => {

@@ -137,14 +137,64 @@ mod tests {
     }
 }
 pub fn spawn(root: &Path, id: usize, port: u16, bridge: &Bridge) -> io::Result<Child> {
+    spawn_with_executable(root, id, port, bridge, Path::new("tor"))
+}
+
+pub fn spawn_with_executable(
+    root: &Path,
+    id: usize,
+    port: u16,
+    bridge: &Bridge,
+    executable: &Path,
+) -> io::Result<Child> {
     let control = 19160 + (id - 1) as u16;
     let cfg = write_config(root, id, port, control, bridge)?;
-    Command::new("tor")
+    let mut command = Command::new(executable);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    command
         .arg("-f")
         .arg(cfg)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
+}
+
+pub fn terminate_child(mut child: Child) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            fn kill(pid: i32, signal: i32) -> i32;
+        }
+        const SIGTERM: i32 = 15;
+        const SIGKILL: i32 = 9;
+        let group = -(child.id() as i32);
+        unsafe {
+            let _ = kill(group, SIGTERM);
+        }
+        let deadline = Instant::now() + Duration::from_millis(150);
+        while Instant::now() < deadline {
+            if child.try_wait()?.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        unsafe {
+            let _ = kill(group, SIGKILL);
+        }
+        match child.try_wait()? {
+            Some(_) => Ok(()),
+            None => child.wait().map(|_| ()),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        child.kill()?;
+        child.wait().map(|_| ())
+    }
 }
 #[derive(Clone, Debug, Default)]
 pub struct ProbeSummary {

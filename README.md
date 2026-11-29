@@ -6,6 +6,10 @@ It manages multiple Tor workers, evaluates bridge reliability, and provides an a
 
 Custom bridges that meet the configured automatic rejection criteria are quarantined, not deleted. Their original entries remain in `config/bridges.txt`; score history, quarantine timestamp, and reason persist in `data/bridge-scores.json`. Quarantined bridges are excluded from serving and tester selection. Owners can manually release a retained bridge from quarantine with the existing recovery operation (`POST /api/recover` using its bridge line). Release queues it for retesting; existing score and verification requirements still govern serving. No automatic quarantine recovery runs.
 
+## Custom worker lifecycle
+
+The custom bridge manager retains bridge selection, scores, quarantine, and worker runtime status. One `CustomWorkerSupervisor` owns process handles for the fixed six slots: four serving workers and two testers. Each slot starts, stops, restarts, and reaps independently; duplicate starts are ignored. Tor runs in an isolated process group so shutdown also terminates Lyrebird descendants. Existing worker IDs, ports, and data directories remain unchanged. This supervisor is separate from the autonomous default-worker manager.
+
 ## Features
 
 - Multi-worker Tor connection management
