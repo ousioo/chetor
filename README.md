@@ -4,6 +4,8 @@ CHETOR is a self-hosted Tor gateway and bridge management application written in
 
 It manages multiple Tor workers, evaluates bridge reliability, and provides an authenticated web management interface.
 
+Custom bridges that meet the configured automatic rejection criteria are quarantined, not deleted. Their original entries remain in `config/bridges.txt`; score history, quarantine timestamp, and reason persist in `data/bridge-scores.json`. Quarantined bridges are excluded from serving and tester selection. Owners can manually release a retained bridge from quarantine with the existing recovery operation (`POST /api/recover` using its bridge line). Release queues it for retesting; existing score and verification requirements still govern serving. No automatic quarantine recovery runs.
+
 ## Features
 
 - Multi-worker Tor connection management

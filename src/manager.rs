@@ -65,17 +65,20 @@ impl Manager {
             fs::write(&path, "")?;
         }
         let mut scores = load_scores(&root.join("data/bridge-scores.json"));
-        let mut bridges = bridge::load(&path)?;
-        bridges.retain(|b| {
-            !scores
-                .get(&b.safe_id())
-                .is_some_and(|s| s.rejected_at.is_some())
-        });
+        let bridges = bridge::load(&path)?;
         for b in &bridges {
             scores.entry(b.safe_id()).or_default();
         }
         let settings = Settings::load(&root.join("config/chetor.toml"))?;
-        let queue = bridges.iter().map(Bridge::safe_id).collect();
+        let queue = bridges
+            .iter()
+            .filter(|b| {
+                !scores
+                    .get(&b.safe_id())
+                    .is_some_and(|score| score.rejected_at.is_some())
+            })
+            .map(Bridge::safe_id)
+            .collect();
         let workers = (1..=6).map(Worker::new).collect();
         let token_path = root.join("config/admin.token");
         let token = if token_path.exists() {
@@ -357,6 +360,12 @@ impl Manager {
             let state = self.inner.lock().unwrap();
             old_id
                 .as_ref()
+                .filter(|key| {
+                    !state
+                        .scores
+                        .get(*key)
+                        .is_some_and(|score| score.rejected_at.is_some())
+                })
                 .and_then(|key| state.bridges.iter().find(|b| b.safe_id() == *key).cloned())
         };
         self.stop(id, reason);
@@ -453,25 +462,62 @@ impl Manager {
         self.publish_update();
         Ok(counts)
     }
+    pub fn release_bridge_from_quarantine(&self, id: &str) -> Result<(), String> {
+        let mut state = self.inner.lock().unwrap();
+        if !state.bridges.iter().any(|bridge| bridge.safe_id() == id) {
+            return Err("bridge identifier not found".into());
+        }
+        let score = state
+            .scores
+            .get_mut(id)
+            .ok_or("bridge has no rejection history")?;
+        if score.rejected_at.is_none() {
+            return Err("bridge is not quarantined".into());
+        }
+        score.recover();
+        if !state.queue.iter().any(|queued| queued == id) && !state.active_tests.contains(id) {
+            state.queue.push_back(id.to_string());
+        }
+        save_scores(&self.root.join("data/bridge-scores.json"), &state.scores)
+            .map_err(|e| e.to_string())?;
+        state.events.push("owner released bridge quarantine".into());
+        drop(state);
+        self.publish_update();
+        Ok(())
+    }
     pub fn recover_bridge(&self, line: &str) -> Result<(), String> {
         let bridge = Bridge::parse(line)?;
         let id = bridge.safe_id();
+        if self
+            .inner
+            .lock()
+            .unwrap()
+            .bridges
+            .iter()
+            .any(|entry| entry.safe_id() == id)
+        {
+            return self.release_bridge_from_quarantine(&id);
+        }
         let mut state = self.inner.lock().unwrap();
         let score = state
             .scores
             .get_mut(&id)
             .ok_or("bridge has no rejection history")?;
         if score.rejected_at.is_none() {
-            return Err("bridge is not rejected".into());
+            return Err("bridge is not quarantined".into());
         }
         score.recover();
-        state.bridges.push(bridge);
-        state.queue.push_back(id);
-        bridge::save(&self.root.join("config/bridges.txt"), &state.bridges)
-            .map_err(|e| e.to_string())?;
+        if !state.bridges.iter().any(|entry| entry.safe_id() == id) {
+            state.bridges.push(bridge);
+            bridge::save(&self.root.join("config/bridges.txt"), &state.bridges)
+                .map_err(|e| e.to_string())?;
+        }
+        if !state.queue.iter().any(|queued| queued == &id) && !state.active_tests.contains(&id) {
+            state.queue.push_back(id);
+        }
         save_scores(&self.root.join("data/bridge-scores.json"), &state.scores)
             .map_err(|e| e.to_string())?;
-        state.events.push("owner recovered rejected bridge".into());
+        state.events.push("owner released bridge quarantine".into());
         drop(state);
         self.publish_update();
         Ok(())
@@ -512,6 +558,12 @@ impl Manager {
         let ids = state
             .bridges
             .iter()
+            .filter(|bridge| {
+                !state
+                    .scores
+                    .get(&bridge.safe_id())
+                    .is_some_and(|score| score.rejected_at.is_some())
+            })
             .map(Bridge::safe_id)
             .collect::<Vec<_>>();
         for id in ids {
@@ -532,6 +584,13 @@ impl Manager {
         }
         let mut added = 0;
         for id in ids {
+            if state
+                .scores
+                .get(id)
+                .is_some_and(|score| score.rejected_at.is_some())
+            {
+                return Err("bridge is quarantined".into());
+            }
             if !state.bridges.iter().any(|b| b.safe_id() == *id) {
                 return Err("bridge identifier not found".into());
             }
@@ -630,25 +689,47 @@ impl Manager {
             }
             let quarantined_workers = {
                 let state = self.inner.lock().unwrap();
-                if !state.settings.automatic_rotation {
-                    Vec::new()
-                } else {
-                    state.workers[..ACTIVE_WORKERS]
-                        .iter()
-                        .filter(|w| {
-                            w.bridge_id.as_ref().is_some_and(|id| {
+                let ids = state.workers[..ACTIVE_WORKERS]
+                    .iter()
+                    .filter(|w| {
+                        w.bridge_id.as_ref().is_some_and(|id| {
+                            state
+                                .scores
+                                .get(id)
+                                .is_some_and(|score| score.rejected_at.is_some())
+                        })
+                    })
+                    .map(|w| w.id)
+                    .collect::<Vec<_>>();
+                (ids, state.settings.automatic_rotation)
+            };
+            for id in quarantined_workers.0 {
+                let replaced =
+                    quarantined_workers.1 && self.refresh_worker(id, "bridge-quarantined", false);
+                if !replaced {
+                    let still_quarantined = {
+                        let state = self.inner.lock().unwrap();
+                        state.workers[id - 1]
+                            .bridge_id
+                            .as_ref()
+                            .is_some_and(|bridge_id| {
                                 state
                                     .scores
-                                    .get(id)
+                                    .get(bridge_id)
                                     .is_some_and(|score| score.rejected_at.is_some())
                             })
-                        })
-                        .map(|w| w.id)
-                        .collect()
+                    };
+                    if still_quarantined {
+                        self.stop(id, "bridge-quarantined-no-eligible-replacement");
+                        let mut state = self.inner.lock().unwrap();
+                        state.workers[id - 1].bridge_id = None;
+                        state.workers[id - 1].bridge_type = None;
+                        state.workers[id - 1].status = "stopped: bridge quarantined".into();
+                        state.workers[id - 1].reliability_state = "stopped".into();
+                        drop(state);
+                        self.publish_update();
+                    }
                 }
-            };
-            for id in quarantined_workers {
-                self.refresh_worker(id, "bridge-quarantined", false);
             }
             let xray_exited = {
                 let mut xray = self.xray.lock().unwrap();
@@ -728,7 +809,12 @@ impl Manager {
             };
             if state.active_tests.contains(&id) {
                 state.queue.push_back(id);
-            } else if state.bridges.iter().any(|b| b.safe_id() == id) {
+            } else if state.bridges.iter().any(|b| b.safe_id() == id)
+                && !state
+                    .scores
+                    .get(&id)
+                    .is_some_and(|score| score.rejected_at.is_some())
+            {
                 chosen = Some(id);
                 break;
             }
@@ -866,15 +952,12 @@ impl Manager {
         state
             .events
             .push(format!("Tor {worker_id} bridge test {stage}"));
-        let reject = should_reject(&state, bridge_id, now);
-        if reject {
+        if let Some(reason) = quarantine_reason(&state, bridge_id, now) {
             if let Some(score) = state.scores.get_mut(bridge_id) {
-                score.mark_rejected(now, "low-score-after-independent-bootstrap-failures");
+                score.mark_rejected(now, &reason);
             }
-            state.bridges.retain(|b| b.safe_id() != bridge_id);
             state.queue.retain(|id| id != bridge_id);
-            let _ = bridge::save(&self.root.join("config/bridges.txt"), &state.bridges);
-            state.events.push("low-ranked bridge quarantined".into());
+            state.events.push(format!("bridge quarantined: {reason}"));
         }
         let _ = save_scores(&self.root.join("data/bridge-scores.json"), &state.scores);
         drop(state);
@@ -1111,18 +1194,18 @@ fn freshness(age: u64) -> i32 {
         0
     }
 }
-fn should_reject(state: &Inner, bridge_id: &str, now: u64) -> bool {
+fn quarantine_reason(state: &Inner, bridge_id: &str, now: u64) -> Option<String> {
     let settings = &state.settings;
     if !settings.auto_remove_low_score {
-        return false;
+        return None;
     }
     let Some(score) = state.scores.get(bridge_id) else {
-        return false;
+        return None;
     };
     if score.tester_tests < settings.auto_remove_min_tests as u64
         || score.value >= settings.auto_remove_below_score
     {
-        return false;
+        return None;
     }
     let recent = state
         .scores
@@ -1141,12 +1224,18 @@ fn should_reject(state: &Inner, bridge_id: &str, now: u64) -> bool {
         })
         .count();
     if outages >= 6 && successes == 0 {
-        return false;
+        return None;
     }
-    state
+    let recent_pool_success = state
         .scores
         .values()
-        .any(|s| s.last_success_epoch > 0 && now.saturating_sub(s.last_success_epoch) <= 3600)
+        .any(|s| s.last_success_epoch > 0 && now.saturating_sub(s.last_success_epoch) <= 3600);
+    recent_pool_success.then(|| {
+        format!(
+            "score {} below threshold {} after {} tester checks; recent pool success within 3600 seconds",
+            score.value, settings.auto_remove_below_score, score.tester_tests
+        )
+    })
 }
 fn settings_json(s: &Settings) -> String {
     format!("{{\"health_check_seconds\":{},\"failure_threshold\":{},\"slow_latency_ms\":{},\"excellent_latency_ms\":{},\"slow_checks_threshold\":{},\"recovery_success_checks\":{},\"bootstrap_timeout_seconds\":{},\"auto_remove_low_score\":{},\"auto_remove_min_tests\":{},\"auto_remove_below_score\":{},\"tester_interval_seconds\":{},\"bridge_cooldown_seconds\":{},\"automatic_rotation\":{},\"selection_strategy\":\"{}\"}}", s.health_check_seconds,s.failure_threshold,s.slow_latency_ms,s.excellent_latency_ms,s.slow_checks_threshold,s.recovery_success_checks,s.bootstrap_timeout_seconds,s.auto_remove_low_score,s.auto_remove_min_tests,s.auto_remove_below_score,s.tester_interval_seconds,s.bridge_cooldown_seconds,s.automatic_rotation,esc(&s.selection_strategy))
@@ -1530,7 +1619,7 @@ mod tests {
         let mut pool = Score::default();
         pool.record(MeasurementKind::Excellent, Some(700), 300, true);
         state.scores.insert("obfs4:good".into(), pool);
-        assert!(should_reject(&state, &id, 1000));
+        assert!(quarantine_reason(&state, &id, 1000).is_some());
 
         for n in 1000..1006 {
             state.scores.get_mut("obfs4:good").unwrap().record(
@@ -1540,7 +1629,7 @@ mod tests {
                 true,
             );
         }
-        assert!(!should_reject(&state, &id, 1006));
+        assert!(quarantine_reason(&state, &id, 1006).is_none());
     }
 
     #[test]
@@ -1566,7 +1655,96 @@ mod tests {
         pool.record(MeasurementKind::Excellent, Some(700), 990, true);
         state.scores.insert("obfs4:good".into(), pool);
         assert_eq!(state.scores[&id].rank(), "F");
-        assert!(should_reject(&state, &id, 1000));
+        assert!(quarantine_reason(&state, &id, 1000).is_some());
+    }
+
+    #[test]
+    fn automatic_quarantine_preserves_inventory_and_history_across_restarts() {
+        let root = std::env::temp_dir().join(format!(
+            "chetor-quarantine-persistence-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("config")).unwrap();
+        let bad_line = "obfs4 poor.example:443 cert=fixture-poor iat-mode=0";
+        let good_line = "obfs4 good.example:443 cert=fixture-good iat-mode=0";
+        fs::write(
+            root.join("config/bridges.txt"),
+            format!("{bad_line}\n{good_line}\n"),
+        )
+        .unwrap();
+
+        let bad = Bridge::parse(bad_line).unwrap();
+        let good = Bridge::parse(good_line).unwrap();
+        let now = now();
+        let mut bad_score = Score::default();
+        for age in (1..=4).rev() {
+            bad_score.record(
+                MeasurementKind::BootstrapFailure,
+                None,
+                now.saturating_sub(age),
+                true,
+            );
+        }
+        bad_score.value = 0;
+        let mut good_score = Score::default();
+        good_score.record(MeasurementKind::Excellent, Some(500), now, true);
+        let mut scores = HashMap::new();
+        scores.insert(bad.safe_id(), bad_score);
+        scores.insert(good.safe_id(), good_score);
+        save_scores(&root.join("data/bridge-scores.json"), &scores).unwrap();
+
+        let manager = Manager::load(root.clone()).unwrap();
+        manager.finish_tester(
+            5,
+            &bad.safe_id(),
+            MeasurementKind::BootstrapFailure,
+            None,
+            "bootstrap failure",
+        );
+        let id = bad.safe_id();
+        {
+            let state = manager.inner.lock().unwrap();
+            assert_eq!(state.bridges.len(), 2);
+            assert!(state.scores[&id].rejected_at.is_some());
+            assert_eq!(state.scores[&id].history.len(), 5);
+            let reason = state.scores[&id].rejection_reason.as_deref().unwrap();
+            assert!(reason.contains("score 0 below threshold 40"));
+            assert!(reason.contains("after 5 tester checks"));
+            assert!(state.scores[&id].rejected_at.unwrap() >= now);
+            assert_eq!(select_bridge(&state, 1, true), Some(good.safe_id()));
+        }
+        assert_eq!(
+            fs::read_to_string(root.join("config/bridges.txt")).unwrap(),
+            format!("{bad_line}\n{good_line}\n")
+        );
+
+        manager
+            .add_bridges("obfs4 extra.example:443 cert=fixture-extra iat-mode=0")
+            .unwrap();
+        assert_eq!(
+            bridge::load(&root.join("config/bridges.txt"))
+                .unwrap()
+                .len(),
+            3
+        );
+        drop(manager);
+
+        let restarted = Manager::load(root.clone()).unwrap();
+        assert_eq!(restarted.inner.lock().unwrap().bridges.len(), 3);
+        assert_eq!(restarted.eligible_bridge_count(), 2);
+        assert_eq!(restarted.inner.lock().unwrap().scores[&id].history.len(), 5);
+        assert_ne!(restarted.claim_test(5), Some(id.clone()));
+        restarted.inner.lock().unwrap().queue.clear();
+        restarted.release_bridge_from_quarantine(&id).unwrap();
+        assert_eq!(restarted.eligible_bridge_count(), 3);
+        assert!(restarted.inner.lock().unwrap().scores[&id]
+            .rejected_at
+            .is_none());
+        assert_eq!(restarted.claim_test(5), Some(id));
+
+        drop(restarted);
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
