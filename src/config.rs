@@ -1,3 +1,4 @@
+use crate::network_health::parse_destinations;
 use crate::network_identity::validate_explicit_id;
 use std::{fs, io, path::Path};
 
@@ -26,6 +27,7 @@ pub struct Settings {
     pub custom_serving_workers: usize,
     pub custom_tester_workers: usize,
     pub network_identity_id: Option<String>,
+    pub network_probe_destinations: String,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -53,6 +55,7 @@ impl Default for Settings {
             custom_serving_workers: 4,
             custom_tester_workers: 2,
             network_identity_id: None,
+            network_probe_destinations: "1.1.1.1:443,8.8.8.8:443,9.9.9.9:443".into(),
         }
     }
 }
@@ -175,6 +178,11 @@ impl Settings {
                         s.network_identity_id = Some(v.to_string());
                     }
                 }
+                "network_probe_destinations" => {
+                    parse_destinations(v)
+                        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+                    s.network_probe_destinations = v.to_string();
+                }
                 _ => {}
             }
         }
@@ -280,6 +288,10 @@ impl Settings {
                         next.network_identity_id = Some(v.to_string());
                     }
                 }
+                "network_probe_destinations" => {
+                    parse_destinations(v)?;
+                    next.network_probe_destinations = v.to_string();
+                }
                 _ => return Err(format!("unknown setting: {}", k.trim())),
             }
         }
@@ -329,10 +341,11 @@ impl Settings {
         if let Some(identity) = &self.network_identity_id {
             validate_explicit_id(identity)?;
         }
+        parse_destinations(&self.network_probe_destinations)?;
         Ok(())
     }
     pub fn as_toml(&self) -> String {
-        format!("health_check_seconds = {}\nfailure_threshold = {}\nslow_latency_ms = {}\nexcellent_latency_ms = {}\nslow_checks_threshold = {}\nrecovery_success_checks = {}\nbootstrap_timeout_seconds = {}\nauto_remove_low_score = {}\nauto_remove_min_tests = {}\nauto_remove_below_score = {}\ntester_interval_seconds = {}\nbridge_cooldown_seconds = {}\nautomatic_rotation = {}\nselection_strategy = \"{}\"\ndefault_worker_direct_enabled = {}\ndefault_worker_obfs4_enabled = {}\ndefault_worker_snowflake_enabled = {}\ndefault_worker_snowflake_amp_enabled = {}\ndefault_worker_meek_enabled = {}\nrestart_cooldown_seconds = {}\ncustom_serving_workers = {}\ncustom_tester_workers = {}\nnetwork_identity_id = \"{}\"\n",self.health_check_seconds,self.failure_threshold,self.slow_latency_ms,self.excellent_latency_ms,self.slow_checks_threshold,self.recovery_success_checks,self.bootstrap_timeout_seconds,self.auto_remove_low_score,self.auto_remove_min_tests,self.auto_remove_below_score,self.tester_interval_seconds,self.bridge_cooldown_seconds,self.automatic_rotation,self.selection_strategy,self.default_worker_direct_enabled,self.default_worker_obfs4_enabled,self.default_worker_snowflake_enabled,self.default_worker_snowflake_amp_enabled,self.default_worker_meek_enabled,self.restart_cooldown_seconds,self.custom_serving_workers,self.custom_tester_workers,self.network_identity_id.as_deref().unwrap_or(""))
+        format!("health_check_seconds = {}\nfailure_threshold = {}\nslow_latency_ms = {}\nexcellent_latency_ms = {}\nslow_checks_threshold = {}\nrecovery_success_checks = {}\nbootstrap_timeout_seconds = {}\nauto_remove_low_score = {}\nauto_remove_min_tests = {}\nauto_remove_below_score = {}\ntester_interval_seconds = {}\nbridge_cooldown_seconds = {}\nautomatic_rotation = {}\nselection_strategy = \"{}\"\ndefault_worker_direct_enabled = {}\ndefault_worker_obfs4_enabled = {}\ndefault_worker_snowflake_enabled = {}\ndefault_worker_snowflake_amp_enabled = {}\ndefault_worker_meek_enabled = {}\nrestart_cooldown_seconds = {}\ncustom_serving_workers = {}\ncustom_tester_workers = {}\nnetwork_identity_id = \"{}\"\nnetwork_probe_destinations = \"{}\"\n",self.health_check_seconds,self.failure_threshold,self.slow_latency_ms,self.excellent_latency_ms,self.slow_checks_threshold,self.recovery_success_checks,self.bootstrap_timeout_seconds,self.auto_remove_low_score,self.auto_remove_min_tests,self.auto_remove_below_score,self.tester_interval_seconds,self.bridge_cooldown_seconds,self.automatic_rotation,self.selection_strategy,self.default_worker_direct_enabled,self.default_worker_obfs4_enabled,self.default_worker_snowflake_enabled,self.default_worker_snowflake_amp_enabled,self.default_worker_meek_enabled,self.restart_cooldown_seconds,self.custom_serving_workers,self.custom_tester_workers,self.network_identity_id.as_deref().unwrap_or(""),self.network_probe_destinations)
     }
 }
 pub fn save(path: &Path, s: &Settings) -> io::Result<()> {
@@ -486,6 +499,34 @@ mod tests {
         settings.update("network_identity_id=").unwrap();
         assert_eq!(settings.network_identity_id, None);
         fs::write(&p, "network_identity_id=invalid id\n").unwrap();
+        assert_eq!(
+            Settings::load(&p).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        let _ = fs::remove_file(p);
+    }
+
+    #[test]
+    fn network_probe_destinations_persist_and_reject_unsafe_or_ambiguous_values() {
+        let p =
+            std::env::temp_dir().join(format!("chetor-network-probes-{}.toml", std::process::id()));
+        let mut settings = Settings::default();
+        settings
+            .update("network_probe_destinations=192.0.2.10:443,198.51.100.11:8443")
+            .unwrap();
+        save(&p, &settings).unwrap();
+        assert_eq!(Settings::load(&p).unwrap(), settings);
+        assert!(settings
+            .update("network_probe_destinations=example.org:443,198.51.100.11:8443")
+            .is_err());
+        assert!(settings
+            .update("network_probe_destinations=192.0.2.10:443")
+            .is_err());
+        fs::write(
+            &p,
+            "network_probe_destinations = \"example.org:443,198.51.100.11:8443\"\n",
+        )
+        .unwrap();
         assert_eq!(
             Settings::load(&p).unwrap_err().kind(),
             io::ErrorKind::InvalidData
