@@ -153,6 +153,7 @@ impl SharedXrayService {
             root.join("config/xray.json"),
             root.join("data/combined-workers/xray.json"),
             binary,
+            crate::xray::InboundValidationPolicy::from_deployment_environment(),
         )));
         let running = Arc::new(AtomicBool::new(true));
         let thread_running = Arc::clone(&running);
@@ -203,17 +204,24 @@ struct SharedXrayController {
     template: PathBuf,
     output: PathBuf,
     binary: PathBuf,
+    inbound_policy: crate::xray::InboundValidationPolicy,
     child: Option<Child>,
     selection: Option<Vec<EligibleServingWorker>>,
     stopping: AtomicBool,
 }
 
 impl SharedXrayController {
-    fn new(template: PathBuf, output: PathBuf, binary: PathBuf) -> Self {
+    fn new(
+        template: PathBuf,
+        output: PathBuf,
+        binary: PathBuf,
+        inbound_policy: crate::xray::InboundValidationPolicy,
+    ) -> Self {
         Self {
             template,
             output,
             binary,
+            inbound_policy,
             child: None,
             selection: None,
             stopping: AtomicBool::new(false),
@@ -252,7 +260,12 @@ impl SharedXrayController {
             default_worker::terminate_owned(child)?;
         }
         self.selection = None;
-        crate::xray::configure_shared_workers(&self.template, &self.output, &workers)?;
+        crate::xray::configure_shared_workers_with_policy(
+            &self.template,
+            &self.output,
+            &workers,
+            self.inbound_policy,
+        )?;
         if workers.is_empty() {
             self.selection = Some(workers);
             return Ok(());
@@ -460,12 +473,17 @@ mod tests {
         let template = root.join("config/xray.json");
         fs::write(
             &template,
-            r#"{"inbounds":[{"tag":"custom-in"},{"tag":"default-in"}],"outbounds":[{"tag":"tor-1","protocol":"socks"},{"tag":"tor-default-direct","protocol":"socks"},{"tag":"blocked","protocol":"blackhole"},{"tag":"freedom","protocol":"freedom"}],"routing":{"balancers":[{"tag":"tor-pool","selector":["tor-1"]},{"tag":"default-pool","selector":["tor-default-direct"]}],"rules":[{"inboundTag":["custom-in"],"balancerTag":"tor-pool"},{"inboundTag":["default-in"],"balancerTag":"default-pool"}]}}"#,
+            r#"{"inbounds":[{"tag":"custom-in","listen":"127.0.0.1","port":21080,"protocol":"http","settings":{"users":[{"user":"synthetic","pass":"synthetic-password"}]}},{"tag":"default-in","listen":"127.0.0.1","port":21081,"protocol":"socks","settings":{"auth":"password","users":[{"user":"synthetic","pass":"synthetic-password"}]}}],"outbounds":[{"tag":"tor-1","protocol":"socks"},{"tag":"tor-default-direct","protocol":"socks"},{"tag":"blocked","protocol":"blackhole"},{"tag":"freedom","protocol":"freedom"}],"routing":{"balancers":[{"tag":"tor-pool","selector":["tor-1"]},{"tag":"default-pool","selector":["tor-default-direct"]}],"rules":[{"inboundTag":["custom-in"],"balancerTag":"tor-pool"},{"inboundTag":["default-in"],"balancerTag":"default-pool"}]}}"#,
         )
         .unwrap();
         let (binary, marker) = write_mock_xray(&root, false);
         let output = root.join("data/combined-workers/xray.json");
-        let mut controller = SharedXrayController::new(template, output.clone(), binary);
+        let mut controller = SharedXrayController::new(
+            template,
+            output.clone(),
+            binary,
+            crate::xray::InboundValidationPolicy::default(),
+        );
         let direct = EligibleServingWorker {
             subsystem: WorkerSubsystem::Default,
             id: "direct".into(),
@@ -515,7 +533,7 @@ mod tests {
         let template = root.join("config/xray.json");
         fs::write(
             &template,
-            r#"{"inbounds":[{"tag":"proxy-in"}],"outbounds":[{"tag":"blocked","protocol":"blackhole"}],"routing":{"rules":[{"inboundTag":["proxy-in"],"outboundTag":"blocked"}]}}"#,
+            r#"{"inbounds":[{"tag":"proxy-in","listen":"127.0.0.1","port":21080,"protocol":"http","settings":{"users":[{"user":"synthetic","pass":"synthetic-password"}]}}],"outbounds":[{"tag":"blocked","protocol":"blackhole"}],"routing":{"rules":[{"inboundTag":["proxy-in"],"outboundTag":"blocked"}]}}"#,
         )
         .unwrap();
         let (binary, marker) = write_mock_xray(&root, true);
@@ -523,6 +541,7 @@ mod tests {
             template,
             root.join("data/combined-workers/xray.json"),
             binary,
+            crate::xray::InboundValidationPolicy::default(),
         );
         let worker = EligibleServingWorker {
             subsystem: WorkerSubsystem::Default,

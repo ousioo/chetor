@@ -1,9 +1,36 @@
 use crate::serving::EligibleServingWorker;
 use std::{
     fs, io,
+    net::{IpAddr, SocketAddr},
     path::Path,
     process::{Command, Stdio},
 };
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InboundValidationPolicy {
+    pub allow_wildcard_listeners: bool,
+    pub allow_unauthenticated_loopback_tests: bool,
+}
+
+impl InboundValidationPolicy {
+    pub fn from_deployment_environment() -> Self {
+        Self::from_deployment_values(
+            &std::env::var("CHETOR_ENV").unwrap_or_default(),
+            &std::env::var("CHETOR_XRAY_ALLOW_WILDCARD_BIND").unwrap_or_default(),
+            &std::env::var("CHETOR_XRAY_DEV_ALLOW_UNAUTHENTICATED_LOOPBACK").unwrap_or_default(),
+        )
+    }
+
+    fn from_deployment_values(environment: &str, wildcard: &str, dev_loopback: &str) -> Self {
+        let allow_wildcard_listeners = wildcard.eq_ignore_ascii_case("true");
+        let allow_unauthenticated_loopback_tests = environment.eq_ignore_ascii_case("development")
+            && dev_loopback.eq_ignore_ascii_case("true");
+        Self {
+            allow_wildcard_listeners,
+            allow_unauthenticated_loopback_tests,
+        }
+    }
+}
 pub fn set_strategy(path: &Path, strategy: &str) -> io::Result<()> {
     if strategy != "leastPing" && strategy != "leastLoad" {
         return Err(io::Error::new(
@@ -264,10 +291,25 @@ pub fn configure_custom_workers(
 }
 
 /// Generate one immutable-template-based Xray config for both worker pools.
+#[cfg(test)]
 pub fn configure_shared_workers(
     template: &Path,
     output: &Path,
     workers: &[EligibleServingWorker],
+) -> io::Result<()> {
+    configure_shared_workers_with_policy(
+        template,
+        output,
+        workers,
+        InboundValidationPolicy::default(),
+    )
+}
+
+pub fn configure_shared_workers_with_policy(
+    template: &Path,
+    output: &Path,
+    workers: &[EligibleServingWorker],
+    policy: InboundValidationPolicy,
 ) -> io::Result<()> {
     let mut workers = workers.to_vec();
     workers.sort();
@@ -299,8 +341,8 @@ pub fn configure_shared_workers(
     }
 
     let mut text = fs::read_to_string(template)?;
-    let outbounds = property_array(&text, "outbounds", "outbounds")?;
-    let outbounds_end = matching(&text, outbounds, '[', ']')?;
+    let proxy_tags = validate_shared_proxy_inbounds(&text, policy)?;
+    let (outbounds, outbounds_end) = direct_array_property_range(&text, "outbounds")?;
     let mut outbound_objects = array_objects(&text[outbounds + 1..outbounds_end])?;
     outbound_objects
         .retain(|object| string_property(object, "tag").is_none_or(|tag| !tag.starts_with("tor-")));
@@ -317,6 +359,14 @@ pub fn configure_shared_workers(
     } else {
         outbound_objects.push(r#"{"tag":"blocked","protocol":"blackhole"}"#.into());
     }
+    let blackhole_tags = outbound_objects
+        .iter()
+        .filter_map(|object| {
+            (string_property(object, "protocol") == Some("blackhole"))
+                .then(|| string_property(object, "tag").map(str::to_string))
+                .flatten()
+        })
+        .collect::<std::collections::HashSet<_>>();
     for worker in &workers {
         outbound_objects.push(format!(
             "{{\"tag\":\"{}\",\"protocol\":\"socks\",\"settings\":{{\"servers\":[{{\"address\":\"127.0.0.1\",\"port\":{}}}]}}}}",
@@ -329,8 +379,7 @@ pub fn configure_shared_workers(
         &format!("[{}]", outbound_objects.join(",")),
     );
 
-    let routing = property_object(&text, "routing", "routing")?;
-    let routing_end = matching(&text, routing, '{', '}')?;
+    let (routing, routing_end) = direct_object_property_range(&text, "routing")?;
     let mut routing_object = text[routing..=routing_end].to_string();
     let mut balancers = match property_array(&routing_object, "balancers", "routing.balancers") {
         Ok(start) => {
@@ -345,6 +394,7 @@ pub fn configure_shared_workers(
         }
         Err(_) => Vec::new(),
     };
+    let blackhole_balancers = collect_blackhole_balancer_tags(&balancers, &blackhole_tags)?;
     let worker_balancers = balancers
         .iter()
         .filter_map(|object| {
@@ -357,15 +407,6 @@ pub fn configure_shared_workers(
         !string_property(object, "tag").is_some_and(|tag| worker_balancers.contains(tag))
     });
 
-    let inbounds = property_array(&text, "inbounds", "inbounds")?;
-    let inbounds_end = matching(&text, inbounds, '[', ']')?;
-    let inbound_objects = array_objects(&text[inbounds + 1..inbounds_end])?;
-    let proxy_tags = inbound_objects
-        .iter()
-        .filter_map(|object| string_property(object, "tag"))
-        .filter(|tag| *tag != "chetor-api")
-        .map(str::to_string)
-        .collect::<std::collections::BTreeSet<_>>();
     if proxy_tags.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -376,9 +417,10 @@ pub fn configure_shared_workers(
     let rules_start = property_array(&routing_object, "rules", "routing.rules")?;
     let rules_end = matching(&routing_object, rules_start, '[', ']')?;
     let rules = array_objects(&routing_object[rules_start + 1..rules_end])?;
-    let mut routed = std::collections::BTreeSet::new();
     let mut proxy_rules = Vec::new();
+    let mut deny_rules = Vec::new();
     let mut remaining_rules = Vec::new();
+    let mut routed_unconditionally = std::collections::BTreeSet::new();
     let (use_balancer, target) = match workers.len() {
         0 => (false, "blocked".to_string()),
         1 => (false, workers[0].outbound_tag()),
@@ -391,6 +433,19 @@ pub fn configure_shared_workers(
             .filter(|tag| proxy_tags.contains(*tag))
             .cloned()
             .collect::<Vec<_>>();
+        if !matched.is_empty() && tags.iter().any(|tag| tag == "chetor-api") {
+            return Err(invalid_xray(
+                "management API and client-facing inbounds cannot share a routing rule",
+            ));
+        }
+        let target_is_blackhole = string_property(&rule, "outboundTag")
+            .is_some_and(|tag| blackhole_tags.contains(tag))
+            || string_property(&rule, "balancerTag")
+                .is_some_and(|tag| blackhole_balancers.contains(tag));
+        if target_is_blackhole {
+            deny_rules.push(rule);
+            continue;
+        }
         let targets_worker = string_property(&rule, "balancerTag")
             .is_some_and(|tag| worker_balancers.contains(tag) || tag == "tor-shared-pool")
             || string_property(&rule, "outboundTag").is_some_and(|tag| tag.starts_with("tor-"));
@@ -398,16 +453,19 @@ pub fn configure_shared_workers(
             remaining_rules.push(rule);
             continue;
         }
-        routed.extend(matched);
         set_route_target(&mut rule, use_balancer, &target);
         if tags.iter().any(|tag| proxy_tags.contains(tag)) {
+            if is_unconditional_inbound_route(&rule) {
+                routed_unconditionally.extend(matched.iter().cloned());
+            }
             proxy_rules.push(rule);
         } else {
             remaining_rules.push(rule);
         }
     }
     let mut additions = proxy_tags
-        .difference(&routed)
+        .iter()
+        .filter(|tag| !routed_unconditionally.contains(*tag))
         .map(|tag| {
             format!(
                 "{{\"type\":\"field\",\"inboundTag\":[\"{}\"],\"{}\":\"{}\"}}",
@@ -421,11 +479,12 @@ pub fn configure_shared_workers(
             )
         })
         .collect::<Vec<_>>();
-    proxy_rules.append(&mut additions);
-    proxy_rules.append(&mut remaining_rules);
+    deny_rules.append(&mut proxy_rules);
+    deny_rules.append(&mut additions);
+    deny_rules.append(&mut remaining_rules);
     routing_object.replace_range(
         rules_start..=rules_end,
-        &format!("[{}]", proxy_rules.join(",")),
+        &format!("[{}]", deny_rules.join(",")),
     );
 
     if workers.len() > 1 {
@@ -455,18 +514,27 @@ pub fn configure_shared_workers(
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
     }
-    validate_shared_worker_config(&tmp, &workers)?;
+    validate_shared_worker_config_with_policy(&tmp, &workers, policy)?;
     fs::rename(tmp, output)?;
     Ok(())
 }
 
+#[cfg(test)]
 pub fn validate_shared_worker_config(
     path: &Path,
     workers: &[EligibleServingWorker],
 ) -> io::Result<()> {
+    validate_shared_worker_config_with_policy(path, workers, InboundValidationPolicy::default())
+}
+
+pub fn validate_shared_worker_config_with_policy(
+    path: &Path,
+    workers: &[EligibleServingWorker],
+    policy: InboundValidationPolicy,
+) -> io::Result<()> {
     let text = fs::read_to_string(path)?;
-    let outbounds = property_array(&text, "outbounds", "outbounds")?;
-    let end = matching(&text, outbounds, '[', ']')?;
+    let proxy_tags = validate_shared_proxy_inbounds(&text, policy)?;
+    let (outbounds, end) = direct_array_property_range(&text, "outbounds")?;
     let objects = array_objects(&text[outbounds + 1..end])?;
     if !objects.iter().any(|object| {
         string_property(object, "tag") == Some("blocked")
@@ -492,8 +560,7 @@ pub fn validate_shared_worker_config(
             ));
         }
     }
-    let routing = property_object(&text, "routing", "routing")?;
-    let routing_end = matching(&text, routing, '{', '}')?;
+    let (routing, routing_end) = direct_object_property_range(&text, "routing")?;
     let routing = &text[routing..=routing_end];
     let rules = property_array(routing, "rules", "routing.rules")?;
     let rules_end = matching(routing, rules, '[', ']')?;
@@ -507,29 +574,82 @@ pub fn validate_shared_worker_config(
         1 => tags[0].clone(),
         _ => "tor-shared-pool".to_string(),
     };
-    let inbound_start = property_array(&text, "inbounds", "inbounds")?;
-    let inbound_end = matching(&text, inbound_start, '[', ']')?;
-    let inbound_objects = array_objects(&text[inbound_start + 1..inbound_end])?;
-    let proxy_tags = inbound_objects
+    let blackhole_tags = objects
         .iter()
-        .filter_map(|object| string_property(object, "tag"))
-        .filter(|tag| *tag != "chetor-api")
-        .collect::<Vec<_>>();
-    for inbound in proxy_tags {
-        let matching_rule = rules.iter().any(|rule| {
-            string_array_property(rule, "inboundTag")
-                .is_ok_and(|tags| tags.iter().any(|tag| tag == inbound))
-                && if tags.len() > 1 {
-                    string_property(rule, "balancerTag") == Some(expected_target.as_str())
-                } else {
-                    string_property(rule, "outboundTag") == Some(expected_target.as_str())
-                }
-        });
-        if !matching_rule {
+        .filter_map(|object| {
+            (string_property(object, "protocol") == Some("blackhole"))
+                .then(|| string_property(object, "tag").map(str::to_string))
+                .flatten()
+        })
+        .collect::<std::collections::HashSet<_>>();
+    let balancers = match property_array(routing, "balancers", "routing.balancers") {
+        Ok(start) => {
+            let end = matching(routing, start, '[', ']')?;
+            array_objects(&routing[start + 1..end])?
+        }
+        Err(_) if routing.contains("\"balancers\"") => {
+            return Err(invalid_xray("Xray routing balancers are malformed"));
+        }
+        Err(_) => Vec::new(),
+    };
+    let blackhole_balancers = collect_blackhole_balancer_tags(&balancers, &blackhole_tags)?;
+    let mut catch_all_positions = Vec::new();
+    for inbound in &proxy_tags {
+        let matching_rules = rules
+            .iter()
+            .enumerate()
+            .filter(|(_, rule)| {
+                string_array_property(rule, "inboundTag")
+                    .is_ok_and(|tags| tags.iter().any(|tag| tag == inbound))
+            })
+            .collect::<Vec<_>>();
+        let mut has_worker_catch_all = false;
+        for (position, rule) in matching_rules {
+            let outbound = string_property(rule, "outboundTag");
+            let balancer = string_property(rule, "balancerTag");
+            let routed_to_expected = if tags.len() > 1 {
+                balancer == Some(expected_target.as_str())
+            } else {
+                outbound == Some(expected_target.as_str())
+            };
+            let routed_to_blackhole = outbound.is_some_and(|tag| blackhole_tags.contains(tag))
+                || balancer.is_some_and(|tag| blackhole_balancers.contains(tag));
+            if !routed_to_expected && !routed_to_blackhole {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "client-facing Xray inbound has a route outside the eligible worker pool",
+                ));
+            }
+            if routed_to_expected && is_unconditional_inbound_route(rule) {
+                has_worker_catch_all = true;
+                catch_all_positions.push(position);
+            }
+        }
+        if !has_worker_catch_all {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("proxy inbound '{inbound}' lacks shared worker or blocked route"),
+                "client-facing Xray inbound lacks its unconditional shared worker route",
             ));
+        }
+    }
+    for catch_all in catch_all_positions.iter().copied() {
+        for rule in rules.iter().take(catch_all) {
+            if !string_array_property(rule, "inboundTag")?.is_empty() {
+                continue;
+            }
+            let outbound = string_property(rule, "outboundTag");
+            let balancer = string_property(rule, "balancerTag");
+            let safe_target = outbound.is_some_and(|target| blackhole_tags.contains(target))
+                || balancer.is_some_and(|target| blackhole_balancers.contains(target))
+                || (tags.len() == 1 && outbound == Some(expected_target.as_str()))
+                || (tags.len() > 1 && balancer == Some(expected_target.as_str()))
+                || (tags.is_empty() && outbound == Some(expected_target.as_str()));
+            if !safe_target {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unscoped route can bypass the shared worker pool",
+                ));
+            }
         }
     }
     if tags.len() > 1 {
@@ -728,6 +848,153 @@ fn string_property<'a>(object: &'a str, key: &str) -> Option<&'a str> {
     Some(&value[..end])
 }
 
+fn direct_property_value<'a>(object: &'a str, key: &str) -> io::Result<Option<(usize, &'a str)>> {
+    let leading = object.len() - object.trim_start().len();
+    let object = &object[leading..];
+    let bytes = object.as_bytes();
+    if bytes.first() != Some(&b'{') {
+        return Err(invalid_xray("Xray JSON object expected"));
+    }
+    let mut cursor = 1;
+    let mut found = None;
+    loop {
+        skip_json_space(bytes, &mut cursor);
+        if bytes.get(cursor) == Some(&b'}') {
+            break;
+        }
+        if bytes.get(cursor) != Some(&b'"') {
+            return Err(invalid_xray("Xray JSON object key malformed"));
+        }
+        let key_start = cursor + 1;
+        let key_end = json_string_end(bytes, cursor)?;
+        let actual_key = &object[key_start..key_end];
+        cursor = key_end + 1;
+        skip_json_space(bytes, &mut cursor);
+        if bytes.get(cursor) != Some(&b':') {
+            return Err(invalid_xray("Xray JSON object separator malformed"));
+        }
+        cursor += 1;
+        skip_json_space(bytes, &mut cursor);
+        let value_start = cursor;
+        let value_end = json_value_end(object, cursor)?;
+        if actual_key == key {
+            if found.is_some() {
+                return Err(invalid_xray("duplicate Xray object field"));
+            }
+            found = Some((leading + value_start, &object[value_start..value_end]));
+        }
+        cursor = value_end;
+        skip_json_space(bytes, &mut cursor);
+        match bytes.get(cursor) {
+            Some(b',') => {
+                cursor += 1;
+                skip_json_space(bytes, &mut cursor);
+                if bytes.get(cursor) == Some(&b'}') {
+                    return Err(invalid_xray("Xray JSON object has a trailing separator"));
+                }
+            }
+            Some(b'}') => break,
+            _ => return Err(invalid_xray("Xray JSON object terminator malformed")),
+        }
+    }
+    Ok(found)
+}
+
+fn skip_json_space(bytes: &[u8], cursor: &mut usize) {
+    while bytes.get(*cursor).is_some_and(u8::is_ascii_whitespace) {
+        *cursor += 1;
+    }
+}
+
+fn json_string_end(bytes: &[u8], quote: usize) -> io::Result<usize> {
+    let mut cursor = quote + 1;
+    let mut escaped = false;
+    while let Some(byte) = bytes.get(cursor) {
+        if escaped {
+            escaped = false;
+        } else if *byte == b'\\' {
+            escaped = true;
+        } else if *byte == b'"' {
+            return Ok(cursor);
+        }
+        cursor += 1;
+    }
+    Err(invalid_xray("Xray JSON string is unterminated"))
+}
+
+fn json_value_end(object: &str, start: usize) -> io::Result<usize> {
+    let bytes = object.as_bytes();
+    match bytes.get(start) {
+        Some(b'"') => Ok(json_string_end(bytes, start)? + 1),
+        Some(b'{') => Ok(matching(object, start, '{', '}')? + 1),
+        Some(b'[') => Ok(matching(object, start, '[', ']')? + 1),
+        Some(_) => {
+            let end = object[start..]
+                .find([',', '}'])
+                .map(|offset| start + offset)
+                .unwrap_or(object.len());
+            let trimmed = object[start..end].trim_end();
+            if trimmed.is_empty() {
+                Err(invalid_xray("Xray JSON value is empty"))
+            } else {
+                Ok(start + trimmed.len())
+            }
+        }
+        None => Err(invalid_xray("Xray JSON value is missing")),
+    }
+}
+
+fn direct_string_property<'a>(object: &'a str, key: &str) -> io::Result<Option<&'a str>> {
+    let Some((_, raw)) = direct_property_value(object, key)? else {
+        return Ok(None);
+    };
+    let raw = raw.trim();
+    if !raw.starts_with('"') || !raw.ends_with('"') || raw.len() < 2 {
+        return Err(invalid_xray("Xray string field has invalid type"));
+    }
+    Ok(Some(&raw[1..raw.len() - 1]))
+}
+
+fn direct_array_property_slice<'a>(object: &'a str, key: &str) -> io::Result<&'a str> {
+    let (_, raw) = direct_property_value(object, key)?
+        .ok_or_else(|| invalid_xray("required Xray array is missing"))?;
+    let raw = raw.trim();
+    if !raw.starts_with('[') {
+        return Err(invalid_xray("Xray field must be an array"));
+    }
+    let end = matching(raw, 0, '[', ']')?;
+    Ok(&raw[1..end])
+}
+
+fn direct_object_property_slice<'a>(object: &'a str, key: &str) -> io::Result<&'a str> {
+    let (_, raw) = direct_property_value(object, key)?
+        .ok_or_else(|| invalid_xray("required Xray object is missing"))?;
+    let raw = raw.trim();
+    if !raw.starts_with('{') {
+        return Err(invalid_xray("Xray field must be an object"));
+    }
+    matching(raw, 0, '{', '}')?;
+    Ok(raw)
+}
+
+fn direct_array_property_range(object: &str, key: &str) -> io::Result<(usize, usize)> {
+    let (offset, raw) = direct_property_value(object, key)?
+        .ok_or_else(|| invalid_xray("required Xray array is missing"))?;
+    if !raw.starts_with('[') {
+        return Err(invalid_xray("Xray field must be an array"));
+    }
+    Ok((offset, offset + matching(raw, 0, '[', ']')?))
+}
+
+fn direct_object_property_range(object: &str, key: &str) -> io::Result<(usize, usize)> {
+    let (offset, raw) = direct_property_value(object, key)?
+        .ok_or_else(|| invalid_xray("required Xray object is missing"))?;
+    if !raw.starts_with('{') {
+        return Err(invalid_xray("Xray field must be an object"));
+    }
+    Ok((offset, offset + matching(raw, 0, '{', '}')?))
+}
+
 fn string_array_property(object: &str, key: &str) -> io::Result<Vec<String>> {
     if !object.contains(&format!("\"{key}\"")) {
         return Ok(Vec::new());
@@ -770,6 +1037,330 @@ fn string_array_property(object: &str, key: &str) -> io::Result<Vec<String>> {
 
 fn json_escape(value: &str) -> String {
     value.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct InboundAddress {
+    ip: IpAddr,
+    ports: (u16, u16),
+}
+
+fn validate_shared_proxy_inbounds(
+    text: &str,
+    policy: InboundValidationPolicy,
+) -> io::Result<std::collections::BTreeSet<String>> {
+    let inbound_objects = array_object_slices(direct_array_property_slice(text, "inbounds")?)?;
+    if inbound_objects.is_empty() {
+        return Err(invalid_xray("inbounds must contain tagged listeners"));
+    }
+
+    let mut tags = std::collections::HashSet::new();
+    let mut proxy_tags = std::collections::BTreeSet::new();
+    let mut listeners = Vec::with_capacity(inbound_objects.len());
+    let mut parsed = Vec::with_capacity(inbound_objects.len());
+
+    for inbound in &inbound_objects {
+        let tag = direct_string_property(inbound, "tag")?
+            .filter(|value| !value.trim().is_empty())
+            .ok_or_else(|| invalid_xray("inbound tag is missing or empty"))?;
+        if tag.contains('\\') {
+            return Err(invalid_xray("inbound tag uses unsupported escaping"));
+        }
+        if !tags.insert(tag.to_string()) {
+            return Err(invalid_xray("inbound tags must be unique"));
+        }
+        let protocol = direct_string_property(inbound, "protocol")?
+            .filter(|value| !value.trim().is_empty())
+            .ok_or_else(|| invalid_xray("inbound protocol is missing or empty"))?;
+        let address = parse_inbound_address(inbound, policy)?;
+        listeners.push((protocol.to_string(), address));
+        parsed.push((tag.to_string(), protocol.to_string(), address));
+    }
+
+    let fallback_listeners = listeners
+        .iter()
+        .filter(|(protocol, _)| matches!(protocol.as_str(), "http" | "socks" | "mixed" | "vless"))
+        .cloned()
+        .collect::<Vec<_>>();
+    for (inbound, (tag, protocol, address)) in inbound_objects.iter().zip(parsed.iter()) {
+        match protocol.as_str() {
+            "http" | "socks" | "mixed" | "vless" => {
+                let settings = direct_object_property_slice(inbound, "settings")?;
+                let authenticated = validate_proxy_auth(protocol, settings)?;
+                if !authenticated
+                    && !(policy.allow_unauthenticated_loopback_tests && address.ip.is_loopback())
+                {
+                    return Err(invalid_xray(
+                        "client-facing inbound authentication is required",
+                    ));
+                }
+                proxy_tags.insert(tag.clone());
+                validate_fallbacks(settings, &fallback_listeners, *address)?;
+            }
+            "dokodemo-door" if tag == "chetor-api" && address.ip.is_loopback() => {}
+            _ => {
+                return Err(invalid_xray(
+                    "unsupported Xray inbound type or unsafe API listener",
+                ));
+            }
+        }
+    }
+    if proxy_tags.is_empty() {
+        return Err(invalid_xray(
+            "at least one client-facing proxy inbound is required",
+        ));
+    }
+    Ok(proxy_tags)
+}
+
+fn parse_inbound_address(
+    inbound: &str,
+    policy: InboundValidationPolicy,
+) -> io::Result<InboundAddress> {
+    let listen = direct_string_property(inbound, "listen")?
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| invalid_xray("inbound listener address is missing or empty"))?;
+    let ip = if listen.eq_ignore_ascii_case("localhost") {
+        IpAddr::from([127, 0, 0, 1])
+    } else {
+        listen
+            .parse::<IpAddr>()
+            .map_err(|_| invalid_xray("inbound listener address must be an IP or localhost"))?
+    };
+    if ip.is_unspecified() && !policy.allow_wildcard_listeners {
+        return Err(invalid_xray(
+            "wildcard listener requires explicit deployment permission",
+        ));
+    }
+    let raw_port = raw_property(inbound, "port")
+        .ok_or_else(|| invalid_xray("inbound listener port is missing"))?;
+    let port_text = raw_port.trim().trim_matches('"');
+    let ports = if let Some((first, last)) = port_text.split_once('-') {
+        let first = first
+            .parse::<u16>()
+            .ok()
+            .filter(|port| *port != 0)
+            .ok_or_else(|| invalid_xray("inbound listener port is invalid"))?;
+        let last = last
+            .parse::<u16>()
+            .ok()
+            .filter(|port| *port >= first)
+            .ok_or_else(|| invalid_xray("inbound listener port range is invalid"))?;
+        (first, last)
+    } else {
+        let port = port_text
+            .parse::<u16>()
+            .ok()
+            .filter(|port| *port != 0)
+            .ok_or_else(|| invalid_xray("inbound listener port is invalid"))?;
+        (port, port)
+    };
+    Ok(InboundAddress { ip, ports })
+}
+
+fn validate_proxy_auth(protocol: &str, settings: &str) -> io::Result<bool> {
+    match protocol {
+        "http" => {
+            let accounts = account_array(settings, "accounts", "users")?;
+            validate_user_password_accounts(accounts)
+        }
+        "socks" | "mixed" => {
+            let auth = direct_string_property(settings, "auth")?;
+            match auth {
+                Some("password") => {}
+                Some("noauth") | None => return Ok(false),
+                Some(_) => return Err(invalid_xray("SOCKS inbound auth must be password")),
+            }
+            let accounts = account_array(settings, "accounts", "users")?;
+            validate_user_password_accounts(accounts)
+        }
+        "vless" => {
+            let clients = account_array(settings, "clients", "users")?;
+            let Some(clients) = clients else {
+                return Ok(false);
+            };
+            if clients.is_empty() {
+                return Ok(false);
+            }
+            if clients.iter().any(|client| {
+                direct_string_property(client, "id")
+                    .ok()
+                    .flatten()
+                    .is_none_or(|id| !valid_uuid(id))
+            }) {
+                return Err(invalid_xray(
+                    "VLESS client credentials are missing or invalid",
+                ));
+            }
+            Ok(true)
+        }
+        _ => Err(invalid_xray("unsupported client-facing Xray protocol")),
+    }
+}
+
+fn account_array<'a>(
+    settings: &'a str,
+    primary: &str,
+    fallback: &str,
+) -> io::Result<Option<Vec<&'a str>>> {
+    let key = if direct_property_value(settings, primary)?.is_some() {
+        primary
+    } else if direct_property_value(settings, fallback)?.is_some() {
+        fallback
+    } else {
+        return Ok(None);
+    };
+    Ok(Some(array_object_slices(direct_array_property_slice(
+        settings, key,
+    )?)?))
+}
+
+fn validate_user_password_accounts(accounts: Option<Vec<&str>>) -> io::Result<bool> {
+    let Some(accounts) = accounts else {
+        return Ok(false);
+    };
+    if accounts.is_empty()
+        || accounts.iter().any(|account| {
+            direct_string_property(account, "user")
+                .ok()
+                .flatten()
+                .is_none_or(|value| value.trim().is_empty())
+                || direct_string_property(account, "pass")
+                    .ok()
+                    .flatten()
+                    .is_none_or(|value| value.trim().is_empty())
+        })
+    {
+        return Err(invalid_xray("proxy username and password must be nonempty"));
+    }
+    Ok(true)
+}
+
+fn validate_fallbacks(
+    settings: &str,
+    listeners: &[(String, InboundAddress)],
+    source: InboundAddress,
+) -> io::Result<()> {
+    if direct_property_value(settings, "fallbacks")?.is_none() {
+        return Ok(());
+    }
+    for fallback in array_object_slices(direct_array_property_slice(settings, "fallbacks")?)? {
+        let raw = raw_property(fallback, "dest")
+            .ok_or_else(|| invalid_xray("protocol fallback destination is missing"))?;
+        let (ip, port) = parse_loopback_destination(raw)?;
+        let has_loopback_listener = listeners.iter().any(|(_, listener)| {
+            listener.ip.is_loopback()
+                && *listener != source
+                && (listener.ports.0..=listener.ports.1).contains(&port)
+                && listener.ip == ip
+        });
+        if !has_loopback_listener {
+            return Err(invalid_xray(
+                "protocol fallback must target a declared loopback listener",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn parse_loopback_destination(raw: &str) -> io::Result<(IpAddr, u16)> {
+    let value = raw.trim();
+    if value.starts_with('"') && value.ends_with('"') {
+        let value = &value[1..value.len() - 1];
+        if let Ok(port) = value.parse::<u16>() {
+            if port != 0 {
+                return Ok((IpAddr::from([127, 0, 0, 1]), port));
+            }
+        }
+        if let Ok(socket) = value.parse::<SocketAddr>() {
+            if socket.ip().is_loopback() && socket.port() != 0 {
+                return Ok((socket.ip(), socket.port()));
+            }
+        }
+        if let Some(port) = value
+            .strip_prefix("localhost:")
+            .and_then(|port| port.parse::<u16>().ok())
+        {
+            if port != 0 {
+                return Ok((IpAddr::from([127, 0, 0, 1]), port));
+            }
+        }
+    } else if let Ok(port) = value.parse::<u16>() {
+        if port != 0 {
+            return Ok((IpAddr::from([127, 0, 0, 1]), port));
+        }
+    }
+    Err(invalid_xray(
+        "protocol fallback destination must be loopback-only",
+    ))
+}
+
+fn valid_uuid(value: &str) -> bool {
+    let parts = value.split('-').collect::<Vec<_>>();
+    parts.len() == 5
+        && [8, 4, 4, 4, 12].iter().zip(parts).all(|(expected, part)| {
+            part.len() == *expected && part.bytes().all(|b| b.is_ascii_hexdigit())
+        })
+}
+
+fn collect_blackhole_balancer_tags(
+    balancers: &[String],
+    blackhole_tags: &std::collections::HashSet<String>,
+) -> io::Result<std::collections::HashSet<String>> {
+    let mut tags = std::collections::HashSet::new();
+    for balancer in balancers {
+        if direct_property_value(balancer, "selector")?.is_none() {
+            continue;
+        }
+        let selector = string_array_property(balancer, "selector")?;
+        if !selector.is_empty() && selector.iter().all(|tag| blackhole_tags.contains(tag)) {
+            if let Some(tag) = string_property(balancer, "tag") {
+                tags.insert(tag.to_string());
+            }
+        }
+    }
+    Ok(tags)
+}
+
+fn raw_property<'a>(object: &'a str, key: &str) -> Option<&'a str> {
+    let (_, value) = direct_property_value(object, key).ok()??;
+    Some(value)
+}
+
+fn array_object_slices(array: &str) -> io::Result<Vec<&str>> {
+    let mut rest = array.trim();
+    let mut objects = Vec::new();
+    while !rest.is_empty() {
+        if !rest.starts_with('{') {
+            return Err(invalid_xray("Xray array entries must be objects"));
+        }
+        let end = matching(rest, 0, '{', '}')?;
+        objects.push(&rest[..=end]);
+        rest = rest[end + 1..].trim_start();
+        if rest.is_empty() {
+            break;
+        }
+        if !rest.starts_with(',') {
+            return Err(invalid_xray("Xray object array is malformed"));
+        }
+        rest = rest[1..].trim_start();
+        if rest.is_empty() {
+            return Err(invalid_xray("Xray object array has a trailing separator"));
+        }
+    }
+    Ok(objects)
+}
+
+fn is_unconditional_inbound_route(rule: &str) -> bool {
+    ![
+        "ip", "domain", "source", "port", "network", "user", "protocol",
+    ]
+    .iter()
+    .any(|field| direct_property_value(rule, field).is_ok_and(|value| value.is_some()))
+}
+
+fn invalid_xray(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
 fn custom_worker_tag_id(tag: &str) -> Option<usize> {
@@ -1104,6 +1695,257 @@ pub fn validate(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_inbound(tag: &str, listen: &str, port: u16, protocol: &str, settings: &str) -> String {
+        format!(
+            r#"{{"tag":"{tag}","listen":"{listen}","port":{port},"protocol":"{protocol}","settings":{settings}}}"#
+        )
+    }
+
+    fn valid_proxy_inbound(protocol: &str) -> String {
+        let settings = match protocol {
+            "http" => r#"{"users":[{"user":"synthetic-user","pass":"synthetic-password"}]}"#,
+            "socks" | "mixed" => {
+                r#"{"auth":"password","users":[{"user":"synthetic-user","pass":"synthetic-password"}]}"#
+            }
+            "vless" => {
+                r#"{"clients":[{"id":"00000000-0000-4000-8000-000000000001"}],"decryption":"none"}"#
+            }
+            _ => unreachable!(),
+        };
+        test_inbound("proxy-in", "10.20.30.40", 21080, protocol, settings)
+    }
+
+    fn inbound_document(inbounds: &[String]) -> String {
+        format!("{{\"inbounds\":[{}]}}", inbounds.join(","))
+    }
+
+    #[test]
+    fn shared_inbound_validation_accepts_authenticated_http_socks_mixed_and_vless() {
+        for protocol in ["http", "socks", "mixed", "vless"] {
+            let text = inbound_document(&[valid_proxy_inbound(protocol)]);
+            assert!(
+                validate_shared_proxy_inbounds(&text, InboundValidationPolicy::default()).is_ok(),
+                "{protocol} should pass with synthetic credentials"
+            );
+        }
+    }
+
+    #[test]
+    fn shared_inbound_validation_reads_root_inbounds_not_nested_decoys() {
+        let fake = test_inbound("fake", "0.0.0.0", 1, "http", "{}");
+        let real = valid_proxy_inbound("http");
+        let text = format!(
+            "{{\"metadata\":{{\"inbounds\":[{fake}],\"outbounds\":[{{\"tag\":\"decoy\",\"protocol\":\"freedom\"}}],\"routing\":{{\"rules\":[]}}}},\"inbounds\":[{real}],\"outbounds\":[{{\"tag\":\"blocked\",\"protocol\":\"blackhole\"}}],\"routing\":{{\"rules\":[]}}}}"
+        );
+        let root = std::env::temp_dir().join(format!("chetor-root-fields-{}", std::process::id()));
+        let template = root.join("template.json");
+        let output = root.join("runtime.json");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(&template, text).unwrap();
+        let worker = crate::serving::EligibleServingWorker {
+            subsystem: crate::serving::WorkerSubsystem::Default,
+            id: "direct".into(),
+            socks_port: 20000,
+        };
+        configure_shared_workers(&template, &output, &[worker]).unwrap();
+        let generated = fs::read_to_string(&output).unwrap();
+        let root_outbounds = direct_array_property_slice(&generated, "outbounds").unwrap();
+        let root_routing = direct_object_property_slice(&generated, "routing").unwrap();
+        assert!(root_outbounds.contains("tor-shared-default-direct"));
+        assert!(!root_outbounds.contains("decoy"));
+        assert!(root_routing.contains("tor-shared-default-direct"));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn shared_inbound_validation_rejects_missing_or_empty_auth_without_leaking_values() {
+        let cases = [
+            test_inbound("http-in", "10.20.30.40", 21080, "http", "{}"),
+            test_inbound(
+                "http-in",
+                "10.20.30.40",
+                21080,
+                "http",
+                r#"{"users":[{"user":"synthetic-secret-user","pass":" "}]}"#,
+            ),
+            test_inbound(
+                "socks-in",
+                "10.20.30.40",
+                21080,
+                "socks",
+                r#"{"auth":"noauth"}"#,
+            ),
+            test_inbound(
+                "vless-in",
+                "10.20.30.40",
+                21080,
+                "vless",
+                r#"{"clients":[],"decryption":"none"}"#,
+            ),
+        ];
+        for inbound in cases {
+            let text = inbound_document(&[inbound]);
+            let error = validate_shared_proxy_inbounds(&text, InboundValidationPolicy::default())
+                .unwrap_err()
+                .to_string();
+            assert!(!error.contains("synthetic-secret-user"));
+            assert!(!error.contains("synthetic-password"));
+        }
+    }
+
+    #[test]
+    fn shared_inbound_validation_checks_tags_and_listener_addresses() {
+        let valid = valid_proxy_inbound("http");
+        for text in [
+            inbound_document(&[test_inbound(
+                " ",
+                "127.0.0.1",
+                21080,
+                "http",
+                r#"{"users":[{"user":"u","pass":"p"}]}"#,
+            )]),
+            r#"{"inbounds":[{"listen":"127.0.0.1","port":21080,"protocol":"http","settings":{"users":[{"user":"u","pass":"p"}]}}]}"#.to_string(),
+            inbound_document(&[valid.clone(), valid.clone()]),
+            inbound_document(&[test_inbound(
+                "proxy-in",
+                "",
+                21080,
+                "http",
+                r#"{"users":[{"user":"u","pass":"p"}]}"#,
+            )]),
+            inbound_document(&[test_inbound(
+                "proxy-in",
+                "proxy.internal",
+                21080,
+                "http",
+                r#"{"users":[{"user":"u","pass":"p"}]}"#,
+            )]),
+            inbound_document(&[test_inbound(
+                "proxy-in",
+                "0.0.0.0",
+                21080,
+                "http",
+                r#"{"users":[{"user":"u","pass":"p"}]}"#,
+            )]),
+        ] {
+            assert!(
+                validate_shared_proxy_inbounds(&text, InboundValidationPolicy::default()).is_err()
+            );
+        }
+        let permitted_wildcard = inbound_document(&[test_inbound(
+            "proxy-in",
+            "0.0.0.0",
+            21080,
+            "http",
+            r#"{"users":[{"user":"u","pass":"p"}]}"#,
+        )]);
+        assert!(validate_shared_proxy_inbounds(
+            &permitted_wildcard,
+            InboundValidationPolicy {
+                allow_wildcard_listeners: true,
+                allow_unauthenticated_loopback_tests: false,
+            },
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn unauthenticated_test_inbounds_need_explicit_development_loopback_policy() {
+        let loopback = inbound_document(&[
+            test_inbound(
+                "test-socks-in",
+                "127.0.0.1",
+                21080,
+                "socks",
+                r#"{"auth":"noauth"}"#,
+            ),
+            test_inbound("test-http-in", "localhost", 21081, "http", "{}"),
+            test_inbound("test-vless-in", "127.0.0.1", 21082, "vless", "{}"),
+        ]);
+        let policy = InboundValidationPolicy {
+            allow_wildcard_listeners: false,
+            allow_unauthenticated_loopback_tests: true,
+        };
+        assert!(validate_shared_proxy_inbounds(&loopback, policy).is_ok());
+        let remote = inbound_document(&[test_inbound(
+            "test-in",
+            "10.20.30.40",
+            21080,
+            "socks",
+            r#"{"auth":"noauth"}"#,
+        )]);
+        assert!(validate_shared_proxy_inbounds(&remote, policy).is_err());
+        assert!(validate_shared_proxy_inbounds(
+            &loopback,
+            InboundValidationPolicy::from_deployment_values("production", "false", "true"),
+        )
+        .is_err());
+        assert!(validate_shared_proxy_inbounds(
+            &loopback,
+            InboundValidationPolicy::from_deployment_values("development", "false", "true"),
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn protocol_fallback_destinations_must_match_loopback_inbounds() {
+        let vless = test_inbound(
+            "vless-in",
+            "10.20.30.40",
+            443,
+            "vless",
+            r#"{"clients":[{"id":"00000000-0000-4000-8000-000000000001"}],"decryption":"none","fallbacks":[{"dest":"8.8.8.8:18080"}]}"#,
+        );
+        let http = test_inbound(
+            "http-in",
+            "127.0.0.1",
+            18080,
+            "http",
+            r#"{"users":[{"user":"synthetic-user","pass":"synthetic-password"}]}"#,
+        );
+        assert!(validate_shared_proxy_inbounds(
+            &inbound_document(&[vless.clone(), http.clone()]),
+            InboundValidationPolicy::default(),
+        )
+        .is_err());
+
+        let local_vless = vless.replace("8.8.8.8:18080", "127.0.0.1:18080");
+        assert!(validate_shared_proxy_inbounds(
+            &inbound_document(&[local_vless.clone(), http]),
+            InboundValidationPolicy::default(),
+        )
+        .is_ok());
+
+        let wildcard_http = test_inbound(
+            "http-in",
+            "0.0.0.0",
+            18080,
+            "http",
+            r#"{"users":[{"user":"synthetic-user","pass":"synthetic-password"}]}"#,
+        );
+        assert!(validate_shared_proxy_inbounds(
+            &inbound_document(&[local_vless.clone(), wildcard_http]),
+            InboundValidationPolicy {
+                allow_wildcard_listeners: true,
+                allow_unauthenticated_loopback_tests: false,
+            },
+        )
+        .is_err());
+
+        let self_fallback = test_inbound(
+            "vless-self",
+            "127.0.0.1",
+            18080,
+            "vless",
+            r#"{"clients":[{"id":"00000000-0000-4000-8000-000000000001"}],"decryption":"none","fallbacks":[{"dest":"127.0.0.1:18080"}]}"#,
+        );
+        assert!(validate_shared_proxy_inbounds(
+            &inbound_document(&[self_fallback]),
+            InboundValidationPolicy::default(),
+        )
+        .is_err());
+    }
     #[test]
     fn updates_custom_pool_strategy_without_changing_other_balancers() {
         let p = std::env::temp_dir().join(format!("chetor-xray-{}.json", std::process::id()));
@@ -1185,7 +2027,7 @@ mod tests {
         let _ = fs::remove_file(p);
     }
     fn custom_template() -> &'static str {
-        r#"{"log":{"loglevel":"warning"},"inbounds":[{"tag":"custom-in","listen":"127.0.0.1","port":21080,"protocol":"vless","settings":{"clients":[{"id":"fixture-id"}],"decryption":"none"},"streamSettings":{"security":"tls","tlsSettings":{"certificates":[{"certificate":"fixture-cert","key":"fixture-key"}]}}},{"tag":"default-in"}],"outbounds":[{"tag":"tor-1","protocol":"socks","settings":{"servers":[{"address":"127.0.0.1","port":19060}]}},{"tag":"tor-4","protocol":"socks","settings":{"servers":[{"address":"127.0.0.1","port":19063}]}},{"tag":"tor-default-snowflake","protocol":"socks","settings":{"servers":[{"address":"127.0.0.1","port":20002}]}},{"tag":"blocked","protocol":"blackhole"},{"tag":"freedom","protocol":"freedom"}],"routing":{"balancers":[{"tag":"tor-pool","selector":["tor-1","tor-4"],"strategy":{"type":"leastPing"}},{"tag":"default-pool","selector":["tor-default-"]}],"rules":[{"type":"field","inboundTag":["custom-in"],"balancerTag":"tor-pool"},{"type":"field","inboundTag":["default-in"],"balancerTag":"default-pool"}]}}"#
+        r#"{"log":{"loglevel":"warning"},"inbounds":[{"tag":"custom-in","listen":"127.0.0.1","port":21080,"protocol":"vless","settings":{"clients":[{"id":"00000000-0000-4000-8000-000000000001"}],"decryption":"none"},"streamSettings":{"security":"tls","tlsSettings":{"certificates":[{"certificate":"fixture-cert","key":"fixture-key"}]}}},{"tag":"default-in","listen":"127.0.0.1","port":21081,"protocol":"socks","settings":{"auth":"password","users":[{"user":"synthetic","pass":"synthetic-password"}]}}],"outbounds":[{"tag":"tor-1","protocol":"socks","settings":{"servers":[{"address":"127.0.0.1","port":19060}]}},{"tag":"tor-4","protocol":"socks","settings":{"servers":[{"address":"127.0.0.1","port":19063}]}},{"tag":"tor-default-snowflake","protocol":"socks","settings":{"servers":[{"address":"127.0.0.1","port":20002}]}},{"tag":"blocked","protocol":"blackhole"},{"tag":"freedom","protocol":"freedom"}],"routing":{"balancers":[{"tag":"tor-pool","selector":["tor-1","tor-4"],"strategy":{"type":"leastPing"}},{"tag":"default-pool","selector":["tor-default-"]}],"rules":[{"type":"field","inboundTag":["custom-in"],"balancerTag":"tor-pool"},{"type":"field","inboundTag":["default-in"],"balancerTag":"default-pool"},{"type":"field","outboundTag":"freedom"}]}}"#
     }
 
     fn custom_worker_fixture(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
@@ -1272,7 +2114,7 @@ mod tests {
         let output = dir.join("runtime.json");
         fs::write(
             &template,
-            r#"{"inbounds":[{"tag":"custom-in"}],"outbounds":[{"tag":"tor-1","protocol":"socks"},{"tag":"blocked","protocol":"blackhole"}],"routing":{"rules":[{"inboundTag":["custom-in"],"outboundTag":"tor-1"}]}}"#,
+            r#"{"inbounds":[{"tag":"custom-in","listen":"127.0.0.1","port":21080,"protocol":"http","settings":{"users":[{"user":"synthetic","pass":"synthetic-password"}]}}],"outbounds":[{"tag":"tor-1","protocol":"socks"},{"tag":"blocked","protocol":"blackhole"}],"routing":{"rules":[{"inboundTag":["custom-in"],"outboundTag":"tor-1"}]}}"#,
         )
         .unwrap();
         configure_custom_workers(&template, &output, 1, &[(1, 19060)]).unwrap();
@@ -1315,7 +2157,7 @@ mod tests {
         configure_shared_workers(&template, &output, &workers).unwrap();
         let generated = fs::read_to_string(&output).unwrap();
         assert_eq!(fs::read_to_string(&template).unwrap(), original);
-        assert!(generated.contains("fixture-id"));
+        assert!(generated.contains("00000000-0000-4000-8000-000000000001"));
         assert!(generated.contains("fixture-cert") && generated.contains("fixture-key"));
         assert!(generated.contains("\"tag\":\"tor-shared-default-snowflake\""));
         assert!(generated.contains("\"tag\":\"tor-shared-custom-1\""));
@@ -1356,6 +2198,11 @@ mod tests {
         assert!(!blocked.contains("tor-shared-pool"));
         assert!(blocked.contains("\"protocol\":\"blackhole\""));
         assert!(validate_shared_worker_config(&output, &[]).is_ok());
+        let routing = blocked.split("\"routing\":").nth(1).unwrap();
+        assert!(
+            routing.find("\"outboundTag\":\"blocked\"").unwrap()
+                < routing.find("\"outboundTag\":\"freedom\"").unwrap()
+        );
         let _ = fs::remove_dir_all(template.parent().unwrap());
     }
 
@@ -1380,6 +2227,90 @@ mod tests {
     }
 
     #[test]
+    fn shared_generator_preserves_private_blackhole_rules_before_worker_routes() {
+        use crate::serving::{EligibleServingWorker as Worker, WorkerSubsystem as Pool};
+        let dir = std::env::temp_dir().join(format!(
+            "chetor-shared-private-block-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let template = dir.join("template.json");
+        let output = dir.join("runtime.json");
+        fs::write(
+            &template,
+            r#"{"inbounds":[{"tag":"proxy-in","listen":"127.0.0.1","port":21080,"protocol":"socks","settings":{"auth":"password","users":[{"user":"synthetic","pass":"synthetic-password"}]}}],"outbounds":[{"tag":"blocked","protocol":"blackhole"},{"tag":"freedom","protocol":"freedom"}],"routing":{"rules":[{"type":"field","inboundTag":["proxy-in"],"ip":["geoip:private"],"outboundTag":"blocked"},{"type":"field","outboundTag":"freedom"}]}}"#,
+        )
+        .unwrap();
+        let worker = Worker {
+            subsystem: Pool::Custom,
+            id: "1".into(),
+            socks_port: 19060,
+        };
+        configure_shared_workers(&template, &output, std::slice::from_ref(&worker)).unwrap();
+        let generated = fs::read_to_string(&output).unwrap();
+        let rules = generated.split("\"rules\":").nth(1).unwrap();
+        let blocked = rules.find("geoip:private").unwrap();
+        let worker_route = rules.find("tor-shared-custom-1").unwrap();
+        let direct_fallback = rules.find("freedom").unwrap();
+        assert!(blocked < worker_route && worker_route < direct_fallback);
+        assert!(validate_shared_worker_config(&output, &[worker]).is_ok());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn shared_generator_preserves_private_blackhole_balancer_rules() {
+        use crate::serving::{EligibleServingWorker as Worker, WorkerSubsystem as Pool};
+        let dir = std::env::temp_dir().join(format!(
+            "chetor-shared-private-balancer-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let template = dir.join("template.json");
+        let output = dir.join("runtime.json");
+        fs::write(
+            &template,
+            r#"{"inbounds":[{"tag":"proxy-in","listen":"127.0.0.1","port":21080,"protocol":"socks","settings":{"auth":"password","users":[{"user":"synthetic","pass":"synthetic-password"}]}}],"outbounds":[{"tag":"blocked","protocol":"blackhole"},{"tag":"freedom","protocol":"freedom"}],"routing":{"balancers":[{"tag":"private-deny","selector":["blocked"]}],"rules":[{"type":"field","inboundTag":["proxy-in"],"ip":["geoip:private"],"balancerTag":"private-deny"},{"type":"field","outboundTag":"freedom"}]}}"#,
+        )
+        .unwrap();
+        let worker = Worker {
+            subsystem: Pool::Custom,
+            id: "1".into(),
+            socks_port: 19060,
+        };
+        configure_shared_workers(&template, &output, std::slice::from_ref(&worker)).unwrap();
+        let generated = fs::read_to_string(&output).unwrap();
+        let rules = generated.split("\"rules\":").nth(1).unwrap();
+        assert!(rules.find("geoip:private").unwrap() < rules.find("tor-shared-custom-1").unwrap());
+        assert!(validate_shared_worker_config(&output, &[worker]).is_ok());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn shared_validator_rejects_direct_route_for_client_inbound() {
+        use crate::serving::{EligibleServingWorker as Worker, WorkerSubsystem as Pool};
+        let (template, output) = shared_fixture("direct-route-rejected");
+        let worker = Worker {
+            subsystem: Pool::Default,
+            id: "direct".into(),
+            socks_port: 20000,
+        };
+        configure_shared_workers(&template, &output, std::slice::from_ref(&worker)).unwrap();
+        let generated = fs::read_to_string(&output).unwrap();
+        fs::write(
+            &output,
+            generated.replace(
+                "\"outboundTag\":\"tor-shared-default-direct\"",
+                "\"outboundTag\":\"freedom\"",
+            ),
+        )
+        .unwrap();
+        assert!(validate_shared_worker_config(&output, &[worker]).is_err());
+        let _ = fs::remove_dir_all(template.parent().unwrap());
+    }
+
+    #[test]
     fn shared_routes_precede_direct_fallback_rules() {
         use crate::serving::{EligibleServingWorker as Worker, WorkerSubsystem as Pool};
         let dir = std::env::temp_dir().join(format!("chetor-shared-order-{}", std::process::id()));
@@ -1389,7 +2320,7 @@ mod tests {
         let output = dir.join("runtime.json");
         fs::write(
             &template,
-            r#"{"inbounds":[{"tag":"proxy-in"}],"outbounds":[{"tag":"freedom","protocol":"freedom"},{"tag":"blocked","protocol":"blackhole"}],"routing":{"rules":[{"type":"field","outboundTag":"freedom"},{"type":"field","inboundTag":["proxy-in"],"outboundTag":"freedom"}]}}"#,
+            r#"{"inbounds":[{"tag":"proxy-in","listen":"127.0.0.1","port":21080,"protocol":"socks","settings":{"auth":"password","users":[{"user":"synthetic","pass":"synthetic-password"}]}}],"outbounds":[{"tag":"freedom","protocol":"freedom"},{"tag":"blocked","protocol":"blackhole"}],"routing":{"rules":[{"type":"field","outboundTag":"freedom"},{"type":"field","inboundTag":["proxy-in"],"outboundTag":"freedom"}]}}"#,
         )
         .unwrap();
         let worker = Worker {
