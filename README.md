@@ -18,6 +18,8 @@ Network identity uses persistent `network_identity_id` in `config/chetor.toml` a
 
 Identity fingerprints use normalized metadata and deterministic FNV-1a. FNV-1a fingerprints are identifiers for grouping equivalent supplied identities, not authentication mechanisms. Host metadata must not contain credentials.
 
+Custom bridge scores and quarantine state are isolated by network identity under `data/network-rankings/`: verified identities use `verified/<stable-id>.json`, incomplete identities use `incomplete/<stable-id>.json`, and unknown identity uses `unknown/<stable-id>.json`. Switching identity restores that namespace's rankings and quarantine state; measurements already running under the prior identity are discarded. The scoring algorithm remains unchanged. Legacy `data/bridge-scores.json` is preserved and imported only into the unknown identity namespace, never into verified or incomplete histories. Unknown identity cannot distinguish different networks, so its shared history is unverified and must not be treated as network-specific.
+
 ### B03 verification note
 
 One full test run transiently failed in the existing synthetic descendant-process test with `Text file busy`. The test passed individually on retry, and the subsequent complete suite passed all 87 tests.
