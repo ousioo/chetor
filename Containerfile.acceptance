@@ -1,0 +1,20 @@
+FROM docker.io/library/debian:13-slim
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends tor ca-certificates curl musl \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY chetor /usr/local/bin/chetor
+COPY lyrebird /usr/bin/lyrebird
+COPY xray /usr/local/bin/xray
+
+RUN chmod 755 /usr/local/bin/chetor /usr/bin/lyrebird /usr/local/bin/xray \
+    && mkdir -p /workspace/config /workspace/data/default-workers \
+    && chown -R 1000:1000 /workspace
+
+WORKDIR /workspace
+USER 1000:1000
+ENV CHETOR_HOME=/workspace
+EXPOSE 21443 21446
+ENTRYPOINT ["/usr/local/bin/chetor"]
+CMD ["serve-default-workers"]

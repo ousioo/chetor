@@ -1,6 +1,7 @@
 mod api;
 mod bridge;
 mod config;
+mod default_worker;
 mod manager;
 mod metrics;
 mod scoring;
@@ -8,7 +9,26 @@ mod worker;
 mod xray;
 
 use manager::Manager;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{env, path::PathBuf, sync::Arc};
+
+static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+#[cfg(unix)]
+extern "C" fn request_shutdown(_: i32) {
+    SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+}
+#[cfg(unix)]
+fn install_shutdown_signals() -> std::io::Result<()> {
+    unsafe extern "C" {
+        fn signal(signal: i32, handler: extern "C" fn(i32)) -> usize;
+    }
+    unsafe {
+        if signal(2, request_shutdown) == usize::MAX || signal(15, request_shutdown) == usize::MAX {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -20,6 +40,23 @@ fn main() {
             cli("POST", "/api/refresh", &body, &root);
         }
         Some("test-bridges") => cli("POST", "/api/test-all", "", &root),
+        Some("serve-default-workers") => {
+            #[cfg(unix)]
+            if let Err(e) = install_shutdown_signals() {
+                eprintln!("signal setup failed: {e}");
+                std::process::exit(1);
+            }
+            let settings =
+                config::Settings::load(&root.join("config/chetor.toml")).unwrap_or_default();
+            let mut service = default_worker::DefaultWorkerService::start(&root, &settings);
+            eprintln!("Default-workers-only mode active.");
+            while !SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            if let Err(e) = service.shutdown() {
+                eprintln!("default worker shutdown failed: {e}");
+            }
+        }
         Some("serve") | None => {
             let manager = Arc::new(Manager::load(root).unwrap_or_else(|e| {
                 eprintln!("CHETOR startup failed: {e}");
@@ -44,6 +81,69 @@ fn cli(method: &str, path: &str, body: &str, root: &std::path::Path) {
         Err(e) => {
             eprintln!("CHETOR API request failed: {e}");
             std::process::exit(1)
+        }
+    }
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use super::*;
+
+    #[test]
+    fn sigterm_and_sigint_request_the_same_graceful_shutdown() {
+        SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
+        request_shutdown(15);
+        assert!(SHUTDOWN_REQUESTED.load(Ordering::SeqCst));
+        SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
+        request_shutdown(2);
+        assert!(SHUTDOWN_REQUESTED.load(Ordering::SeqCst));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn signal_child_subprocess() {
+        if std::env::var_os("CHETOR_SIGNAL_TEST_CHILD").is_none() {
+            return;
+        }
+        install_shutdown_signals().unwrap();
+        while !SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn actual_sigterm_and_sigint_exit_child_subprocesses_cleanly() {
+        use std::process::{Command, Stdio};
+        for signal_number in [15, 2] {
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "shutdown_tests::signal_child_subprocess",
+                    "--nocapture",
+                ])
+                .env("CHETOR_SIGNAL_TEST_CHILD", "1")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            unsafe extern "C" {
+                fn kill(pid: i32, signal: i32) -> i32;
+            }
+            assert_eq!(unsafe { kill(child.id() as i32, signal_number) }, 0);
+            let began = std::time::Instant::now();
+            loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    assert!(status.success());
+                    break;
+                }
+                assert!(
+                    began.elapsed() < std::time::Duration::from_secs(3),
+                    "signal {signal_number} shutdown timed out"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
         }
     }
 }

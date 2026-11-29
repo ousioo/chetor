@@ -1,0 +1,2251 @@
+use crate::config::Settings;
+use std::collections::VecDeque;
+use std::{
+    fs,
+    io::{self, Read, Write},
+    net::{TcpStream, ToSocketAddrs},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ConnectionMode {
+    Direct,
+    Obfs4,
+    Snowflake,
+    SnowflakeAmp,
+    Meek,
+}
+
+impl ConnectionMode {
+    pub const ALL: [Self; 5] = [
+        Self::Direct,
+        Self::Obfs4,
+        Self::Snowflake,
+        Self::SnowflakeAmp,
+        Self::Meek,
+    ];
+
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Direct => "direct",
+            Self::Obfs4 => "obfs4",
+            Self::Snowflake => "snowflake",
+            Self::SnowflakeAmp => "snowflake-amp",
+            Self::Meek => "meek",
+        }
+    }
+
+    #[allow(dead_code)]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Direct => "Direct Tor",
+            Self::Obfs4 => "Built-in obfs4",
+            Self::Snowflake => "Snowflake",
+            Self::SnowflakeAmp => "Snowflake AMP",
+            Self::Meek => "meek",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DefaultWorker {
+    pub id: &'static str,
+    pub mode: ConnectionMode,
+    pub enabled: bool,
+    pub socks_port: u16,
+    pub control_port: u16,
+    pub data_directory: PathBuf,
+}
+
+pub fn definitions(root: impl Into<PathBuf>) -> [DefaultWorker; 5] {
+    let root = root.into();
+    std::array::from_fn(|i| {
+        let mode = ConnectionMode::ALL[i];
+        DefaultWorker {
+            id: mode.id(),
+            mode,
+            enabled: true,
+            socks_port: 20000 + i as u16,
+            control_port: 20100 + i as u16,
+            data_directory: root.join("data/default-workers").join(mode.id()),
+        }
+    })
+}
+
+pub fn build_config(worker: &DefaultWorker) -> io::Result<String> {
+    if worker.mode == ConnectionMode::Obfs4 {
+        return build_obfs4_config(worker);
+    }
+    if worker.mode == ConnectionMode::Snowflake {
+        return build_snowflake_config(worker);
+    }
+    if worker.mode == ConnectionMode::Meek {
+        return build_meek_config(worker);
+    }
+    if worker.mode != ConnectionMode::Direct {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("connection mode '{}' is not configured", worker.mode.id()),
+        ));
+    }
+    let data_directory = if worker.data_directory.is_absolute() {
+        worker.data_directory.clone()
+    } else {
+        std::env::current_dir()?.join(&worker.data_directory)
+    };
+    let cookie = data_directory.join("control_auth_cookie");
+    Ok(format!("ClientOnly 1\nUseBridges 0\nSocksPort 127.0.0.1:{}\nControlPort 127.0.0.1:{}\nCookieAuthentication 1\nCookieAuthFile {}\nDataDirectory {}\nLog notice file {}/tor.log\n",
+        worker.socks_port, worker.control_port, cookie.display(), data_directory.display(), data_directory.display()))
+}
+
+const BUILTIN_CONFIG: &str = include_str!("../resources/default-workers/builtin.json");
+
+fn obfs4_bridges(json: &str) -> io::Result<Vec<String>> {
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid bundled obfs4 configuration",
+        )
+    };
+    let start = json.find("\"obfs4\"").ok_or_else(invalid)?;
+    let tail = &json[start..];
+    let open = tail.find('[').ok_or_else(invalid)?;
+    let close = tail[open + 1..]
+        .find(']')
+        .map(|i| i + open + 1)
+        .ok_or_else(invalid)?;
+    let array = &tail[open + 1..close];
+    let mut entries = Vec::new();
+    let mut remaining = array;
+    while let Some(q) = remaining.find('"') {
+        remaining = &remaining[q + 1..];
+        let end = remaining.find('"').ok_or_else(invalid)?;
+        let entry = &remaining[..end];
+        let fields = entry.split_whitespace().collect::<Vec<_>>();
+        if fields.len() < 5
+            || fields[0] != "obfs4"
+            || !fields[1]
+                .rsplit_once(':')
+                .is_some_and(|(host, port)| !host.is_empty() && port.parse::<u16>().is_ok())
+            || !fields.iter().any(|v| v.starts_with("cert=") && v.len() > 5)
+            || !fields
+                .iter()
+                .any(|v| v.starts_with("iat-mode=") && matches!(&v[9..], "0" | "1"))
+            || fields[2].len() != 40
+            || !fields[2].bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(invalid());
+        }
+        entries.push(entry.to_string());
+        remaining = &remaining[end + 1..];
+    }
+    if entries.len() != 7 {
+        return Err(invalid());
+    }
+    Ok(entries)
+}
+
+fn snowflake_bridges(json: &str) -> io::Result<Vec<String>> {
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid bundled Snowflake configuration",
+        )
+    };
+    let start = json.find("\"snowflake\"").ok_or_else(invalid)?;
+    let tail = &json[start..];
+    let open = tail.find('[').ok_or_else(invalid)?;
+    let close = tail[open + 1..]
+        .find(']')
+        .map(|i| i + open + 1)
+        .ok_or_else(invalid)?;
+    let mut remaining = &tail[open + 1..close];
+    let mut entries = Vec::new();
+    while let Some(q) = remaining.find('"') {
+        remaining = &remaining[q + 1..];
+        let end = remaining.find('"').ok_or_else(invalid)?;
+        let entry = &remaining[..end];
+        let fields = entry.split_whitespace().collect::<Vec<_>>();
+        if fields.len() < 7
+            || fields[0] != "snowflake"
+            || !fields[1]
+                .rsplit_once(':')
+                .is_some_and(|(host, port)| !host.is_empty() && port.parse::<u16>().is_ok())
+            || !fields
+                .iter()
+                .any(|v| v.starts_with("fingerprint=") && v.len() == 52)
+            || !fields.iter().any(|v| v.starts_with("url=https://"))
+            || !fields.iter().any(|v| v.starts_with("fronts="))
+            || !fields.iter().any(|v| v.starts_with("ice="))
+            || !fields.iter().any(|v| v.starts_with("utls-imitate="))
+        {
+            return Err(invalid());
+        }
+        entries.push(entry.to_string());
+        remaining = &remaining[end + 1..];
+    }
+    if entries.len() != 2 {
+        return Err(invalid());
+    }
+    Ok(entries)
+}
+
+fn meek_bridge(json: &str) -> io::Result<String> {
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid bundled meek configuration",
+        )
+    };
+    let start = json.find("\"meek\"").ok_or_else(invalid)?;
+    let tail = &json[start..];
+    let open = tail.find('[').ok_or_else(invalid)?;
+    let close = tail[open + 1..]
+        .find(']')
+        .map(|i| i + open + 1)
+        .ok_or_else(invalid)?;
+    let array = &tail[open + 1..close];
+    let first = array.find('"').ok_or_else(invalid)?;
+    let entry = &array[first + 1..];
+    let end = entry.find('"').ok_or_else(invalid)?;
+    let bridge = &entry[..end];
+    let fields = bridge.split_whitespace().collect::<Vec<_>>();
+    if fields.len() < 4
+        || fields[0] != "meek_lite"
+        || !fields[1]
+            .rsplit_once(':')
+            .is_some_and(|(host, port)| !host.is_empty() && port.parse::<u16>().is_ok())
+        || !fields.iter().any(|v| v.starts_with("url=https://"))
+        || !fields
+            .iter()
+            .any(|v| v.starts_with("front=") && v.len() > 6)
+    {
+        return Err(invalid());
+    }
+    Ok(bridge.to_string())
+}
+
+fn build_meek_config(worker: &DefaultWorker) -> io::Result<String> {
+    let bridge = meek_bridge(BUILTIN_CONFIG)?;
+    let data_directory = if worker.data_directory.is_absolute() {
+        worker.data_directory.clone()
+    } else {
+        std::env::current_dir()?.join(&worker.data_directory)
+    };
+    let cookie = data_directory.join("control_auth_cookie");
+    let config = format!("ClientOnly 1\nUseBridges 1\nSocksPort 127.0.0.1:{}\nControlPort 127.0.0.1:{}\nCookieAuthentication 1\nCookieAuthFile {}\nDataDirectory {}\nLog notice file {}/tor.log\nClientTransportPlugin meek_lite exec /usr/bin/lyrebird\nBridge {}\n",
+        worker.socks_port, worker.control_port, cookie.display(), data_directory.display(), data_directory.display(), bridge);
+    Ok(config)
+}
+
+fn build_snowflake_config(worker: &DefaultWorker) -> io::Result<String> {
+    let bridges = snowflake_bridges(BUILTIN_CONFIG)?;
+    let data_directory = if worker.data_directory.is_absolute() {
+        worker.data_directory.clone()
+    } else {
+        std::env::current_dir()?.join(&worker.data_directory)
+    };
+    let cookie = data_directory.join("control_auth_cookie");
+    let mut config = format!("ClientOnly 1\nUseBridges 1\nSocksPort 127.0.0.1:{}\nControlPort 127.0.0.1:{}\nCookieAuthentication 1\nCookieAuthFile {}\nDataDirectory {}\nLog notice file {}/tor.log\nClientTransportPlugin snowflake exec /usr/bin/lyrebird\n",
+        worker.socks_port, worker.control_port, cookie.display(), data_directory.display(), data_directory.display());
+    for bridge in bridges {
+        config.push_str("Bridge ");
+        config.push_str(&bridge);
+        config.push('\n');
+    }
+    Ok(config)
+}
+
+fn build_obfs4_config(worker: &DefaultWorker) -> io::Result<String> {
+    let bridges = obfs4_bridges(BUILTIN_CONFIG)?;
+    let data_directory = if worker.data_directory.is_absolute() {
+        worker.data_directory.clone()
+    } else {
+        std::env::current_dir()?.join(&worker.data_directory)
+    };
+    let cookie = data_directory.join("control_auth_cookie");
+    let mut config = format!("ClientOnly 1\nUseBridges 1\nSocksPort 127.0.0.1:{}\nControlPort 127.0.0.1:{}\nCookieAuthentication 1\nCookieAuthFile {}\nDataDirectory {}\nLog notice file {}/tor.log\nClientTransportPlugin obfs4 exec /usr/bin/lyrebird\n",
+        worker.socks_port, worker.control_port, cookie.display(), data_directory.display(), data_directory.display());
+    for bridge in bridges {
+        config.push_str("Bridge ");
+        config.push_str(&bridge);
+        config.push('\n');
+    }
+    Ok(config)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WorkerState {
+    Disabled,
+    Unavailable(String),
+    Stopped,
+    Starting,
+    Bootstrapping,
+    Bootstrapped,
+    Failed(String),
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkerHealth {
+    pub state: WorkerState,
+    pub bootstrap: u8,
+    pub last_update: u64,
+    pub failure_reason: Option<String>,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConnectivityState {
+    Untested,
+    Connected,
+    Timeout,
+    ConnectionFailure,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConnectivityHealth {
+    pub state: ConnectivityState,
+    pub latency_ms: Option<u64>,
+    pub last_success: Option<u64>,
+    pub consecutive_failures: u32,
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RestartHealth {
+    pub count: u64,
+    pub last_restart: Option<u64>,
+    pub reason: Option<String>,
+    pub failures: u32,
+    pub pending_reason: Option<String>,
+}
+const RANKING_HISTORY_LIMIT: usize = 50;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Measurement {
+    pub success: bool,
+    pub latency_ms: Option<u64>,
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorkerRanking {
+    pub history: VecDeque<Measurement>,
+}
+impl WorkerRanking {
+    pub fn score(&self) -> Option<u32> {
+        if self.history.is_empty() {
+            return None;
+        }
+        let success =
+            self.history.iter().filter(|m| m.success).count() as f64 / self.history.len() as f64;
+        let latency: Vec<u64> = self
+            .history
+            .iter()
+            .filter_map(|m| if m.success { m.latency_ms } else { None })
+            .collect();
+        let latency_score = if latency.is_empty() {
+            0.0
+        } else {
+            1.0 - (latency.iter().sum::<u64>() as f64 / latency.len() as f64).min(5000.0) / 5000.0
+        };
+        Some((100.0 * (0.7 * success + 0.3 * latency_score)).round() as u32)
+    }
+    fn record(&mut self, sample: Measurement) {
+        self.history.push_back(sample);
+        while self.history.len() > RANKING_HISTORY_LIMIT {
+            self.history.pop_front();
+        }
+    }
+}
+
+pub struct DefaultWorkerManager {
+    root: PathBuf,
+    workers: [DefaultWorker; 5],
+    enabled: [bool; 5],
+    children: Mutex<Vec<Option<Child>>>,
+    health: Mutex<Vec<WorkerHealth>>,
+    connectivity: Mutex<Vec<ConnectivityHealth>>,
+    executable: PathBuf,
+    xray_executable: PathBuf,
+    curl: PathBuf,
+    probe_url: String,
+    restart_cooldown: u64,
+    restarts: Mutex<Vec<RestartHealth>>,
+    restarting: Mutex<Vec<bool>>,
+    rankings: Mutex<Vec<WorkerRanking>>,
+    ranking_path: PathBuf,
+    stopping: AtomicBool,
+}
+
+pub struct DefaultWorkerService {
+    manager: Arc<DefaultWorkerManager>,
+    running: Arc<AtomicBool>,
+    monitor: Option<JoinHandle<()>>,
+    claimed: bool,
+    stopping: Arc<AtomicBool>,
+    xray: Arc<Mutex<Option<Child>>>,
+}
+static DEFAULT_SERVICE_ACTIVE: AtomicBool = AtomicBool::new(false);
+impl DefaultWorkerService {
+    pub fn start(root: impl Into<PathBuf>, settings: &Settings) -> Self {
+        Self::start_with_manager(Arc::new(DefaultWorkerManager::new(root, settings)))
+    }
+    fn start_with_manager(manager: Arc<DefaultWorkerManager>) -> Self {
+        if DEFAULT_SERVICE_ACTIVE
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Self {
+                manager,
+                running: Arc::new(AtomicBool::new(false)),
+                monitor: None,
+                claimed: false,
+                stopping: Arc::new(AtomicBool::new(true)),
+                xray: Arc::new(Mutex::new(None)),
+            };
+        }
+        for mode in ConnectionMode::ALL {
+            let _ = manager.start(mode.id());
+        }
+        let running = Arc::new(AtomicBool::new(true));
+        let stopping = Arc::new(AtomicBool::new(false));
+        let xray_config = manager.root.join("data/default-workers/xray.json");
+        let xray_child = Arc::new(Mutex::new(None));
+        let thread_manager = Arc::clone(&manager);
+        let thread_running = Arc::clone(&running);
+        let thread_xray = Arc::clone(&xray_child);
+        let thread_config = xray_config.clone();
+        let monitor = thread::spawn(move || {
+            sync_default_xray(&thread_manager, &thread_xray, &thread_config);
+            while thread_running.load(Ordering::SeqCst) {
+                thread_manager.monitor_once_with(|| {
+                    sync_default_xray(&thread_manager, &thread_xray, &thread_config)
+                });
+                for _ in 0..50 {
+                    if !thread_running.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                }
+            }
+        });
+        Self {
+            manager,
+            running,
+            monitor: Some(monitor),
+            claimed: true,
+            stopping,
+            xray: xray_child,
+        }
+    }
+    #[allow(dead_code)]
+    pub fn manager(&self) -> &DefaultWorkerManager {
+        &self.manager
+    }
+    pub fn shutdown(&mut self) -> io::Result<()> {
+        if !self.claimed {
+            return Ok(());
+        }
+        self.stopping.store(true, Ordering::SeqCst);
+        self.manager.stopping.store(true, Ordering::SeqCst);
+        self.running.store(false, Ordering::SeqCst);
+        if let Some(handle) = self.monitor.take() {
+            let _ = handle.join();
+        }
+        let result = self.manager.shutdown();
+        self.manager.save_rankings();
+        if let Some(child) = self.xray.lock().unwrap().take() {
+            let _ = terminate_owned(child);
+        }
+        DEFAULT_SERVICE_ACTIVE.store(false, Ordering::SeqCst);
+        self.claimed = false;
+        result
+    }
+}
+impl Drop for DefaultWorkerService {
+    fn drop(&mut self) {
+        let _ = self.shutdown();
+    }
+}
+
+fn sync_default_xray(
+    manager: &DefaultWorkerManager,
+    process: &Mutex<Option<Child>>,
+    config_path: &PathBuf,
+) {
+    let ranked = manager.rankings();
+    let eligible = ranked
+        .first()
+        .and_then(|(id, _)| {
+            manager
+                .workers
+                .iter()
+                .find(|w| w.id == id)
+                .map(|w| (id.clone(), w.socks_port))
+        })
+        .into_iter()
+        .collect::<Vec<_>>();
+    sync_xray_config(
+        &manager.root.join("config/xray.json"),
+        config_path,
+        process,
+        &eligible,
+        &manager.xray_executable,
+        &manager.stopping,
+    );
+}
+
+fn sync_xray_config(
+    source: &Path,
+    config_path: &Path,
+    process: &Mutex<Option<Child>>,
+    eligible: &[(String, u16)],
+    binary: &Path,
+    stopping: &AtomicBool,
+) {
+    let signature = eligible
+        .iter()
+        .map(|(id, _)| id.clone())
+        .collect::<Vec<_>>();
+    let mut child = process.lock().unwrap();
+    let previous = config_path.with_extension("eligible");
+    if fs::read_to_string(&previous).ok().as_deref() == Some(signature.join("\n").as_str()) {
+        let mut active = false;
+        if let Some(current) = child.as_mut() {
+            match current.try_wait() {
+                Ok(None) => active = true,
+                Ok(Some(_)) => {
+                    *child = None;
+                }
+                Err(_) => {
+                    let _ = child.take().map(|mut dead| {
+                        let _ = dead.wait();
+                    });
+                }
+            }
+        }
+        if active {
+            return;
+        }
+        let _ = fs::remove_file(&previous);
+    }
+    eprintln!(
+        "default-worker Xray reconcile: selected={}",
+        if eligible.is_empty() {
+            "none (fail-closed)".to_string()
+        } else {
+            eligible
+                .iter()
+                .map(|(id, port)| format!("{id}@{port}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        }
+    );
+    if let Some(old) = child.take() {
+        let _ = terminate_owned(old);
+    }
+    if !config_path.exists() {
+        if let Some(parent) = config_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Err(error) = fs::copy(source, config_path) {
+            eprintln!("default-worker Xray config copy failed: {error}");
+            return;
+        }
+    }
+    if let Err(error) = crate::xray::configure_default_workers(config_path, eligible) {
+        eprintln!("default-worker Xray config generation failed: {error}");
+        return;
+    }
+    eprintln!("default-worker Xray config generated");
+    if validate_xray_bounded(binary, config_path, Duration::from_secs(5), stopping) {
+        eprintln!("default-worker Xray config validation passed");
+        match spawn_owned(
+            Command::new(binary)
+                .args(["run", "-config"])
+                .arg(config_path)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null()),
+        ) {
+            Ok(new_child) => {
+                *child = Some(new_child);
+                if let Err(error) = fs::write(previous, signature.join("\n")) {
+                    eprintln!("default-worker Xray eligibility state write failed: {error}");
+                }
+                eprintln!("default-worker Xray started");
+            }
+            Err(error) => eprintln!("default-worker Xray startup failed: {error}"),
+        }
+    } else {
+        eprintln!("default-worker Xray config validation failed; routing remains stopped");
+    }
+}
+
+fn validate_xray_bounded(
+    binary: &Path,
+    config_path: &Path,
+    timeout: Duration,
+    stopping: &AtomicBool,
+) -> bool {
+    let Ok(mut child) = spawn_owned(
+        Command::new(binary)
+            .args(["run", "-test", "-config"])
+            .arg(config_path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+    ) else {
+        return false;
+    };
+    let start = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if !stopping.load(Ordering::SeqCst) && start.elapsed() < timeout => {
+                thread::sleep(Duration::from_millis(25))
+            }
+            _ => {
+                let _ = terminate_owned(child);
+                return false;
+            }
+        }
+    }
+}
+
+#[allow(dead_code)]
+impl DefaultWorkerManager {
+    pub fn new(root: impl Into<PathBuf>, settings: &Settings) -> Self {
+        Self::with_executable(root, settings, "tor")
+    }
+
+    fn with_executable(
+        root: impl Into<PathBuf>,
+        settings: &Settings,
+        executable: impl Into<PathBuf>,
+    ) -> Self {
+        let root = root.into();
+        let workers = definitions(root.clone());
+        let enabled = [
+            settings.default_worker_direct_enabled,
+            settings.default_worker_obfs4_enabled,
+            settings.default_worker_snowflake_enabled,
+            settings.default_worker_snowflake_amp_enabled,
+            settings.default_worker_meek_enabled,
+        ];
+        let health = workers
+            .iter()
+            .enumerate()
+            .map(|(i, w)| {
+                let state = if !enabled[i] {
+                    WorkerState::Disabled
+                } else if !matches!(
+                    w.mode,
+                    ConnectionMode::Direct
+                        | ConnectionMode::Obfs4
+                        | ConnectionMode::Snowflake
+                        | ConnectionMode::Meek
+                ) {
+                    WorkerState::Unavailable(format!(
+                        "connection mode '{}' is not configured",
+                        w.mode.id()
+                    ))
+                } else {
+                    WorkerState::Stopped
+                };
+                WorkerHealth {
+                    state,
+                    bootstrap: 0,
+                    last_update: epoch(),
+                    failure_reason: None,
+                }
+            })
+            .collect();
+        let ranking_path = workers[0]
+            .data_directory
+            .parent()
+            .unwrap()
+            .join("rankings.tsv");
+        let rankings = load_rankings(&ranking_path);
+        Self {
+            root,
+            workers,
+            enabled,
+            children: Mutex::new((0..5).map(|_| None).collect()),
+            health: Mutex::new(health),
+            connectivity: Mutex::new(
+                (0..5)
+                    .map(|_| ConnectivityHealth {
+                        state: ConnectivityState::Untested,
+                        latency_ms: None,
+                        last_success: None,
+                        consecutive_failures: 0,
+                    })
+                    .collect(),
+            ),
+            executable: executable.into(),
+            xray_executable: PathBuf::from("/usr/local/bin/xray"),
+            curl: "curl".into(),
+            probe_url: "https://check.torproject.org/api/ip".into(),
+            restart_cooldown: settings.restart_cooldown_seconds,
+            restarts: Mutex::new((0..5).map(|_| RestartHealth::default()).collect()),
+            restarting: Mutex::new(vec![false; 5]),
+            rankings: Mutex::new(rankings),
+            ranking_path,
+            stopping: AtomicBool::new(false),
+        }
+    }
+
+    pub fn state(&self, id: &str) -> Option<WorkerState> {
+        self.workers
+            .iter()
+            .position(|w| w.id == id)
+            .map(|i| self.health.lock().unwrap()[i].state.clone())
+    }
+    pub fn health(&self, id: &str) -> Option<WorkerHealth> {
+        self.workers
+            .iter()
+            .position(|w| w.id == id)
+            .map(|i| self.health.lock().unwrap()[i].clone())
+    }
+    pub fn connectivity(&self, id: &str) -> Option<ConnectivityHealth> {
+        self.workers
+            .iter()
+            .position(|w| w.id == id)
+            .map(|i| self.connectivity.lock().unwrap()[i].clone())
+    }
+    pub fn restart_health(&self, id: &str) -> Option<RestartHealth> {
+        self.workers
+            .iter()
+            .position(|w| w.id == id)
+            .map(|i| self.restarts.lock().unwrap()[i].clone())
+    }
+    pub fn rankings(&self) -> Vec<(String, u32)> {
+        let rankings = self.rankings.lock().unwrap();
+        let health = self.health.lock().unwrap();
+        let connectivity = self.connectivity.lock().unwrap();
+        let mut ranked = self
+            .workers
+            .iter()
+            .enumerate()
+            .filter_map(|(i, w)| {
+                if !self.enabled[i]
+                    || health[i].state != WorkerState::Bootstrapped
+                    || connectivity[i].state != ConnectivityState::Connected
+                    || connectivity[i].consecutive_failures != 0
+                {
+                    return None;
+                }
+                rankings[i].score().map(|score| (w.id.to_string(), score))
+            })
+            .collect::<Vec<_>>();
+        ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        ranked
+    }
+    pub fn ranking(&self, id: &str) -> Option<WorkerRanking> {
+        self.workers
+            .iter()
+            .position(|w| w.id == id)
+            .map(|i| self.rankings.lock().unwrap()[i].clone())
+    }
+    fn save_rankings(&self) {
+        let state = self.rankings.lock().unwrap();
+        let _ = save_rankings(&self.ranking_path, &self.workers, &state);
+    }
+
+    pub fn start(&self, id: &str) -> io::Result<()> {
+        let i = self
+            .workers
+            .iter()
+            .position(|w| w.id == id)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "unknown default worker"))?;
+        if !self.enabled[i] {
+            self.set_health(i, WorkerState::Disabled, 0, None);
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "default worker is disabled",
+            ));
+        }
+        if !matches!(
+            self.workers[i].mode,
+            ConnectionMode::Direct
+                | ConnectionMode::Obfs4
+                | ConnectionMode::Snowflake
+                | ConnectionMode::Meek
+        ) {
+            let msg = format!(
+                "connection mode '{}' is not configured",
+                self.workers[i].mode.id()
+            );
+            self.set_health(i, WorkerState::Unavailable(msg.clone()), 0, None);
+            return Err(io::Error::new(io::ErrorKind::Unsupported, msg));
+        }
+        let mut children = self.children.lock().unwrap();
+        if let Some(child) = children[i].as_mut() {
+            if child.try_wait()?.is_none() {
+                return Ok(());
+            }
+            let _ = child.wait();
+            children[i] = None;
+        }
+        let worker = &self.workers[i];
+        self.set_health(i, WorkerState::Starting, 0, None);
+        self.invalidate_connectivity(i);
+        let result = (|| {
+            fs::create_dir_all(&worker.data_directory)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&worker.data_directory, fs::Permissions::from_mode(0o700))?;
+            }
+            let config = build_config(worker)?;
+            let path = worker.data_directory.join("torrc");
+            fs::write(&path, config)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+            }
+            spawn_owned(
+                Command::new(&self.executable)
+                    .arg("-f")
+                    .arg(path)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null()),
+            )
+        })();
+        match result {
+            Ok(child) => {
+                children[i] = Some(child);
+                self.set_health(i, WorkerState::Starting, 0, None);
+                Ok(())
+            }
+            Err(e) => {
+                self.set_health(
+                    i,
+                    WorkerState::Failed("process launch failed".into()),
+                    0,
+                    Some("process launch failed".into()),
+                );
+                Err(e)
+            }
+        }
+    }
+
+    pub fn stop(&self, id: &str) -> io::Result<()> {
+        let i = self
+            .workers
+            .iter()
+            .position(|w| w.id == id)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "unknown default worker"))?;
+        stop_child(&mut self.children.lock().unwrap()[i])?;
+        self.set_health(
+            i,
+            if self.enabled[i] {
+                WorkerState::Stopped
+            } else {
+                WorkerState::Disabled
+            },
+            0,
+            None,
+        );
+        self.invalidate_connectivity(i);
+        Ok(())
+    }
+
+    pub fn restart(&self, id: &str) -> io::Result<()> {
+        self.stop(id)?;
+        self.start(id)
+    }
+
+    pub fn shutdown(&self) -> io::Result<()> {
+        let mut children = self.children.lock().unwrap();
+        let mut first_error = None;
+        for child in children.iter_mut() {
+            if let Err(e) = stop_child(child) {
+                if first_error.is_none() {
+                    first_error = Some(e);
+                }
+            }
+        }
+        for i in 0..self.enabled.len() {
+            self.set_health(
+                i,
+                if self.enabled[i] {
+                    WorkerState::Stopped
+                } else {
+                    WorkerState::Disabled
+                },
+                0,
+                None,
+            );
+            self.invalidate_connectivity(i);
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+    fn set_health(
+        &self,
+        i: usize,
+        state: WorkerState,
+        bootstrap: u8,
+        failure_reason: Option<String>,
+    ) {
+        self.health.lock().unwrap()[i] = WorkerHealth {
+            state,
+            bootstrap,
+            last_update: epoch(),
+            failure_reason,
+        };
+    }
+    fn invalidate_connectivity(&self, i: usize) {
+        self.connectivity.lock().unwrap()[i] = ConnectivityHealth {
+            state: ConnectivityState::Untested,
+            latency_ms: None,
+            last_success: None,
+            consecutive_failures: 0,
+        };
+    }
+    pub fn monitor_once(&self) {
+        self.monitor_once_with(|| {});
+    }
+
+    fn monitor_once_with(&self, mut after_worker: impl FnMut()) {
+        for i in 0..self.workers.len() {
+            if self.stopping.load(Ordering::SeqCst) {
+                break;
+            }
+            if !self.enabled[i] {
+                after_worker();
+                continue;
+            }
+            let exited = {
+                let mut children = self.children.lock().unwrap();
+                match children[i].as_mut() {
+                    Some(child) => match child.try_wait() {
+                        Ok(Some(_)) => {
+                            children[i] = None;
+                            true
+                        }
+                        Ok(None) => false,
+                        Err(_) => {
+                            let _ = stop_child(&mut children[i]);
+                            true
+                        }
+                    },
+                    None => false,
+                }
+            };
+            if exited {
+                self.set_health(
+                    i,
+                    WorkerState::Failed("Tor process exited unexpectedly".into()),
+                    0,
+                    Some("Tor process exited unexpectedly".into()),
+                );
+                self.invalidate_connectivity(i);
+                self.request_restart(i, "unexpected process exit".into());
+                after_worker();
+                continue;
+            }
+            if self.children.lock().unwrap()[i].is_none() {
+                after_worker();
+                continue;
+            }
+            match control_bootstrap(&self.workers[i]) {
+                Ok(Some(progress)) => {
+                    self.set_health(
+                        i,
+                        if progress >= 100 {
+                            WorkerState::Bootstrapped
+                        } else {
+                            WorkerState::Bootstrapping
+                        },
+                        progress,
+                        None,
+                    );
+                    if progress >= 100 {
+                        self.measure_worker(i);
+                    } else {
+                        self.invalidate_connectivity(i);
+                    }
+                }
+                Ok(None) => self.set_health(i, WorkerState::Starting, 0, None),
+                Err(reason) => {
+                    self.set_health(
+                        i,
+                        WorkerState::Failed(reason.into()),
+                        0,
+                        Some(reason.into()),
+                    );
+                    self.invalidate_connectivity(i);
+                    self.request_restart(i, "bootstrap failure".into());
+                }
+            }
+            after_worker();
+        }
+    }
+    fn measure_worker(&self, i: usize) {
+        if !self.enabled[i] || self.health.lock().unwrap()[i].state != WorkerState::Bootstrapped {
+            return;
+        }
+        let result = probe_socks(
+            &self.curl,
+            self.workers[i].socks_port,
+            &self.probe_url,
+            Duration::from_secs(2),
+            Duration::from_secs(8),
+            &self.stopping,
+        );
+        let mut all = self.connectivity.lock().unwrap();
+        let previous = &all[i];
+        all[i] = match result {
+            Ok(latency) => ConnectivityHealth {
+                state: ConnectivityState::Connected,
+                latency_ms: Some(latency),
+                last_success: Some(epoch()),
+                consecutive_failures: 0,
+            },
+            Err(ConnectivityState::Timeout) => ConnectivityHealth {
+                state: ConnectivityState::Timeout,
+                latency_ms: None,
+                last_success: previous.last_success,
+                consecutive_failures: previous.consecutive_failures.saturating_add(1),
+            },
+            Err(_) => ConnectivityHealth {
+                state: ConnectivityState::ConnectionFailure,
+                latency_ms: None,
+                last_success: previous.last_success,
+                consecutive_failures: previous.consecutive_failures.saturating_add(1),
+            },
+        };
+        let sample = match result {
+            Ok(latency) => Measurement {
+                success: true,
+                latency_ms: Some(latency),
+            },
+            Err(_) => Measurement {
+                success: false,
+                latency_ms: None,
+            },
+        };
+        self.rankings.lock().unwrap()[i].record(sample);
+        self.save_rankings();
+        let slow = all[i].latency_ms.is_some_and(latency_restart_required);
+        drop(all);
+        if slow {
+            self.request_restart(i, "latency at least 2000 ms".into());
+        }
+    }
+    fn request_restart(&self, i: usize, reason: String) {
+        if self.stopping.load(Ordering::SeqCst)
+            || !self.enabled[i]
+            || !matches!(
+                self.workers[i].mode,
+                ConnectionMode::Direct
+                    | ConnectionMode::Obfs4
+                    | ConnectionMode::Snowflake
+                    | ConnectionMode::Meek
+            )
+        {
+            return;
+        }
+        let now = epoch();
+        let mut stats = self.restarts.lock().unwrap();
+        stats[i].pending_reason = Some(reason);
+        if !restart_due(&stats[i], now, self.restart_cooldown) {
+            return;
+        }
+        let reason = stats[i].pending_reason.take().unwrap();
+        drop(stats);
+        let mut active = self.restarting.lock().unwrap();
+        if active[i] {
+            return;
+        }
+        active[i] = true;
+        drop(active);
+        let _ = stop_child(&mut self.children.lock().unwrap()[i]);
+        self.set_health(i, WorkerState::Starting, 0, None);
+        self.invalidate_connectivity(i);
+        let result = self.start(self.workers[i].id);
+        let mut stats = self.restarts.lock().unwrap();
+        stats[i].count = stats[i].count.saturating_add(1);
+        stats[i].last_restart = Some(now);
+        stats[i].reason = Some(reason);
+        if result.is_err() {
+            stats[i].failures = stats[i].failures.saturating_add(1);
+        } else {
+            stats[i].failures = 0;
+        }
+        self.restarting.lock().unwrap()[i] = false;
+    }
+}
+
+fn restart_due(state: &RestartHealth, now: u64, cooldown: u64) -> bool {
+    let backoff = if state.failures == 0 {
+        0
+    } else {
+        2u64.saturating_pow(state.failures.min(10)).min(900)
+    };
+    state
+        .last_restart
+        .is_none_or(|last| now.saturating_sub(last) >= cooldown.max(backoff))
+}
+fn latency_restart_required(latency_ms: u64) -> bool {
+    latency_ms >= 2000
+}
+
+fn probe_socks(
+    curl: &PathBuf,
+    port: u16,
+    url: &str,
+    connect_timeout: Duration,
+    request_timeout: Duration,
+    stopping: &AtomicBool,
+) -> Result<u64, ConnectivityState> {
+    let start = std::time::Instant::now();
+    let mut child = spawn_owned(
+        Command::new(curl)
+            .args([
+                "-q",
+                "--silent",
+                "--show-error",
+                "--fail",
+                "--output",
+                "/dev/null",
+                "--connect-timeout",
+                &connect_timeout.as_secs().to_string(),
+                "--max-time",
+                &request_timeout.as_secs().to_string(),
+                "--proxy",
+                &format!("socks5h://127.0.0.1:{port}"),
+                "--noproxy",
+                "",
+                url,
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+    )
+    .map_err(|_| ConnectivityState::ConnectionFailure)?;
+    loop {
+        if stopping.load(Ordering::SeqCst) {
+            let _ = terminate_owned(child);
+            return Err(ConnectivityState::ConnectionFailure);
+        }
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(start.elapsed().as_millis() as u64),
+            Ok(Some(status)) if status.code() == Some(28) => {
+                return Err(ConnectivityState::Timeout)
+            }
+            Ok(Some(_)) => return Err(ConnectivityState::ConnectionFailure),
+            Ok(None) if start.elapsed() < request_timeout + Duration::from_secs(1) => {
+                thread::sleep(Duration::from_millis(25))
+            }
+            _ => {
+                let _ = terminate_owned(child);
+                return Err(ConnectivityState::Timeout);
+            }
+        }
+    }
+}
+
+fn load_rankings(path: &PathBuf) -> Vec<WorkerRanking> {
+    let mut rankings = vec![WorkerRanking::default(); 5];
+    let Ok(text) = fs::read_to_string(path) else {
+        return rankings;
+    };
+    for line in text.lines() {
+        let fields = line.split('\t').collect::<Vec<_>>();
+        if fields.len() != 3 {
+            continue;
+        }
+        let Some(i) = ConnectionMode::ALL.iter().position(|m| m.id() == fields[0]) else {
+            continue;
+        };
+        let sample = match fields[1] {
+            "ok" => fields[2].parse::<u64>().ok().map(|latency_ms| Measurement {
+                success: true,
+                latency_ms: Some(latency_ms),
+            }),
+            "fail" if fields[2] == "-" => Some(Measurement {
+                success: false,
+                latency_ms: None,
+            }),
+            _ => None,
+        };
+        if let Some(sample) = sample {
+            rankings[i].record(sample);
+        }
+    }
+    rankings
+}
+
+fn save_rankings(
+    path: &PathBuf,
+    workers: &[DefaultWorker; 5],
+    rankings: &[WorkerRanking],
+) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("tsv.tmp");
+    let mut text = String::from("# CHETOR default-worker rankings v1\n");
+    for (worker, ranking) in workers.iter().zip(rankings) {
+        for measurement in &ranking.history {
+            match (measurement.success, measurement.latency_ms) {
+                (true, Some(ms)) => text.push_str(&format!("{}\tok\t{}\n", worker.id, ms)),
+                (false, None) => text.push_str(&format!("{}\tfail\t-\n", worker.id)),
+                _ => continue,
+            }
+        }
+    }
+    fs::write(&tmp, text)?;
+    fs::rename(tmp, path)
+}
+
+fn epoch() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+fn control_bootstrap(worker: &DefaultWorker) -> Result<Option<u8>, &'static str> {
+    let raw = fs::read(worker.data_directory.join("control_auth_cookie"))
+        .map_err(|_| "control cookie unavailable")?;
+    let cookie = raw.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let addr = format!("127.0.0.1:{}", worker.control_port);
+    let mut stream = addr
+        .to_socket_addrs()
+        .map_err(|_| "control address invalid")?
+        .next()
+        .ok_or("control address unavailable")?
+        .pipe_connect()?;
+    stream
+        .set_read_timeout(Some(Duration::from_millis(300)))
+        .map_err(|_| "control timeout setup failed")?;
+    stream
+        .set_write_timeout(Some(Duration::from_millis(300)))
+        .map_err(|_| "control timeout setup failed")?;
+    stream
+        .write_all(
+            format!("AUTHENTICATE {cookie}\r\nGETINFO status/bootstrap-phase\r\nQUIT\r\n")
+                .as_bytes(),
+        )
+        .map_err(|_| "control request failed")?;
+    let mut response = String::new();
+    stream
+        .take(4096)
+        .read_to_string(&mut response)
+        .map_err(|_| "control response failed")?;
+    parse_control_response(&response)
+}
+fn parse_control_response(response: &str) -> Result<Option<u8>, &'static str> {
+    if response.contains("515") {
+        return Err("control authentication failed");
+    }
+    if !response.contains("250 OK") {
+        return Err("control response invalid");
+    }
+    let Some(progress) = response
+        .split("PROGRESS=")
+        .nth(1)
+        .and_then(|s| s.split(|c: char| !c.is_ascii_digit()).next())
+        .and_then(|s| s.parse::<u8>().ok())
+    else {
+        return Ok(None);
+    };
+    Ok(Some(progress.min(100)))
+}
+trait ConnectTimeout {
+    fn pipe_connect(self) -> Result<TcpStream, &'static str>;
+}
+impl ConnectTimeout for std::net::SocketAddr {
+    fn pipe_connect(self) -> Result<TcpStream, &'static str> {
+        TcpStream::connect_timeout(&self, Duration::from_millis(250))
+            .map_err(|_| "control port unavailable")
+    }
+}
+
+fn stop_child(child: &mut Option<Child>) -> io::Result<()> {
+    if let Some(process) = child.take() {
+        terminate_owned(process)?;
+    }
+    Ok(())
+}
+
+fn spawn_owned(command: &mut Command) -> io::Result<Child> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    command.spawn()
+}
+
+fn terminate_owned(mut child: Child) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            fn kill(pid: i32, signal: i32) -> i32;
+        }
+        const SIGTERM: i32 = 15;
+        const SIGKILL: i32 = 9;
+        let group = -(child.id() as i32);
+        unsafe {
+            let _ = kill(group, SIGTERM);
+        }
+        let deadline = std::time::Instant::now() + Duration::from_millis(150);
+        while std::time::Instant::now() < deadline {
+            if child.try_wait()?.is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        unsafe {
+            let _ = kill(group, SIGKILL);
+        }
+        match child.try_wait()? {
+            Some(_) => Ok(()),
+            None => child.wait().map(|_| ()),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if child.try_wait()?.is_none() {
+            child.kill()?;
+        }
+        child.wait().map(|_| ())
+    }
+}
+
+impl Drop for DefaultWorkerManager {
+    fn drop(&mut self) {
+        if let Ok(children) = self.children.get_mut() {
+            for child in children {
+                let _ = stop_child(child);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    static SERVICE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn five_default_workers_are_stable_enabled_and_collision_free() {
+        let workers = definitions("root");
+        assert_eq!(workers.len(), 5);
+        assert!(workers.iter().all(|w| w.enabled));
+        for i in 0..workers.len() {
+            assert_eq!(workers[i].id, ConnectionMode::ALL[i].id());
+            assert!(workers[..i].iter().all(|p| p.id != workers[i].id
+                && p.socks_port != workers[i].socks_port
+                && p.control_port != workers[i].control_port
+                && p.data_directory != workers[i].data_directory));
+            assert_ne!(workers[i].socks_port, workers[i].control_port);
+        }
+    }
+
+    #[test]
+    fn rankings_reward_reliability_then_latency_and_are_deterministic() {
+        let mut reliable = WorkerRanking::default();
+        for _ in 0..10 {
+            reliable.record(Measurement {
+                success: true,
+                latency_ms: Some(900),
+            });
+        }
+        let mut unreliable = WorkerRanking::default();
+        unreliable.record(Measurement {
+            success: true,
+            latency_ms: Some(10),
+        });
+        for _ in 0..9 {
+            unreliable.record(Measurement {
+                success: false,
+                latency_ms: None,
+            });
+        }
+        assert!(reliable.score().unwrap() > unreliable.score().unwrap());
+        let mut quick = WorkerRanking::default();
+        let mut slow = WorkerRanking::default();
+        for _ in 0..5 {
+            quick.record(Measurement {
+                success: true,
+                latency_ms: Some(100),
+            });
+            slow.record(Measurement {
+                success: true,
+                latency_ms: Some(1000),
+            });
+        }
+        assert!(quick.score().unwrap() > slow.score().unwrap());
+        for i in 0..(RANKING_HISTORY_LIMIT + 5) {
+            quick.record(Measurement {
+                success: i % 2 == 0,
+                latency_ms: Some(500),
+            });
+        }
+        assert_eq!(quick.history.len(), RANKING_HISTORY_LIMIT);
+    }
+
+    #[test]
+    fn ranking_persistence_retains_disabled_history_and_ignores_corruption() {
+        let root = std::env::temp_dir().join(format!("chetor-rankings-{}", std::process::id()));
+        let workers = definitions(&root);
+        let path = root.join("data/default-workers/rankings.tsv");
+        let mut rankings = vec![WorkerRanking::default(); 5];
+        rankings[1].record(Measurement {
+            success: true,
+            latency_ms: Some(400),
+        });
+        rankings[1].record(Measurement {
+            success: false,
+            latency_ms: None,
+        });
+        save_rankings(&path, &workers, &rankings).unwrap();
+        let loaded = load_rankings(&path);
+        assert_eq!(loaded, rankings);
+        fs::write(&path, "bad\nobfs4\tok\t400\nunknown\tok\t1\n").unwrap();
+        assert_eq!(load_rankings(&path)[1].history.len(), 1);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn only_healthy_enabled_connected_workers_are_eligible() {
+        let root =
+            std::env::temp_dir().join(format!("chetor-rank-eligibility-{}", std::process::id()));
+        let mut settings = Settings::default();
+        settings.default_worker_obfs4_enabled = false;
+        let manager = DefaultWorkerManager::with_executable(&root, &settings, "mock");
+        manager.rankings.lock().unwrap()[0].record(Measurement {
+            success: true,
+            latency_ms: Some(300),
+        });
+        manager.rankings.lock().unwrap()[1].record(Measurement {
+            success: true,
+            latency_ms: Some(300),
+        });
+        manager.health.lock().unwrap()[0].state = WorkerState::Bootstrapped;
+        manager.health.lock().unwrap()[1].state = WorkerState::Bootstrapped;
+        manager.connectivity.lock().unwrap()[0] = ConnectivityHealth {
+            state: ConnectivityState::Connected,
+            latency_ms: Some(300),
+            last_success: Some(1),
+            consecutive_failures: 0,
+        };
+        manager.connectivity.lock().unwrap()[1] = ConnectivityHealth {
+            state: ConnectivityState::Connected,
+            latency_ms: Some(300),
+            last_success: Some(1),
+            consecutive_failures: 0,
+        };
+        assert_eq!(manager.rankings().len(), 1);
+        assert_eq!(manager.rankings()[0].0, "direct");
+        drop(manager);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn default_only_service_starts_supported_workers_and_shuts_them_down() {
+        let _guard = SERVICE_TEST_LOCK.lock().unwrap();
+        let root =
+            std::env::temp_dir().join(format!("chetor-default-service-{}", std::process::id()));
+        let manager = Arc::new(DefaultWorkerManager::with_executable(
+            &root,
+            &Settings::default(),
+            mock_tor(&root),
+        ));
+        let mut service = DefaultWorkerService::start_with_manager(Arc::clone(&manager));
+        for id in ["direct", "obfs4", "snowflake", "meek"] {
+            assert!(matches!(
+                service.manager().state(id),
+                Some(WorkerState::Starting)
+            ));
+        }
+        assert!(matches!(
+            service.manager().state("snowflake-amp"),
+            Some(WorkerState::Unavailable(_))
+        ));
+        let began = std::time::Instant::now();
+        service.shutdown().unwrap();
+        assert!(began.elapsed() < Duration::from_secs(2));
+        assert!(manager.children.lock().unwrap().iter().all(Option::is_none));
+        assert!(manager.ranking_path.exists());
+        assert!(matches!(
+            manager.state("direct"),
+            Some(WorkerState::Stopped)
+        ));
+        drop(service);
+        drop(manager);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn default_only_service_all_disabled_creates_no_children() {
+        let _guard = SERVICE_TEST_LOCK.lock().unwrap();
+        let root = std::env::temp_dir().join(format!("chetor-default-off-{}", std::process::id()));
+        let mut settings = Settings::default();
+        settings.default_worker_direct_enabled = false;
+        settings.default_worker_obfs4_enabled = false;
+        settings.default_worker_snowflake_enabled = false;
+        settings.default_worker_snowflake_amp_enabled = false;
+        settings.default_worker_meek_enabled = false;
+        let manager = Arc::new(DefaultWorkerManager::with_executable(
+            &root,
+            &settings,
+            mock_tor(&root),
+        ));
+        let mut service = DefaultWorkerService::start_with_manager(Arc::clone(&manager));
+        assert!(manager.children.lock().unwrap().iter().all(Option::is_none));
+        service.shutdown().unwrap();
+        drop(service);
+        drop(manager);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn mock_xray_reloads_only_for_changed_selection_and_cleans_up() {
+        let root =
+            std::env::temp_dir().join(format!("chetor-xray-lifecycle-{}", std::process::id()));
+        fs::create_dir_all(root.join("config")).unwrap();
+        fs::write(root.join("config/xray.json"), r#"{"inbounds":[{"tag":"vless-tor"}],"outbounds":[{"tag":"tor-1","protocol":"socks"},{"tag":"blocked","protocol":"blackhole"}],"routing":{"balancers":[{"tag":"tor-pool","selector":["tor-"]}],"rules":[{"type":"field","inboundTag":["vless-tor"],"balancerTag":"tor-pool"}]}}"#).unwrap();
+        let script = root.join("mock-xray");
+        fs::write(
+            &script,
+            "#!/bin/sh\nif [ \"$2\" = \"-test\" ]; then exit 0; fi\nsleep 30\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let config = root.join("data/default-workers/xray.json");
+        let process = Mutex::new(None);
+        sync_xray_config(
+            &root.join("config/xray.json"),
+            &config,
+            &process,
+            &[("direct".into(), 20000)],
+            &script,
+            &AtomicBool::new(false),
+        );
+        let first_pid = process.lock().unwrap().as_mut().unwrap().id();
+        sync_xray_config(
+            &root.join("config/xray.json"),
+            &config,
+            &process,
+            &[("direct".into(), 20000)],
+            &script,
+            &AtomicBool::new(false),
+        );
+        assert_eq!(process.lock().unwrap().as_mut().unwrap().id(), first_pid);
+        sync_xray_config(
+            &root.join("config/xray.json"),
+            &config,
+            &process,
+            &[("obfs4".into(), 20001)],
+            &script,
+            &AtomicBool::new(false),
+        );
+        assert_ne!(process.lock().unwrap().as_mut().unwrap().id(), first_pid);
+        let changed = fs::read_to_string(&config).unwrap();
+        assert!(changed.contains("tor-default-obfs4"));
+        assert!(!changed.contains("tor-default-direct"));
+        sync_xray_config(
+            &root.join("config/xray.json"),
+            &config,
+            &process,
+            &[],
+            &script,
+            &AtomicBool::new(false),
+        );
+        let closed = fs::read_to_string(&config).unwrap();
+        assert!(closed.contains("\"outboundTag\":\"blocked\""));
+        if let Some(mut child) = process.lock().unwrap().take() {
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+        assert!(process.lock().unwrap().is_none());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn autonomous_monitor_reconciles_xray_on_start_and_worker_health_changes() {
+        let root = std::env::temp_dir().join(format!("chetor-monitor-xray-{}", std::process::id()));
+        fs::create_dir_all(root.join("config")).unwrap();
+        fs::write(
+            root.join("config/xray.json"),
+            r#"{"inbounds":[{"tag":"test"},{"tag":"lan-tor"},{"tag":"vless-tor"}],"outbounds":[{"tag":"tor-1","protocol":"socks","settings":{"servers":[{"address":"127.0.0.1","port":19060}]}},{"tag":"tor-2","protocol":"socks","settings":{"servers":[{"address":"127.0.0.1","port":19061}]}},{"tag":"blocked","protocol":"blackhole"}],"routing":{"balancers":[{"tag":"tor-pool","selector":["tor-"]}],"rules":[{"inboundTag":["test"],"balancerTag":"tor-pool"},{"inboundTag":["lan-tor","vless-tor"],"balancerTag":"tor-pool"}]}}"#,
+        )
+        .unwrap();
+        let script = root.join("mock-xray");
+        fs::write(
+            &script,
+            format!("#!/bin/sh\nif [ \"$2\" = \"-test\" ]; then exit 0; fi\nsleep 30\n"),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        let mut manager =
+            DefaultWorkerManager::with_executable(&root, &Settings::default(), "mock");
+        manager.xray_executable = script;
+        manager.health.lock().unwrap()[0].state = WorkerState::Bootstrapped;
+        manager.connectivity.lock().unwrap()[0] = ConnectivityHealth {
+            state: ConnectivityState::Connected,
+            latency_ms: Some(321),
+            last_success: Some(epoch()),
+            consecutive_failures: 0,
+        };
+        manager.rankings.lock().unwrap()[0].record(Measurement {
+            success: true,
+            latency_ms: Some(321),
+        });
+
+        let process = Mutex::new(None);
+        let config = root.join("data/default-workers/xray.json");
+        manager.monitor_once_with(|| sync_default_xray(&manager, &process, &config));
+        assert!(process.lock().unwrap().is_some());
+        let routed = fs::read_to_string(&config).unwrap();
+        assert!(routed.contains("tor-default-direct"));
+        assert!(routed.contains("\"port\":20000"));
+        assert!(!routed.contains("\"port\":19060"));
+
+        manager.health.lock().unwrap()[0].state = WorkerState::Failed("fixture failure".into());
+        manager.connectivity.lock().unwrap()[0].state = ConnectivityState::ConnectionFailure;
+        manager.monitor_once_with(|| sync_default_xray(&manager, &process, &config));
+        let closed = fs::read_to_string(&config).unwrap();
+        assert!(closed.contains("\"outboundTag\":\"blocked\""));
+        assert!(!closed.contains("tor-default-direct"));
+        assert!(process.lock().unwrap().is_some());
+
+        if let Some(child) = process.lock().unwrap().take() {
+            terminate_owned(child).unwrap();
+        }
+        drop(manager);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn failed_xray_validation_stops_old_route_and_fails_closed() {
+        let root = std::env::temp_dir().join(format!("chetor-xray-invalid-{}", std::process::id()));
+        fs::create_dir_all(root.join("config")).unwrap();
+        fs::write(root.join("config/xray.json"), r#"{"inbounds":[],"outbounds":[{"tag":"blocked"}],"routing":{"balancers":[{"tag":"tor-pool","selector":[]}],"rules":[{"balancerTag":"tor-pool"}]}}"#).unwrap();
+        let script = root.join("invalid-xray");
+        fs::write(&script, "#!/bin/sh\nexit 1\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let config = root.join("data/default-workers/xray.json");
+        let process = Mutex::new(None);
+        sync_xray_config(
+            &root.join("config/xray.json"),
+            &config,
+            &process,
+            &[("direct".into(), 20000)],
+            &script,
+            &AtomicBool::new(false),
+        );
+        assert!(process.lock().unwrap().is_none());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn changed_route_stops_old_xray_when_validation_fails() {
+        let root =
+            std::env::temp_dir().join(format!("chetor-xray-reload-fail-{}", std::process::id()));
+        fs::create_dir_all(root.join("config")).unwrap();
+        fs::write(root.join("config/xray.json"), r#"{"inbounds":[{"tag":"vless-tor"}],"outbounds":[{"tag":"blocked"}],"routing":{"balancers":[{"tag":"tor-pool","selector":[]}],"rules":[{"inboundTag":["vless-tor"],"balancerTag":"tor-pool"}]}}"#).unwrap();
+        let marker = root.join("reject");
+        let script = root.join("mock-xray");
+        fs::write(&script, format!("#!/bin/sh\nif [ \"$2\" = \"-test\" ] && [ -f '{}' ]; then exit 1; fi\nif [ \"$2\" != \"-test\" ]; then exec sleep 30; fi\nexit 0\n", marker.display())).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let config = root.join("data/default-workers/xray.json");
+        let process = Mutex::new(None);
+        let source = root.join("config/xray.json");
+        sync_xray_config(
+            &source,
+            &config,
+            &process,
+            &[("direct".into(), 20000)],
+            &script,
+            &AtomicBool::new(false),
+        );
+        assert!(process.lock().unwrap().is_some());
+        fs::write(marker, "reject").unwrap();
+        sync_xray_config(
+            &source,
+            &config,
+            &process,
+            &[("obfs4".into(), 20001)],
+            &script,
+            &AtomicBool::new(false),
+        );
+        assert!(process.lock().unwrap().is_none());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn xray_validation_timeout_is_bounded_and_reaps_process() {
+        let root = std::env::temp_dir().join(format!(
+            "chetor-xray-validation-timeout-{}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let script = root.join("slow-xray");
+        fs::write(
+            &script,
+            "#!/bin/sh\nif [ \"$2\" = \"-test\" ]; then exec sleep 30; fi\nexec sleep 30\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let began = std::time::Instant::now();
+        assert!(!validate_xray_bounded(
+            &script,
+            &root.join("config.json"),
+            Duration::from_millis(100),
+            &AtomicBool::new(false)
+        ));
+        assert!(began.elapsed() < Duration::from_secs(2));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owned_process_group_cleanup_terminates_descendant() {
+        let root = std::env::temp_dir().join(format!("chetor-descendant-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let pid_file = root.join("descendant.pid");
+        let mut command = Command::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg(format!("sleep 30 & echo $! > {}; wait", pid_file.display()));
+        let child = spawn_owned(&mut command).unwrap();
+        let began = std::time::Instant::now();
+        let pid = loop {
+            if let Ok(pid) = fs::read_to_string(&pid_file) {
+                if let Ok(pid) = pid.trim().parse::<i32>() {
+                    break pid;
+                }
+            }
+            assert!(began.elapsed() < Duration::from_secs(1));
+            thread::sleep(Duration::from_millis(10));
+        };
+        terminate_owned(child).unwrap();
+        unsafe extern "C" {
+            fn kill(pid: i32, signal: i32) -> i32;
+        }
+        let mut running = false;
+        for _ in 0..20 {
+            let result = unsafe { kill(pid, 0) };
+            if result == 0 {
+                thread::sleep(Duration::from_millis(10));
+            } else {
+                running = false;
+                break;
+            }
+            running = true;
+        }
+        assert!(
+            !running,
+            "descendant process {pid} still exists after group cleanup"
+        );
+        assert!(began.elapsed() < Duration::from_secs(2));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shutdown_flag_cancels_inflight_proxy_probe_quickly() {
+        let root = std::env::temp_dir().join(format!("chetor-cancel-probe-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let script = root.join("slow-curl");
+        fs::write(&script, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let stopping = Arc::new(AtomicBool::new(false));
+        let signal = Arc::clone(&stopping);
+        let began = std::time::Instant::now();
+        let result = thread::scope(|scope| {
+            scope.spawn(move || {
+                thread::sleep(Duration::from_millis(100));
+                signal.store(true, Ordering::SeqCst);
+            });
+            probe_socks(
+                &script,
+                20000,
+                "https://invalid.example/",
+                Duration::from_secs(2),
+                Duration::from_secs(8),
+                &stopping,
+            )
+        });
+        assert_eq!(result, Err(ConnectivityState::ConnectionFailure));
+        assert!(began.elapsed() < Duration::from_secs(2));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn direct_config_disables_bridges_and_uses_dedicated_values() {
+        let worker = &definitions("root")[0];
+        let config = build_config(worker).unwrap();
+        let expected_data = std::env::current_dir()
+            .unwrap()
+            .join("root/data/default-workers/direct");
+        assert!(config.contains("UseBridges 0\n"));
+        assert!(config.contains("SocksPort 127.0.0.1:20000\n"));
+        assert!(config.contains("ControlPort 127.0.0.1:20100\n"));
+        assert!(config.contains(&format!("DataDirectory {}\n", expected_data.display())));
+        assert!(config.contains(&format!(
+            "CookieAuthFile {}/control_auth_cookie\n",
+            expected_data.display()
+        )));
+        assert!(config.contains(&format!(
+            "Log notice file {}/tor.log\n",
+            expected_data.display()
+        )));
+        assert!(!config.contains("ClientTransportPlugin"));
+    }
+
+    #[test]
+    fn absolute_base_directory_paths_remain_absolute() {
+        let root = std::env::temp_dir().join("chetor-default-worker-absolute");
+        let worker = &definitions(&root)[0];
+        let config = build_config(worker).unwrap();
+        let data = root.join("data/default-workers/direct");
+        assert!(config.contains(&format!("DataDirectory {}\n", data.display())));
+        assert!(config.contains(&format!(
+            "CookieAuthFile {}/control_auth_cookie\n",
+            data.display()
+        )));
+        assert!(config.contains(&format!("Log notice file {}/tor.log\n", data.display())));
+    }
+
+    #[test]
+    fn all_supported_configs_use_cookie_sibling_of_native_state_file() {
+        let root =
+            std::env::temp_dir().join(format!("chetor-cookie-layout-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let workers = definitions(&root);
+        for worker in workers
+            .iter()
+            .filter(|w| w.mode != ConnectionMode::SnowflakeAmp)
+        {
+            let config = build_config(worker).unwrap();
+            let data = worker.data_directory.canonicalize().unwrap_or_else(|_| {
+                if worker.data_directory.is_absolute() {
+                    worker.data_directory.clone()
+                } else {
+                    std::env::current_dir()
+                        .unwrap()
+                        .join(&worker.data_directory)
+                }
+            });
+            assert!(config.contains(&format!(
+                "CookieAuthFile {}/control_auth_cookie\n",
+                data.display()
+            )));
+            assert!(!config.contains("/state/control_auth_cookie"));
+            assert!(config.contains(&format!("DataDirectory {}\n", data.display())));
+            assert!(config.contains(&format!("SocksPort 127.0.0.1:{}\n", worker.socks_port)));
+            assert!(config.contains(&format!("ControlPort 127.0.0.1:{}\n", worker.control_port)));
+        }
+    }
+
+    #[test]
+    fn native_state_file_is_preserved_and_cookie_does_not_use_it() {
+        let root = std::env::temp_dir().join(format!("chetor-native-state-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let worker = &definitions(&root)[0];
+        fs::create_dir_all(&worker.data_directory).unwrap();
+        let native_state = worker.data_directory.join("state");
+        fs::write(&native_state, b"native tor state fixture").unwrap();
+
+        let config = build_config(worker).unwrap();
+        let auth_cookie = worker.data_directory.join("control_auth_cookie");
+        assert!(config.contains(&format!("CookieAuthFile {}\n", auth_cookie.display())));
+        assert_eq!(
+            fs::read(&native_state).unwrap(),
+            b"native tor state fixture"
+        );
+        assert!(!auth_cookie.exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn unconfigured_modes_return_explicit_errors() {
+        for worker in &definitions("root")[3..4] {
+            let error = build_config(worker).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+            assert!(error.to_string().contains(worker.mode.id()));
+        }
+    }
+
+    #[test]
+    fn obfs4_config_uses_all_bundled_lines_and_worker_resources() {
+        let worker = &definitions("root")[1];
+        let config = build_config(worker).unwrap();
+        assert!(config.contains("UseBridges 1\n"));
+        assert!(config.contains("ClientTransportPlugin obfs4 exec /usr/bin/lyrebird\n"));
+        assert_eq!(
+            config
+                .lines()
+                .filter(|line| line.starts_with("Bridge obfs4 "))
+                .count(),
+            7
+        );
+        assert!(config.contains("SocksPort 127.0.0.1:20001\n"));
+        assert!(config.contains("ControlPort 127.0.0.1:20101\n"));
+        assert!(config.contains("DataDirectory ") && config.contains("/obfs4\n"));
+        assert_eq!(obfs4_bridges(BUILTIN_CONFIG).unwrap().len(), 7);
+        assert!(obfs4_bridges("{\"obfs4\": []}").is_err());
+        assert!(obfs4_bridges("{\"obfs4\": [\"obfs4 invalid\"]}").is_err());
+    }
+
+    #[test]
+    fn snowflake_config_preserves_both_upstream_bridge_lines() {
+        let worker = &definitions("root")[2];
+        let config = build_config(worker).unwrap();
+        assert!(config.contains("UseBridges 1\n"));
+        assert!(config.contains("ClientTransportPlugin snowflake exec /usr/bin/lyrebird\n"));
+        assert_eq!(
+            config
+                .lines()
+                .filter(|line| line.starts_with("Bridge snowflake "))
+                .count(),
+            2
+        );
+        assert!(config.contains("SocksPort 127.0.0.1:20002\n"));
+        assert!(config.contains("ControlPort 127.0.0.1:20102\n"));
+        for field in ["fingerprint=", "url=", "fronts=", "ice=", "utls-imitate="] {
+            assert!(config
+                .lines()
+                .filter(|line| line.starts_with("Bridge snowflake "))
+                .all(|line| line.contains(field)));
+        }
+        assert_eq!(snowflake_bridges(BUILTIN_CONFIG).unwrap().len(), 2);
+        assert!(snowflake_bridges("{\"snowflake\": []}").is_err());
+        assert!(snowflake_bridges("{\"snowflake\": [\"snowflake malformed\"]}").is_err());
+    }
+
+    #[test]
+    fn meek_config_uses_only_meek_key_and_preserves_parameters() {
+        let worker = &definitions("root")[4];
+        let config = build_config(worker).unwrap();
+        assert!(config.contains("UseBridges 1\n"));
+        assert!(config.contains("ClientTransportPlugin meek_lite exec /usr/bin/lyrebird\n"));
+        let bridge_lines = config
+            .lines()
+            .filter(|line| line.starts_with("Bridge "))
+            .collect::<Vec<_>>();
+        assert_eq!(bridge_lines.len(), 1);
+        assert!(bridge_lines[0].contains("meek_lite 192.0.2.20:80"));
+        assert!(bridge_lines[0].contains("url=https://1603026938.rsc.cdn77.org"));
+        assert!(bridge_lines[0].contains("front=www.phpmyadmin.net"));
+        assert!(bridge_lines[0].contains("utls=HelloRandomizedALPN"));
+        assert!(bridge_lines[0].contains(&meek_bridge(BUILTIN_CONFIG).unwrap()));
+        assert!(meek_bridge("{\"meek\": []}").is_err());
+        assert!(meek_bridge("{\"meek\": [\"meek_lite invalid\"]}").is_err());
+    }
+
+    fn mock_tor(root: &PathBuf) -> PathBuf {
+        let path = root.join("mock-tor");
+        fs::create_dir_all(root).unwrap();
+        fs::write(&path, "#!/bin/sh\nsleep 30\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        path
+    }
+
+    #[test]
+    fn control_response_tracks_bootstrap_and_rejects_control_errors() {
+        assert_eq!(
+            parse_control_response(
+                "250-status/bootstrap-phase=NOTICE BOOTSTRAP PROGRESS=42 TAG=conn\r\n250 OK\r\n"
+            )
+            .unwrap(),
+            Some(42)
+        );
+        assert_eq!(
+            parse_control_response(
+                "250-status/bootstrap-phase=NOTICE BOOTSTRAP PROGRESS=100 TAG=done\r\n250 OK\r\n"
+            )
+            .unwrap(),
+            Some(100)
+        );
+        assert_eq!(
+            parse_control_response("515 Authentication failed\r\n").unwrap_err(),
+            "control authentication failed"
+        );
+        assert_eq!(
+            parse_control_response("500 bad command\r\n").unwrap_err(),
+            "control response invalid"
+        );
+    }
+
+    #[test]
+    fn restart_policy_threshold_cooldown_and_backoff_are_bounded() {
+        assert!(!latency_restart_required(1999));
+        assert!(latency_restart_required(2000));
+        assert!(latency_restart_required(2001));
+        let mut state = RestartHealth {
+            last_restart: Some(100),
+            ..RestartHealth::default()
+        };
+        assert!(!restart_due(&state, 159, 60));
+        assert!(restart_due(&state, 160, 60));
+        state.failures = 3;
+        assert!(!restart_due(&state, 107, 1));
+        assert!(restart_due(&state, 108, 1));
+        state.failures = 20;
+        assert!(restart_due(&state, 1000, 60));
+    }
+
+    #[test]
+    fn socks_probe_uses_proxy_dns_disables_bypass_and_classifies_results() {
+        let root = std::env::temp_dir().join(format!("chetor-curl-fixture-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let args = root.join("args");
+        let curl = root.join("curl-ok");
+        fs::write(
+            &curl,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nexit 0\n",
+                args.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&curl, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let latency = probe_socks(
+            &curl,
+            20000,
+            "https://fixture.invalid/health",
+            Duration::from_secs(2),
+            Duration::from_secs(8),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert!(latency < 1000);
+        let sent = fs::read_to_string(&args).unwrap();
+        assert!(sent.contains("socks5h://127.0.0.1:20000"));
+        assert!(sent.contains("--noproxy\n\n"));
+        assert!(sent.contains("--connect-timeout\n2\n--max-time\n8"));
+        for (name, code, expected) in [
+            ("curl-timeout", 28, ConnectivityState::Timeout),
+            ("curl-fail", 7, ConnectivityState::ConnectionFailure),
+        ] {
+            let executable = root.join(name);
+            fs::write(&executable, format!("#!/bin/sh\nexit {code}\n")).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            assert_eq!(
+                probe_socks(
+                    &executable,
+                    20000,
+                    "https://fixture.invalid/health",
+                    Duration::from_secs(2),
+                    Duration::from_secs(8),
+                    &AtomicBool::new(false)
+                )
+                .unwrap_err(),
+                expected
+            );
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn connectivity_state_invalidates_and_disabled_or_unbootstrapped_workers_skip_probes() {
+        let root =
+            std::env::temp_dir().join(format!("chetor-connectivity-state-{}", std::process::id()));
+        let mut settings = Settings::default();
+        settings.default_worker_direct_enabled = false;
+        let manager = DefaultWorkerManager::with_executable(&root, &settings, mock_tor(&root));
+        manager.health.lock().unwrap()[0].state = WorkerState::Bootstrapped;
+        manager.measure_worker(0);
+        assert_eq!(
+            manager.connectivity("direct").unwrap().state,
+            ConnectivityState::Untested
+        );
+        manager.invalidate_connectivity(0);
+        assert_eq!(manager.connectivity("direct").unwrap().latency_ms, None);
+        assert_eq!(manager.connectivity("direct").unwrap().last_success, None);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn monitor_marks_start_control_failure_and_unexpected_exit() {
+        let root =
+            std::env::temp_dir().join(format!("chetor-default-monitor-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let script = root.join("mock-exit");
+        fs::write(&script, "#!/bin/sh\nexit 1\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let manager = DefaultWorkerManager::with_executable(&root, &Settings::default(), &script);
+        manager.start("direct").unwrap();
+        assert_eq!(
+            manager.health("direct").unwrap().state,
+            WorkerState::Starting
+        );
+        std::thread::sleep(Duration::from_millis(30));
+        manager.monitor_once();
+        let exited = manager.health("direct").unwrap();
+        assert!(matches!(exited.state, WorkerState::Starting));
+        assert_eq!(
+            manager.restart_health("direct").unwrap().reason.as_deref(),
+            Some("unexpected process exit")
+        );
+        manager.shutdown().unwrap();
+        drop(manager);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn lifecycle_start_duplicate_stop_restart_disabled_unavailable_and_shutdown() {
+        let root = std::env::temp_dir().join(format!("chetor-default-life-{}", std::process::id()));
+        let settings = Settings::default();
+        let manager = DefaultWorkerManager::with_executable(&root, &settings, mock_tor(&root));
+        manager.start("direct").unwrap();
+        manager.start("direct").unwrap();
+        assert_eq!(manager.state("direct"), Some(WorkerState::Starting));
+        manager.restart("direct").unwrap();
+        assert_eq!(manager.state("direct"), Some(WorkerState::Starting));
+        manager.stop("direct").unwrap();
+        assert_eq!(manager.state("direct"), Some(WorkerState::Stopped));
+        manager.start("obfs4").unwrap();
+        assert_eq!(manager.state("obfs4"), Some(WorkerState::Starting));
+        let torrc = fs::read_to_string(root.join("data/default-workers/obfs4/torrc")).unwrap();
+        assert_eq!(
+            torrc
+                .lines()
+                .filter(|line| line.starts_with("Bridge obfs4 "))
+                .count(),
+            7
+        );
+        manager.stop("obfs4").unwrap();
+        manager.start("snowflake").unwrap();
+        assert_eq!(manager.state("snowflake"), Some(WorkerState::Starting));
+        let snowflake_torrc =
+            fs::read_to_string(root.join("data/default-workers/snowflake/torrc")).unwrap();
+        assert_eq!(
+            snowflake_torrc
+                .lines()
+                .filter(|line| line.starts_with("Bridge snowflake "))
+                .count(),
+            2
+        );
+        manager.stop("snowflake").unwrap();
+        manager.start("meek").unwrap();
+        assert_eq!(manager.state("meek"), Some(WorkerState::Starting));
+        let meek_torrc = fs::read_to_string(root.join("data/default-workers/meek/torrc")).unwrap();
+        assert_eq!(
+            meek_torrc
+                .lines()
+                .filter(|line| line.starts_with("Bridge "))
+                .count(),
+            1
+        );
+        manager.stop("meek").unwrap();
+        manager.shutdown().unwrap();
+        drop(manager);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn disabled_start_and_failed_launch_do_not_affect_other_workers() {
+        let root =
+            std::env::temp_dir().join(format!("chetor-default-failure-{}", std::process::id()));
+        let mut settings = Settings::default();
+        settings.default_worker_direct_enabled = false;
+        let manager =
+            DefaultWorkerManager::with_executable(&root, &settings, root.join("missing-tor"));
+        assert_eq!(
+            manager.start("direct").unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(manager.state("direct"), Some(WorkerState::Disabled));
+        let mut enabled = Settings::default();
+        enabled.default_worker_direct_enabled = true;
+        let isolated =
+            DefaultWorkerManager::with_executable(&root, &enabled, root.join("missing-tor"));
+        assert!(isolated.start("direct").is_err());
+        assert!(matches!(
+            isolated.state("direct"),
+            Some(WorkerState::Failed(_))
+        ));
+        assert!(matches!(
+            isolated.state("snowflake-amp"),
+            Some(WorkerState::Unavailable(_))
+        ));
+        let mut obfs_disabled = Settings::default();
+        obfs_disabled.default_worker_obfs4_enabled = false;
+        let disabled_obfs =
+            DefaultWorkerManager::with_executable(&root, &obfs_disabled, mock_tor(&root));
+        assert_eq!(
+            disabled_obfs.start("obfs4").unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(disabled_obfs.state("obfs4"), Some(WorkerState::Disabled));
+        let mut snowflake_disabled = Settings::default();
+        snowflake_disabled.default_worker_snowflake_enabled = false;
+        let disabled_snowflake =
+            DefaultWorkerManager::with_executable(&root, &snowflake_disabled, mock_tor(&root));
+        assert_eq!(
+            disabled_snowflake.start("snowflake").unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            disabled_snowflake.state("snowflake"),
+            Some(WorkerState::Disabled)
+        );
+        assert!(matches!(
+            disabled_snowflake.state("snowflake-amp"),
+            Some(WorkerState::Unavailable(_))
+        ));
+        let mut meek_disabled = Settings::default();
+        meek_disabled.default_worker_meek_enabled = false;
+        let disabled_meek =
+            DefaultWorkerManager::with_executable(&root, &meek_disabled, mock_tor(&root));
+        assert_eq!(
+            disabled_meek.start("meek").unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(disabled_meek.state("meek"), Some(WorkerState::Disabled));
+        drop(manager);
+        drop(isolated);
+        drop(disabled_obfs);
+        drop(disabled_snowflake);
+        drop(disabled_meek);
+        let _ = fs::remove_dir_all(root);
+    }
+}

@@ -16,6 +16,12 @@ pub struct Settings {
     pub bridge_cooldown_seconds: u64,
     pub automatic_rotation: bool,
     pub selection_strategy: String,
+    pub default_worker_direct_enabled: bool,
+    pub default_worker_obfs4_enabled: bool,
+    pub default_worker_snowflake_enabled: bool,
+    pub default_worker_snowflake_amp_enabled: bool,
+    pub default_worker_meek_enabled: bool,
+    pub restart_cooldown_seconds: u64,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -34,6 +40,12 @@ impl Default for Settings {
             bridge_cooldown_seconds: 1800,
             automatic_rotation: true,
             selection_strategy: "leastPing".into(),
+            default_worker_direct_enabled: true,
+            default_worker_obfs4_enabled: true,
+            default_worker_snowflake_enabled: true,
+            default_worker_snowflake_amp_enabled: true,
+            default_worker_meek_enabled: true,
+            restart_cooldown_seconds: 60,
         }
     }
 }
@@ -117,6 +129,20 @@ impl Settings {
                     }
                 }
                 "selection_strategy" => s.selection_strategy = v.into(),
+                "default_worker_direct_enabled" => s.default_worker_direct_enabled = parse_bool(v)?,
+                "default_worker_obfs4_enabled" => s.default_worker_obfs4_enabled = parse_bool(v)?,
+                "default_worker_snowflake_enabled" => {
+                    s.default_worker_snowflake_enabled = parse_bool(v)?
+                }
+                "default_worker_snowflake_amp_enabled" => {
+                    s.default_worker_snowflake_amp_enabled = parse_bool(v)?
+                }
+                "default_worker_meek_enabled" => s.default_worker_meek_enabled = parse_bool(v)?,
+                "restart_cooldown_seconds" => {
+                    if let Ok(x) = v.parse() {
+                        s.restart_cooldown_seconds = x;
+                    }
+                }
                 _ => {}
             }
         }
@@ -179,6 +205,31 @@ impl Settings {
                     next.automatic_rotation = v.parse().map_err(|_| "invalid rotation toggle")?
                 }
                 "selection_strategy" => next.selection_strategy = v.into(),
+                "default_worker_direct_enabled" => {
+                    next.default_worker_direct_enabled =
+                        v.parse().map_err(|_| "invalid direct worker toggle")?
+                }
+                "default_worker_obfs4_enabled" => {
+                    next.default_worker_obfs4_enabled =
+                        v.parse().map_err(|_| "invalid obfs4 worker toggle")?
+                }
+                "default_worker_snowflake_enabled" => {
+                    next.default_worker_snowflake_enabled =
+                        v.parse().map_err(|_| "invalid snowflake worker toggle")?
+                }
+                "default_worker_snowflake_amp_enabled" => {
+                    next.default_worker_snowflake_amp_enabled = v
+                        .parse()
+                        .map_err(|_| "invalid snowflake AMP worker toggle")?
+                }
+                "default_worker_meek_enabled" => {
+                    next.default_worker_meek_enabled =
+                        v.parse().map_err(|_| "invalid meek worker toggle")?
+                }
+                "restart_cooldown_seconds" => {
+                    next.restart_cooldown_seconds =
+                        v.parse().map_err(|_| "invalid restart cooldown")?
+                }
                 _ => return Err(format!("unknown setting: {}", k.trim())),
             }
         }
@@ -216,10 +267,13 @@ impl Settings {
         if self.selection_strategy != "leastPing" && self.selection_strategy != "leastLoad" {
             return Err("selection strategy must be leastPing or leastLoad".into());
         }
+        if !(1..=3600).contains(&self.restart_cooldown_seconds) {
+            return Err("restart cooldown must be 1..3600 seconds".into());
+        }
         Ok(())
     }
     pub fn as_toml(&self) -> String {
-        format!("health_check_seconds = {}\nfailure_threshold = {}\nslow_latency_ms = {}\nexcellent_latency_ms = {}\nslow_checks_threshold = {}\nrecovery_success_checks = {}\nbootstrap_timeout_seconds = {}\nauto_remove_low_score = {}\nauto_remove_min_tests = {}\nauto_remove_below_score = {}\ntester_interval_seconds = {}\nbridge_cooldown_seconds = {}\nautomatic_rotation = {}\nselection_strategy = \"{}\"\n",self.health_check_seconds,self.failure_threshold,self.slow_latency_ms,self.excellent_latency_ms,self.slow_checks_threshold,self.recovery_success_checks,self.bootstrap_timeout_seconds,self.auto_remove_low_score,self.auto_remove_min_tests,self.auto_remove_below_score,self.tester_interval_seconds,self.bridge_cooldown_seconds,self.automatic_rotation,self.selection_strategy)
+        format!("health_check_seconds = {}\nfailure_threshold = {}\nslow_latency_ms = {}\nexcellent_latency_ms = {}\nslow_checks_threshold = {}\nrecovery_success_checks = {}\nbootstrap_timeout_seconds = {}\nauto_remove_low_score = {}\nauto_remove_min_tests = {}\nauto_remove_below_score = {}\ntester_interval_seconds = {}\nbridge_cooldown_seconds = {}\nautomatic_rotation = {}\nselection_strategy = \"{}\"\ndefault_worker_direct_enabled = {}\ndefault_worker_obfs4_enabled = {}\ndefault_worker_snowflake_enabled = {}\ndefault_worker_snowflake_amp_enabled = {}\ndefault_worker_meek_enabled = {}\nrestart_cooldown_seconds = {}\n",self.health_check_seconds,self.failure_threshold,self.slow_latency_ms,self.excellent_latency_ms,self.slow_checks_threshold,self.recovery_success_checks,self.bootstrap_timeout_seconds,self.auto_remove_low_score,self.auto_remove_min_tests,self.auto_remove_below_score,self.tester_interval_seconds,self.bridge_cooldown_seconds,self.automatic_rotation,self.selection_strategy,self.default_worker_direct_enabled,self.default_worker_obfs4_enabled,self.default_worker_snowflake_enabled,self.default_worker_snowflake_amp_enabled,self.default_worker_meek_enabled,self.restart_cooldown_seconds)
     }
 }
 pub fn save(path: &Path, s: &Settings) -> io::Result<()> {
@@ -229,6 +283,11 @@ pub fn save(path: &Path, s: &Settings) -> io::Result<()> {
     let tmp = path.with_extension("toml.tmp");
     fs::write(&tmp, s.as_toml())?;
     fs::rename(tmp, path)
+}
+fn parse_bool(value: &str) -> io::Result<bool> {
+    value
+        .parse()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid default worker toggle"))
 }
 #[cfg(test)]
 mod tests {
@@ -242,6 +301,63 @@ mod tests {
         save(&p, &s).unwrap();
         assert_eq!(Settings::load(&p).unwrap(), s);
         assert!(s.update("failure_threshold=0").is_err());
+        let _ = fs::remove_file(p);
+    }
+
+    #[test]
+    fn default_workers_power_settings_default_and_update_independently() {
+        let mut s = Settings::default();
+        assert!(
+            s.default_worker_direct_enabled
+                && s.default_worker_obfs4_enabled
+                && s.default_worker_snowflake_enabled
+                && s.default_worker_snowflake_amp_enabled
+                && s.default_worker_meek_enabled
+        );
+        s.update("default_worker_obfs4_enabled=false\ndefault_worker_meek_enabled=false")
+            .unwrap();
+        assert!(!s.default_worker_obfs4_enabled && !s.default_worker_meek_enabled);
+        assert!(
+            s.default_worker_direct_enabled
+                && s.default_worker_snowflake_enabled
+                && s.default_worker_snowflake_amp_enabled
+        );
+        s.update("default_worker_obfs4_enabled=true").unwrap();
+        assert!(s.default_worker_obfs4_enabled);
+        assert!(!s.default_worker_meek_enabled);
+    }
+
+    #[test]
+    fn worker_power_roundtrip_old_config_and_invalid_boolean() {
+        let p =
+            std::env::temp_dir().join(format!("chetor-settings-power-{}.toml", std::process::id()));
+        fs::write(
+            &p,
+            "health_check_seconds = 25\nautomatic_rotation = false\n",
+        )
+        .unwrap();
+        let mut settings = Settings::load(&p).unwrap();
+        assert_eq!(settings.health_check_seconds, 25);
+        assert!(!settings.automatic_rotation);
+        assert!(settings.default_worker_direct_enabled && settings.default_worker_meek_enabled);
+        settings
+            .update(
+                "default_worker_direct_enabled=false\ndefault_worker_snowflake_amp_enabled=false",
+            )
+            .unwrap();
+        save(&p, &settings).unwrap();
+        let loaded = Settings::load(&p).unwrap();
+        assert_eq!(loaded, settings);
+        assert_eq!(loaded.health_check_seconds, 25);
+        assert!(!loaded.automatic_rotation);
+        fs::write(&p, "default_worker_direct_enabled=perhaps\n").unwrap();
+        assert_eq!(
+            Settings::load(&p).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(settings
+            .update("default_worker_meek_enabled=perhaps")
+            .is_err());
         let _ = fs::remove_file(p);
     }
 }

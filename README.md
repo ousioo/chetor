@@ -14,6 +14,24 @@ It manages multiple Tor workers, evaluates bridge reliability, and provides an a
 - HTTPS CONNECT proxy
 - Web-based management interface
 - Persistent configuration and runtime state
+- Autonomous default Tor workers with independent power settings and ranked Xray routing
+
+## Autonomous default workers
+
+Run `chetor serve-default-workers` for default-workers-only operation. It starts enabled, supported workers, monitors Tor bootstrap and proxied HTTPS health, persists ranking history, reconciles Xray routing, and handles worker restarts. It does not initialize the custom bridge manager, testers, scores, or rotation. Set `CHETOR_HOME` to the configuration and state root; otherwise CHETOR uses the current directory.
+
+Five permanent worker modes have dedicated SOCKS ports `20000`–`20004`, control ports `20100`–`20104`, and directories under `data/default-workers/`. Power settings persist in `config/chetor.toml` as `default_worker_<mode>_enabled`; ranking history and generated Xray configuration live under `data/default-workers/`. Unsupported modes stay unavailable. The current service routes through one highest-ranked eligible worker and fails closed when none qualify.
+
+### Acceptance status and limitations
+
+- Built-in obfs4, Snowflake, and meek passed manual end-to-end Tor connectivity acceptance. Snowflake also has repeated successful automated health probes.
+- Direct-mode connectivity was not established during acceptance.
+- Automated meek health-probe reliability remains uncertain.
+- Live verification of the automatic restart policy remains pending.
+- Network-wide outage protection is deferred.
+- Snowflake AMP parameters are unavailable; Snowflake AMP remains unsupported.
+- Upstream redistribution licensing for bundled bridge configuration, and Lyrebird provenance, remain unresolved. Confirm both before publication or redistribution.
+- Production HTTPS and VLESS integration have not been live-tested with the new default-worker implementation.
 
 ## Installation
 
