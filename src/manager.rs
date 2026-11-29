@@ -29,6 +29,7 @@ pub struct ImportCounts {
 struct Inner {
     bridges: Vec<Bridge>,
     scores: HashMap<String, Score>,
+    inherited_scores: HashMap<String, InheritedEstimate>,
     score_path: PathBuf,
     network_identity: NetworkIdentity,
     network_generation: u64,
@@ -39,6 +40,11 @@ struct Inner {
     settings: Settings,
     events: Vec<String>,
     started: u64,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct InheritedEstimate {
+    score: f64,
+    samples: usize,
 }
 pub struct Manager {
     pub root: PathBuf,
@@ -88,10 +94,11 @@ impl Manager {
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         let score_path = network_scores_path(&root, &network_identity);
         let mut scores = load_network_scores(&root, &network_identity, &score_path);
+        let inherited_scores = load_inherited_estimates(&root, &score_path);
         for b in &bridges {
             scores.entry(b.safe_id()).or_default();
         }
-        let queue = bridges
+        let mut queue = bridges
             .iter()
             .filter(|b| {
                 !scores
@@ -100,6 +107,7 @@ impl Manager {
             })
             .map(Bridge::safe_id)
             .collect();
+        sort_testing_queue(&mut queue, &scores, &inherited_scores);
         let serving_workers = settings.custom_serving_workers;
         let tester_workers = settings.custom_tester_workers;
         let workers = (1..=serving_workers + tester_workers)
@@ -135,6 +143,7 @@ impl Manager {
             inner: Mutex::new(Inner {
                 bridges,
                 scores,
+                inherited_scores,
                 score_path,
                 network_identity,
                 network_generation: 0,
@@ -563,6 +572,7 @@ impl Manager {
             bridge::save(&self.root.join("config/bridges.txt"), &state.bridges)
                 .map_err(|e| e.to_string())?;
         }
+        sort_inner_queue(&mut state);
         save_scores(&state.score_path, &state.scores).map_err(|e| e.to_string())?;
         state.events.push(format!(
             "bridge import: {} added, {} duplicate, {} rejected, {} invalid",
@@ -854,10 +864,11 @@ impl Manager {
         }
         let score_path = network_scores_path(&self.root, &identity);
         let mut scores = load_network_scores(&self.root, &identity, &score_path);
+        let inherited_scores = load_inherited_estimates(&self.root, &score_path);
         for bridge in &state.bridges {
             scores.entry(bridge.safe_id()).or_default();
         }
-        state.queue = state
+        let mut queue = state
             .bridges
             .iter()
             .filter(|bridge| {
@@ -868,7 +879,10 @@ impl Manager {
             })
             .map(Bridge::safe_id)
             .collect();
+        sort_testing_queue(&mut queue, &scores, &inherited_scores);
+        state.queue = queue;
         state.scores = scores;
+        state.inherited_scores = inherited_scores;
         state.score_path = score_path;
         state.network_identity = identity;
         state.network_generation = state.network_generation.wrapping_add(1);
@@ -1018,6 +1032,7 @@ impl Manager {
                 {
                     state.queue.push_back(bridge_id.to_string());
                 }
+                sort_inner_queue(&mut state);
                 None
             } else {
                 Some(state.settings.clone())
@@ -1139,6 +1154,9 @@ impl Manager {
             && !state.queue.iter().any(|queued| queued == bridge_id)
         {
             state.queue.push_back(bridge_id.to_string());
+        }
+        if current_generation != generation {
+            sort_inner_queue(&mut state);
         }
         state
             .events
@@ -1456,6 +1474,146 @@ fn network_scores_path(root: &std::path::Path, identity: &NetworkIdentity) -> Pa
     root.join("data/network-rankings")
         .join(namespace)
         .join(format!("{id}.json"))
+}
+fn load_inherited_estimates(
+    root: &std::path::Path,
+    active_path: &std::path::Path,
+) -> HashMap<String, InheritedEstimate> {
+    const PRIOR_SAMPLES: f64 = 4.0;
+    const PRIOR_SCORE: f64 = 60.0;
+    let directory = root.join("data/network-rankings/verified");
+    let Ok(entries) = fs::read_dir(directory) else {
+        return HashMap::new();
+    };
+    let mut paths = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            entry
+                .file_type()
+                .ok()
+                .filter(|kind| kind.is_file())
+                .map(|_| entry.path())
+        })
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "json")
+        })
+        .filter(|path| path != active_path)
+        .collect::<Vec<_>>();
+    paths.sort();
+    let mut totals = HashMap::<String, (f64, usize)>::new();
+    for path in paths {
+        for (id, score) in load_valid_history_scores(&path) {
+            let samples = score.history.len();
+            let total = totals.entry(id).or_default();
+            total.0 += score.rank_score() * samples as f64;
+            total.1 = total.1.saturating_add(samples);
+        }
+    }
+    totals
+        .into_iter()
+        .map(|(id, (weighted_score, samples))| {
+            let estimate =
+                (weighted_score + PRIOR_SCORE * PRIOR_SAMPLES) / (samples as f64 + PRIOR_SAMPLES);
+            (
+                id,
+                InheritedEstimate {
+                    score: estimate,
+                    samples,
+                },
+            )
+        })
+        .collect()
+}
+fn load_valid_history_scores(path: &std::path::Path) -> HashMap<String, Score> {
+    let Ok(text) = fs::read_to_string(path) else {
+        return HashMap::new();
+    };
+    if !text.trim_start().starts_with("{\"entries\":[") || !text.trim_end().ends_with("]}") {
+        return HashMap::new();
+    }
+    let parsed = load_scores(path);
+    parsed
+        .into_iter()
+        .filter(|(id, score)| {
+            if score.history.is_empty() || score.history.len() > HISTORY_LIMIT {
+                return false;
+            }
+            let Some(line) = text
+                .lines()
+                .find(|line| field(line, "id").as_deref() == Some(id.as_str()))
+            else {
+                return false;
+            };
+            if !line.contains("\"value\":")
+                || !line.contains("\"bootstrap_reliability\":")
+                || !line.contains("\"connectivity_reliability\":")
+            {
+                return false;
+            }
+            let Some(history) = field(line, "history") else {
+                return false;
+            };
+            let items = history.split(';').collect::<Vec<_>>();
+            items.len() == score.history.len()
+                && items.iter().all(|item| {
+                    let fields = item.split(':').collect::<Vec<_>>();
+                    fields.len() == 4
+                        && fields[0].parse::<u64>().is_ok()
+                        && MeasurementKind::parse(fields[1]).is_some()
+                        && (fields[2] == "-" || fields[2].parse::<u64>().is_ok())
+                        && matches!(fields[3], "0" | "1")
+                })
+        })
+        .collect()
+}
+fn testing_priority(
+    id: &str,
+    scores: &HashMap<String, Score>,
+    inherited: &HashMap<String, InheritedEstimate>,
+) -> f64 {
+    if let Some(local) = scores.get(id).filter(|score| !score.history.is_empty()) {
+        local.rank_score()
+    } else {
+        inherited
+            .get(id)
+            .map(|estimate| estimate.score)
+            .unwrap_or(60.0)
+    }
+}
+fn testing_sample_count(
+    id: &str,
+    scores: &HashMap<String, Score>,
+    inherited: &HashMap<String, InheritedEstimate>,
+) -> usize {
+    scores
+        .get(id)
+        .filter(|score| !score.history.is_empty())
+        .map(|score| score.history.len())
+        .or_else(|| inherited.get(id).map(|estimate| estimate.samples))
+        .unwrap_or(0)
+}
+fn sort_testing_queue(
+    queue: &mut VecDeque<String>,
+    scores: &HashMap<String, Score>,
+    inherited: &HashMap<String, InheritedEstimate>,
+) {
+    let mut queued = queue.drain(..).collect::<Vec<_>>();
+    queued.sort_by(|left, right| {
+        testing_priority(right, scores, inherited)
+            .total_cmp(&testing_priority(left, scores, inherited))
+            .then_with(|| {
+                testing_sample_count(right, scores, inherited)
+                    .cmp(&testing_sample_count(left, scores, inherited))
+            })
+            .then_with(|| left.cmp(right))
+    });
+    queue.extend(queued);
+}
+fn sort_inner_queue(state: &mut Inner) {
+    let mut queue = std::mem::take(&mut state.queue);
+    sort_testing_queue(&mut queue, &state.scores, &state.inherited_scores);
+    state.queue = queue;
 }
 fn load_network_scores(
     root: &std::path::Path,
@@ -1907,6 +2065,7 @@ mod tests {
         let mut state = Inner {
             bridges: Vec::new(),
             scores: HashMap::new(),
+            inherited_scores: HashMap::new(),
             score_path: PathBuf::new(),
             network_identity: NetworkIdentity::new(None, NetworkMetadata::default()).unwrap(),
             network_generation: 0,
@@ -1946,6 +2105,7 @@ mod tests {
         let mut state = Inner {
             bridges: Vec::new(),
             scores: HashMap::new(),
+            inherited_scores: HashMap::new(),
             score_path: PathBuf::new(),
             network_identity: NetworkIdentity::new(None, NetworkMetadata::default()).unwrap(),
             network_generation: 0,
@@ -2091,6 +2251,7 @@ mod tests {
         let state = Inner {
             bridges,
             scores,
+            inherited_scores: HashMap::new(),
             score_path: PathBuf::new(),
             network_identity: NetworkIdentity::new(None, NetworkMetadata::default()).unwrap(),
             network_generation: 0,
@@ -2308,6 +2469,197 @@ mod tests {
         assert_eq!(state.scores[&id].successes, 0);
         assert!(state.scores[&id].history.is_empty());
         drop(state);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn unfamiliar_network_prioritizes_verified_historical_reliability() {
+        let root =
+            std::env::temp_dir().join(format!("chetor-inherited-order-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let reliable_id = "obfs4:reliable".to_string();
+        let unreliable_id = "obfs4:unreliable".to_string();
+        for network in ["old-a", "old-b"] {
+            let identity = NetworkIdentity::new(Some(network), NetworkMetadata::default()).unwrap();
+            let path = network_scores_path(&root, &identity);
+            let mut reliable_score = Score::default();
+            let mut unreliable_score = Score::default();
+            for sample in 1..=6 {
+                reliable_score.record(MeasurementKind::Excellent, Some(350), sample, true);
+                unreliable_score.record(MeasurementKind::ConnectionFailure, None, sample, true);
+            }
+            let mut scores = HashMap::new();
+            scores.insert(reliable_id.clone(), reliable_score);
+            scores.insert(unreliable_id.clone(), unreliable_score);
+            save_scores(&path, &scores).unwrap();
+        }
+        let target = network_scores_path(
+            &root,
+            &NetworkIdentity::new(None, NetworkMetadata::default()).unwrap(),
+        );
+        let estimates = load_inherited_estimates(&root, &target);
+        assert!(estimates[&reliable_id].score > estimates[&unreliable_id].score);
+        let mut queue = VecDeque::from([unreliable_id.clone(), reliable_id.clone()]);
+        sort_testing_queue(&mut queue, &HashMap::new(), &estimates);
+        assert_eq!(queue.front(), Some(&reliable_id));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn inherited_estimates_weight_history_sample_counts() {
+        let root =
+            std::env::temp_dir().join(format!("chetor-inherited-weight-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let id = "obfs4:weighted".to_string();
+        let mut sparse = Score::default();
+        sparse.record(MeasurementKind::Excellent, Some(400), 1, true);
+        let mut frequent = Score::default();
+        for at in 1..=9 {
+            frequent.record(MeasurementKind::ConnectionFailure, None, at, true);
+        }
+        save_scores(
+            &network_scores_path(
+                &root,
+                &NetworkIdentity::new(Some("sparse"), NetworkMetadata::default()).unwrap(),
+            ),
+            &HashMap::from([(id.clone(), sparse.clone())]),
+        )
+        .unwrap();
+        save_scores(
+            &network_scores_path(
+                &root,
+                &NetworkIdentity::new(Some("frequent"), NetworkMetadata::default()).unwrap(),
+            ),
+            &HashMap::from([(id.clone(), frequent.clone())]),
+        )
+        .unwrap();
+        let target = network_scores_path(
+            &root,
+            &NetworkIdentity::new(None, NetworkMetadata::default()).unwrap(),
+        );
+        let estimate = load_inherited_estimates(&root, &target)[&id];
+        let equal_weight = (sparse.rank_score() + frequent.rank_score() + 4.0 * 60.0) / 6.0;
+        assert_eq!(estimate.samples, 10);
+        assert!(estimate.score < equal_weight);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn local_measurements_override_inherited_estimate_and_quarantine_never_inherits() {
+        let root = std::env::temp_dir().join(format!(
+            "chetor-inherited-quarantine-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let id = "obfs4:precedence".to_string();
+        let mut local = Score::default();
+        local.record(MeasurementKind::ConnectionFailure, None, 1, true);
+        let mut inherited = HashMap::new();
+        inherited.insert(
+            id.clone(),
+            InheritedEstimate {
+                score: 99.0,
+                samples: 100,
+            },
+        );
+        let scores = HashMap::from([(id.clone(), local.clone())]);
+        assert_eq!(
+            testing_priority(&id, &scores, &inherited),
+            local.rank_score()
+        );
+
+        let mut quarantined_source = Score::default();
+        quarantined_source.record(MeasurementKind::Excellent, Some(400), 1, true);
+        quarantined_source.mark_rejected(2, "source-network-only");
+        let source = NetworkIdentity::new(Some("source-net"), NetworkMetadata::default()).unwrap();
+        save_scores(
+            &network_scores_path(&root, &source),
+            &HashMap::from([(id.clone(), quarantined_source)]),
+        )
+        .unwrap();
+        let target = network_scores_path(
+            &root,
+            &NetworkIdentity::new(None, NetworkMetadata::default()).unwrap(),
+        );
+        let estimates = load_inherited_estimates(&root, &target);
+        assert!(estimates.contains_key(&id));
+        let mut dest = load_network_scores(
+            &root,
+            &NetworkIdentity::new(None, NetworkMetadata::default()).unwrap(),
+            &target,
+        );
+        dest.insert(id.clone(), Score::default());
+        assert_eq!(dest[&id].rejected_at, None);
+        assert!(estimates[&id].score > dest[&id].rank_score());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn inherited_estimates_cannot_make_a_bridge_serving_eligible() {
+        let bridge = Bridge::parse("obfs4 relay.example:443 cert=fixture iat-mode=0").unwrap();
+        let id = bridge.safe_id();
+        let state = Inner {
+            bridges: vec![bridge],
+            scores: HashMap::from([(id.clone(), Score::default())]),
+            inherited_scores: HashMap::from([(
+                id,
+                InheritedEstimate {
+                    score: 99.0,
+                    samples: 100,
+                },
+            )]),
+            score_path: PathBuf::new(),
+            network_identity: NetworkIdentity::new(None, NetworkMetadata::default()).unwrap(),
+            network_generation: 0,
+            workers: (1..=6).map(Worker::new).collect(),
+            queue: VecDeque::new(),
+            active_tests: HashSet::new(),
+            tester_paused: false,
+            settings: Settings::default(),
+            events: Vec::new(),
+            started: 1,
+        };
+        assert_eq!(select_bridge(&state, 1, true), None);
+        assert!(state.scores[&state.bridges[0].safe_id()]
+            .last_tester_result
+            .is_none());
+    }
+
+    #[test]
+    fn missing_or_malformed_verified_history_yields_no_inherited_estimate() {
+        let root =
+            std::env::temp_dir().join(format!("chetor-inherited-invalid-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let active = network_scores_path(
+            &root,
+            &NetworkIdentity::new(None, NetworkMetadata::default()).unwrap(),
+        );
+        assert!(load_inherited_estimates(&root, &active).is_empty());
+        let verified_dir = root.join("data/network-rankings/verified");
+        fs::create_dir_all(&verified_dir).unwrap();
+        fs::write(verified_dir.join("broken.json"), "{broken").unwrap();
+        fs::write(
+            verified_dir.join("partial.json"),
+            "{\"entries\":[{\"id\":\"obfs4:bad\",\"value\":90,\"history\":\"1:unknown:-:1\"}]}",
+        )
+        .unwrap();
+        assert!(load_inherited_estimates(&root, &active).is_empty());
+        let incomplete = NetworkIdentity::new(
+            None,
+            NetworkMetadata {
+                connection_profile: Some("unverified".into()),
+                ..NetworkMetadata::default()
+            },
+        )
+        .unwrap();
+        let mut unverified_score = Score::default();
+        unverified_score.record(MeasurementKind::Excellent, Some(300), 1, true);
+        save_scores(
+            &network_scores_path(&root, &incomplete),
+            &HashMap::from([("obfs4:unverified".into(), unverified_score)]),
+        )
+        .unwrap();
+        assert!(load_inherited_estimates(&root, &active).is_empty());
         let _ = fs::remove_dir_all(root);
     }
 }

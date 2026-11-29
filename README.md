@@ -20,6 +20,8 @@ Identity fingerprints use normalized metadata and deterministic FNV-1a. FNV-1a f
 
 Custom bridge scores and quarantine state are isolated by network identity under `data/network-rankings/`: verified identities use `verified/<stable-id>.json`, incomplete identities use `incomplete/<stable-id>.json`, and unknown identity uses `unknown/<stable-id>.json`. Switching identity restores that namespace's rankings and quarantine state; measurements already running under the prior identity are discarded. The scoring algorithm remains unchanged. Legacy `data/bridge-scores.json` is preserved and imported only into the unknown identity namespace, never into verified or incomplete histories. Unknown identity cannot distinguish different networks, so its shared history is unverified and must not be treated as network-specific.
 
+When ordering a new network's initial tester queue, CHETOR derives a separate inherited estimate from other verified network files only. Each valid source contributes its existing `rank_score()` weighted by its rolling history sample count (`n`, up to 32). Estimate formula: `(60 × 4 + Σ(rank_score × n)) / (4 + Σn)`. Four neutral score-60 prior samples keep sparse history near neutral. Queue ties prefer more samples, then bridge ID. Current-network measurements replace inherited priority for that bridge. Estimates never enter local scores or quarantine, and never establish serving eligibility. Missing or malformed source files are ignored; unknown, incomplete, and legacy histories are not sources.
+
 ### B03 verification note
 
 One full test run transiently failed in the existing synthetic descendant-process test with `Text file busy`. The test passed individually on retry, and the subsequent complete suite passed all 87 tests.
