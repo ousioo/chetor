@@ -104,7 +104,9 @@ fn main() {
             }
         }
         _ => {
-            eprintln!("usage: chetor [serve|status|workers|bridges|refresh [1-4]|test-bridges]");
+            eprintln!(
+                "usage: chetor [serve|status|workers|bridges|refresh [worker-id]|test-bridges]"
+            );
             std::process::exit(2);
         }
     }

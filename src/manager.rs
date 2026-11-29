@@ -18,9 +18,6 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-const ACTIVE_WORKERS: usize = 4;
-const TESTER_IDS: [usize; 2] = [5, 6];
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ImportCounts {
     pub added: usize,
@@ -41,9 +38,13 @@ struct Inner {
 }
 pub struct Manager {
     pub root: PathBuf,
+    serving_workers: usize,
+    tester_workers: usize,
     inner: Mutex<Inner>,
     supervisor: CustomWorkerSupervisor,
     xray: Mutex<Option<Child>>,
+    xray_workers: Mutex<Vec<usize>>,
+    xray_reconcile: Mutex<()>,
     operations: Mutex<()>,
     running: AtomicBool,
     stopping: AtomicBool,
@@ -81,7 +82,11 @@ impl Manager {
             })
             .map(Bridge::safe_id)
             .collect();
-        let workers = (1..=6).map(Worker::new).collect();
+        let serving_workers = settings.custom_serving_workers;
+        let tester_workers = settings.custom_tester_workers;
+        let workers = (1..=serving_workers + tester_workers)
+            .map(|id| Worker::new_with_role(id, id > serving_workers))
+            .collect();
         let token_path = root.join("config/admin.token");
         let token = if token_path.exists() {
             fs::read_to_string(token_path)?
@@ -103,9 +108,12 @@ impl Manager {
         };
         save_scores(&root.join("data/bridge-scores.json"), &scores)?;
         let started = now();
-        let supervisor = CustomWorkerSupervisor::new(root.clone());
+        let supervisor =
+            CustomWorkerSupervisor::new(root.clone(), serving_workers + tester_workers);
         Ok(Self {
             root,
+            serving_workers,
+            tester_workers,
             inner: Mutex::new(Inner {
                 bridges,
                 scores,
@@ -119,6 +127,8 @@ impl Manager {
             }),
             supervisor,
             xray: Mutex::new(None),
+            xray_workers: Mutex::new(Vec::new()),
+            xray_reconcile: Mutex::new(()),
             operations: Mutex::new(()),
             running: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
@@ -133,6 +143,9 @@ impl Manager {
     }
     pub fn stream_id(&self) -> &str {
         &self.stream_id
+    }
+    pub fn serving_worker_count(&self) -> usize {
+        self.serving_workers
     }
     pub fn revision(&self) -> u64 {
         *self.updates.lock().unwrap()
@@ -151,9 +164,8 @@ impl Manager {
         *revision
     }
     pub fn start(self: &Arc<Self>) {
-        if self.eligible_bridge_count() < ACTIVE_WORKERS {
-            self.event("setup required: four eligible bridges needed".into());
-            return;
+        if self.eligible_bridge_count() == 0 {
+            self.event("no eligible custom bridges; serving slots remain idle".into());
         }
         let _ = self.initialize_pool();
     }
@@ -167,11 +179,8 @@ impl Manager {
         }
         let assignments = {
             let s = self.inner.lock().unwrap();
-            initial_assignments(&s.bridges, &s.scores)
+            initial_assignments(&s.bridges, &s.scores, self.serving_workers)
         };
-        if assignments.iter().flatten().count() < ACTIVE_WORKERS {
-            return Err("four eligible bridges required to initialize worker pool".into());
-        }
         if self.running.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
@@ -190,12 +199,18 @@ impl Manager {
         for (id, bridge_id) in assignments.into_iter().enumerate() {
             if let Some(bridge_id) = bridge_id {
                 self.launch(id + 1, &bridge_id, false);
+            } else {
+                let mut state = self.inner.lock().unwrap();
+                let worker = &mut state.workers[id];
+                worker.status = "idle".into();
+                worker.stage = "idle".into();
+                worker.reliability_state = "idle".into();
             }
         }
         self.launch_xray();
         let manager = Arc::clone(self);
         thread::spawn(move || manager.monitor());
-        for id in TESTER_IDS {
+        for id in self.serving_workers + 1..self.serving_workers + self.tester_workers + 1 {
             let manager = Arc::clone(self);
             thread::spawn(move || manager.tester_loop(id));
         }
@@ -218,41 +233,93 @@ impl Manager {
     pub fn eligible_bridge_count(&self) -> usize {
         Self::eligible_bridge_count_locked(&self.inner.lock().unwrap())
     }
+    fn eligible_custom_xray_workers(&self) -> Vec<(usize, u16)> {
+        let state = self.inner.lock().unwrap();
+        state.workers[..self.serving_workers]
+            .iter()
+            .filter(|worker| {
+                worker.bridge_id.as_ref().is_some_and(|bridge_id| {
+                    state.bridges.iter().any(|bridge| {
+                        bridge.safe_id() == *bridge_id
+                            && bridge.enabled
+                            && !state
+                                .scores
+                                .get(bridge_id)
+                                .is_some_and(|score| score.rejected_at.is_some())
+                    })
+                }) && matches!(worker.reliability_state.as_str(), "healthy" | "acceptable")
+            })
+            .map(|worker| (worker.id, worker.port))
+            .collect()
+    }
     fn launch_xray(&self) {
-        let config = self.root.join("data/private/xray.json");
-        if !config.exists() {
-            let source = self.root.join("config/xray.json");
-            if fs::create_dir_all(config.parent().unwrap()).is_ok()
-                && fs::copy(source, &config).is_ok()
-            {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = fs::set_permissions(&config, fs::Permissions::from_mode(0o600));
+        let _reconcile = self.xray_reconcile.lock().unwrap();
+        let workers = self.eligible_custom_xray_workers();
+        let ids = workers.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+        let source = self.root.join("config/xray.json");
+        let config = self.root.join("data/custom-workers/xray.json");
+        let child_running = {
+            let mut xray = self.xray.lock().unwrap();
+            match xray.as_mut().map(Child::try_wait) {
+                Some(Ok(None)) => true,
+                Some(_) => {
+                    *xray = None;
+                    false
                 }
+                None => false,
             }
-        }
-        if !config.exists() {
-            eprintln!("Xray config missing");
+        };
+        if child_running && *self.xray_workers.lock().unwrap() == ids {
             return;
         }
-        if let Err(e) = crate::xray::validate_active_pool(&config) {
-            eprintln!("Xray active pool validation failed: {e}");
+        if let Some(mut old) = self.xray.lock().unwrap().take() {
+            let _ = old.kill();
+            let _ = old.wait();
+        }
+        if !source.exists() {
+            eprintln!("Xray template missing");
             return;
+        }
+        if let Err(e) =
+            crate::xray::configure_custom_workers(&source, &config, self.serving_workers, &workers)
+        {
+            eprintln!("Xray custom-worker config generation failed: {e}");
+            return;
+        }
+        let strategy = self
+            .inner
+            .lock()
+            .unwrap()
+            .settings
+            .selection_strategy
+            .clone();
+        if !workers.is_empty() {
+            if let Err(e) = crate::xray::set_strategy(&config, &strategy) {
+                eprintln!("Xray strategy setup failed: {e}");
+                return;
+            }
         }
         if let Err(e) = crate::xray::enable_local_api(&config) {
             eprintln!("Xray API setup failed: {e}");
             return;
         }
-        if crate::xray::validate(&config) {
-            let child = std::process::Command::new("xray")
-                .args(["run", "-config"])
-                .arg(config)
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn();
-            if let Ok(child) = child {
+        if !crate::xray::validate(&config) {
+            eprintln!("generated custom-worker Xray config validation failed");
+            return;
+        }
+        match std::process::Command::new("xray")
+            .args(["run", "-config"])
+            .arg(config)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            Ok(child) => {
                 *self.xray.lock().unwrap() = Some(child);
+                *self.xray_workers.lock().unwrap() = ids;
+            }
+            Err(error) => {
+                eprintln!("Xray startup failed: {error}");
             }
         }
     }
@@ -275,7 +342,7 @@ impl Manager {
         {
             let mut state = self.inner.lock().unwrap();
             let w = &mut state.workers[id - 1];
-            let replacing = w.bridge_id.is_some() && id <= ACTIVE_WORKERS;
+            let replacing = w.bridge_id.is_some() && id <= self.serving_workers;
             w.bridge_id = Some(bridge_id.to_string());
             w.bridge_type = Some(bridge.transport.clone());
             w.status = if launched {
@@ -324,7 +391,7 @@ impl Manager {
             if let Some(id) = id {
                 manager.refresh_worker(id, "manual-refresh", false);
             } else {
-                for n in 1..=ACTIVE_WORKERS {
+                for n in 1..=manager.serving_workers {
                     manager.refresh_worker(n, "manual-refresh-all", false);
                 }
             }
@@ -337,7 +404,7 @@ impl Manager {
         });
     }
     fn refresh_worker(&self, id: usize, reason: &str, require_better: bool) -> bool {
-        if !(1..=ACTIVE_WORKERS).contains(&id) {
+        if !(1..=self.serving_workers).contains(&id) {
             return false;
         }
         let _serial = self.operations.lock().unwrap();
@@ -634,32 +701,19 @@ impl Manager {
         let mut state = self.inner.lock().unwrap();
         let mut next = state.settings.clone();
         next.update(body)?;
-        if next.selection_strategy != state.settings.selection_strategy {
-            let path = self.root.join("data/private/xray.json");
-            if !path.exists() {
-                let source = self.root.join("config/xray.json");
-                fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
-                fs::copy(source, &path).map_err(|e| e.to_string())?;
-            }
-            crate::xray::set_strategy(&path, &next.selection_strategy)
-                .map_err(|e| e.to_string())?;
-            if !crate::xray::validate(&path) {
-                let _ = crate::xray::set_strategy(&path, &state.settings.selection_strategy);
-                return Err("Xray rejected selection strategy".into());
-            }
-            if let Some(mut old) = self.xray.lock().unwrap().take() {
-                let _ = old.kill();
-                let _ = old.wait();
-            }
-            drop(state);
-            self.launch_xray();
-            state = self.inner.lock().unwrap();
-        }
+        let strategy_changed = next.selection_strategy != state.settings.selection_strategy;
         config::save(&self.root.join("config/chetor.toml"), &next).map_err(|e| e.to_string())?;
         state.settings = next;
         state.events.push("settings updated".into());
         drop(state);
         self.publish_update();
+        if strategy_changed {
+            if let Some(mut old) = self.xray.lock().unwrap().take() {
+                let _ = old.kill();
+                let _ = old.wait();
+            }
+            self.launch_xray();
+        }
         Ok(())
     }
     pub fn toggle_tester(&self) {
@@ -678,7 +732,7 @@ impl Manager {
         while self.running.load(Ordering::SeqCst) {
             let interval = self.inner.lock().unwrap().settings.health_check_seconds;
             thread::sleep(Duration::from_secs(interval));
-            let probes = (1..=ACTIVE_WORKERS)
+            let probes = (1..=self.serving_workers)
                 .map(|id| {
                     let root = self.root.clone();
                     let manager = Arc::clone(&self);
@@ -693,13 +747,13 @@ impl Manager {
             for probe in probes {
                 let _ = probe.join();
             }
-            let exits = self.supervisor.reap_exited(1..=ACTIVE_WORKERS);
+            let exits = self.supervisor.reap_exited(1..=self.serving_workers);
             for id in exits {
                 self.event(format!("Tor {id} process exited"));
             }
             let quarantined_workers = {
                 let state = self.inner.lock().unwrap();
-                let ids = state.workers[..ACTIVE_WORKERS]
+                let ids = state.workers[..self.serving_workers]
                     .iter()
                     .filter(|w| {
                         w.bridge_id.as_ref().is_some_and(|id| {
@@ -741,25 +795,11 @@ impl Manager {
                     }
                 }
             }
-            let xray_exited = {
-                let mut xray = self.xray.lock().unwrap();
-                if xray
-                    .as_mut()
-                    .is_some_and(|child| child.try_wait().ok().flatten().is_some())
-                {
-                    *xray = None;
-                    true
-                } else {
-                    false
-                }
-            };
-            if xray_exited {
-                self.launch_xray();
-            }
+            self.launch_xray();
         }
     }
     fn record_health(&self, id: usize, pct: u8, circuit: bool, probe: ProbeSummary) {
-        if !(1..=ACTIVE_WORKERS).contains(&id) {
+        if !(1..=self.serving_workers).contains(&id) {
             return;
         }
         let now = now();
@@ -986,7 +1026,7 @@ impl Manager {
                 b.safe_id(), b.short_id(), b.transport, esc(&b.endpoint_host), b.endpoint_port, optstr(&b.webtunnel_host), optstr(&b.transport_mode), score.value, score.rank(), score.rank_score(), score.last_test_epoch, optstr(&score.last_tester_result.map(|k| k.as_str().to_string())), score.last_success_epoch, score.last_failure_epoch, score.successes, score.connection_failures, score.bootstrap_failures, score.failure_streak, score.bootstrap_reliability, score.connectivity_reliability, score.completed_tests, score.tester_tests, optnum(score.avg_latency_ms), history, score.last_tester_result.map(MeasurementKind::as_str).unwrap_or("untested"), optnum(assigned.map(|n| n as u64)), score.rejected_at.is_some())
         }).collect::<Vec<_>>().join(",");
         let rejected = state.scores.iter().filter(|(_,s)| s.rejected_at.is_some()).map(|(id,s)| format!("{{\"id\":\"{}\",\"score\":{},\"rank\":\"{}\",\"rejected_at\":{},\"reason\":{}}}", esc(&short_id(id)),s.value,s.rank(),optnum(s.rejected_at),optstr(&s.rejection_reason)).to_string()).collect::<Vec<_>>().join(",");
-        let xray_selected = crate::xray::selected_backend();
+        let xray_selected = crate::xray::selected_backend(self.serving_workers);
         let xray_running = self
             .xray
             .lock()
@@ -1002,20 +1042,20 @@ impl Manager {
             .memory_bytes
             .map(|v| v.to_string())
             .unwrap_or("null".into());
-        let healthy_workers = state.workers[..ACTIVE_WORKERS]
+        let healthy_workers = state.workers[..self.serving_workers]
             .iter()
             .filter(|w| matches!(w.reliability_state.as_str(), "healthy" | "acceptable"))
             .count();
         let eligible = Self::eligible_bridge_count_locked(&state);
         let pool_state = if self.running.load(Ordering::SeqCst) {
             "running"
-        } else if eligible >= ACTIVE_WORKERS {
+        } else if eligible >= self.serving_workers {
             "ready"
         } else {
             "setup-required"
         };
-        format!("{{\"stream_id\":\"{}\",\"revision\":{revision},\"pool_state\":\"{pool_state}\",\"eligible_bridge_count\":{eligible},\"pool_required\":{ACTIVE_WORKERS},\"pool_can_initialize\":{},\"workers\":[{workers}],\"bridges\":[{bridges}],\"rejected_bridges\":[{rejected}],\"bridge_count\":{},\"healthy_workers\":{},\"tester_queue\":{},\"active_tests\":{},\"uptime_seconds\":{},\"tester_paused\":{},\"xray_running\":{},\"xray_selected\":{},\"metrics\":{{\"cpu_percent\":{cpu},\"memory_bytes\":{memory}}},\"settings\":{},\"events\":[{}]}}",
-            self.stream_id, !self.running.load(Ordering::SeqCst) && eligible >= ACTIVE_WORKERS, state.bridges.len(), healthy_workers, state.queue.len(), state.active_tests.len(), now()-state.started, state.tester_paused, xray_running, optstr(&xray_selected), settings_json(&state.settings), state.events.iter().rev().take(8).map(|e|format!("\"{}\"",esc(e))).collect::<Vec<_>>().join(","))
+        format!("{{\"stream_id\":\"{}\",\"revision\":{revision},\"pool_state\":\"{pool_state}\",\"eligible_bridge_count\":{eligible},\"pool_required\":{},\"pool_can_initialize\":{},\"workers\":[{workers}],\"bridges\":[{bridges}],\"rejected_bridges\":[{rejected}],\"bridge_count\":{},\"healthy_workers\":{},\"tester_queue\":{},\"active_tests\":{},\"uptime_seconds\":{},\"tester_paused\":{},\"xray_running\":{},\"xray_selected\":{},\"metrics\":{{\"cpu_percent\":{cpu},\"memory_bytes\":{memory}}},\"settings\":{},\"events\":[{}]}}",
+            self.stream_id, self.serving_workers, !self.running.load(Ordering::SeqCst), state.bridges.len(), healthy_workers, state.queue.len(), state.active_tests.len(), now()-state.started, state.tester_paused, xray_running, optstr(&xray_selected), settings_json(&state.settings), state.events.iter().rev().take(8).map(|e|format!("\"{}\"",esc(e))).collect::<Vec<_>>().join(","))
     }
 }
 
@@ -1127,10 +1167,14 @@ pub fn apply_health_sample(
     }
     effect
 }
-fn initial_assignments(bridges: &[Bridge], scores: &HashMap<String, Score>) -> Vec<Option<String>> {
+fn initial_assignments(
+    bridges: &[Bridge],
+    scores: &HashMap<String, Score>,
+    serving_workers: usize,
+) -> Vec<Option<String>> {
     let mut used = HashSet::new();
-    (1..=ACTIVE_WORKERS)
-        .map(|worker_id| {
+    (1..=serving_workers)
+        .map(|_| {
             let chosen = bridges
                 .iter()
                 .filter(|b| {
@@ -1145,7 +1189,6 @@ fn initial_assignments(bridges: &[Bridge], scores: &HashMap<String, Score>) -> V
             if let Some(id) = &chosen {
                 used.insert(id.clone());
             }
-            let _ = worker_id;
             chosen
         })
         .collect()
@@ -1158,7 +1201,7 @@ fn select_bridge(state: &Inner, worker_id: usize, verified_only: bool) -> Option
     let used = state
         .workers
         .iter()
-        .filter(|w| w.id != worker_id && w.id <= ACTIVE_WORKERS)
+        .filter(|w| w.id != worker_id && !w.is_tester)
         .filter_map(|w| w.bridge_id.as_deref())
         .collect::<HashSet<_>>();
     state
@@ -1246,7 +1289,7 @@ fn quarantine_reason(state: &Inner, bridge_id: &str, now: u64) -> Option<String>
     })
 }
 fn settings_json(s: &Settings) -> String {
-    format!("{{\"health_check_seconds\":{},\"failure_threshold\":{},\"slow_latency_ms\":{},\"excellent_latency_ms\":{},\"slow_checks_threshold\":{},\"recovery_success_checks\":{},\"bootstrap_timeout_seconds\":{},\"auto_remove_low_score\":{},\"auto_remove_min_tests\":{},\"auto_remove_below_score\":{},\"tester_interval_seconds\":{},\"bridge_cooldown_seconds\":{},\"automatic_rotation\":{},\"selection_strategy\":\"{}\"}}", s.health_check_seconds,s.failure_threshold,s.slow_latency_ms,s.excellent_latency_ms,s.slow_checks_threshold,s.recovery_success_checks,s.bootstrap_timeout_seconds,s.auto_remove_low_score,s.auto_remove_min_tests,s.auto_remove_below_score,s.tester_interval_seconds,s.bridge_cooldown_seconds,s.automatic_rotation,esc(&s.selection_strategy))
+    format!("{{\"health_check_seconds\":{},\"failure_threshold\":{},\"slow_latency_ms\":{},\"excellent_latency_ms\":{},\"slow_checks_threshold\":{},\"recovery_success_checks\":{},\"bootstrap_timeout_seconds\":{},\"auto_remove_low_score\":{},\"auto_remove_min_tests\":{},\"auto_remove_below_score\":{},\"tester_interval_seconds\":{},\"bridge_cooldown_seconds\":{},\"automatic_rotation\":{},\"selection_strategy\":\"{}\",\"custom_serving_workers\":{},\"custom_tester_workers\":{}}}", s.health_check_seconds,s.failure_threshold,s.slow_latency_ms,s.excellent_latency_ms,s.slow_checks_threshold,s.recovery_success_checks,s.bootstrap_timeout_seconds,s.auto_remove_low_score,s.auto_remove_min_tests,s.auto_remove_below_score,s.tester_interval_seconds,s.bridge_cooldown_seconds,s.automatic_rotation,esc(&s.selection_strategy),s.custom_serving_workers,s.custom_tester_workers)
 }
 fn save_scores(path: &std::path::Path, scores: &HashMap<String, Score>) -> io::Result<()> {
     if let Some(parent) = path.parent() {
@@ -1427,37 +1470,105 @@ mod tests {
     use super::*;
 
     #[test]
-    fn empty_and_partial_inventories_keep_dashboard_available_without_starting_pool() {
-        for count in [0usize, 1, 3, 4, 6] {
-            let root =
-                std::env::temp_dir().join(format!("chetor-empty-{}-{count}", std::process::id()));
+    fn configured_worker_allocations_cover_minimum_default_and_maximum() {
+        for (serving, testers) in [(1, 0), (4, 2), (10, 5)] {
+            let root = std::env::temp_dir().join(format!(
+                "chetor-workers-{}-{serving}-{testers}",
+                std::process::id()
+            ));
             let _ = fs::remove_dir_all(&root);
             fs::create_dir_all(root.join("config")).unwrap();
-            let inventory = (0..count)
-                .map(|n| format!("obfs4 relay{n}.example:443 cert=fixture{n} iat-mode=0\n"))
-                .collect::<String>();
-            fs::write(root.join("config/bridges.txt"), inventory).unwrap();
-            let manager = Arc::new(Manager::load(root.clone()).unwrap());
-            if count < ACTIVE_WORKERS {
-                manager.start();
+            fs::write(
+                root.join("config/chetor.toml"),
+                format!("custom_serving_workers={serving}\ncustom_tester_workers={testers}\n"),
+            )
+            .unwrap();
+            let manager = Manager::load(root.clone()).unwrap();
+            let workers = &manager.inner.lock().unwrap().workers;
+            assert_eq!(manager.serving_workers, serving);
+            assert_eq!(manager.tester_workers, testers);
+            assert_eq!(workers.len(), serving + testers);
+            let directories = (1..=workers.len())
+                .map(|id| root.join(format!("data/instances/tor{id}")))
+                .collect::<HashSet<_>>();
+            assert_eq!(directories.len(), workers.len());
+            assert!(directories
+                .iter()
+                .all(|path| !path.starts_with(root.join("data/default-workers"))));
+            for (index, worker) in workers.iter().enumerate() {
+                assert_eq!(worker.id, index + 1);
+                assert_eq!(worker.port, 19060 + index as u16);
+                assert_eq!(worker.is_tester, index >= serving);
+                assert!((19060..=19074).contains(&worker.port));
+                assert_ne!(worker.port, 21080);
             }
-            let state = manager.status_json();
-            assert_eq!(manager.eligible_bridge_count(), count);
-            assert!(!manager.running.load(Ordering::SeqCst));
-            assert!(
-                state.contains("\"pool_state\":\"setup-required\"") == (count < ACTIVE_WORKERS)
-            );
-            assert!(state.contains("\"pool_can_initialize\":true") == (count >= ACTIVE_WORKERS));
-            if count < ACTIVE_WORKERS {
-                assert!(manager.initialize_pool().is_err());
-                assert!(state.contains("\"active_tests\":0"));
-                assert!(manager
-                    .status_json()
-                    .contains("\"pool_state\":\"setup-required\""));
+            if serving == 4 && testers == 2 {
+                assert_eq!(workers[4].id, 5);
+                assert_eq!(workers[5].id, 6);
+                assert_eq!(workers[4].port, 19064);
+                assert_eq!(workers[5].port, 19065);
             }
-            // Successful initialization deliberately remains an integration action.
             let _ = fs::remove_dir_all(root);
         }
+    }
+
+    #[test]
+    fn empty_inventory_can_initialize_idle_serving_slots() {
+        let root = std::env::temp_dir().join(format!("chetor-empty-start-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("config")).unwrap();
+        fs::write(root.join("config/bridges.txt"), "").unwrap();
+        fs::write(
+            root.join("config/chetor.toml"),
+            "custom_serving_workers=1\ncustom_tester_workers=0\n",
+        )
+        .unwrap();
+        let manager = Arc::new(Manager::load(root.clone()).unwrap());
+        manager.start();
+        assert!(manager.running.load(Ordering::SeqCst));
+        let workers = manager.inner.lock().unwrap();
+        assert_eq!(workers.workers.len(), 1);
+        assert_eq!(workers.workers[0].status, "idle");
+        assert!(!workers.workers[0].is_tester);
+        drop(workers);
+        assert_eq!(manager.eligible_bridge_count(), 0);
+        manager.shutdown();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn initial_assignments_leave_unfilled_serving_slots_idle() {
+        let bridge = Bridge::parse("obfs4 one.example:443 cert=fixture").unwrap();
+        let scores = HashMap::new();
+        let assignments = initial_assignments(&[bridge], &scores, 4);
+        assert_eq!(assignments.len(), 4);
+        assert_eq!(assignments.iter().flatten().count(), 1);
+    }
+
+    #[test]
+    fn custom_xray_eligibility_includes_only_healthy_assigned_serving_workers() {
+        let root =
+            std::env::temp_dir().join(format!("chetor-xray-eligible-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("config")).unwrap();
+        fs::write(
+            root.join("config/bridges.txt"),
+            "obfs4 one.example:443 cert=fixture\n",
+        )
+        .unwrap();
+        let manager = Manager::load(root.clone()).unwrap();
+        let bridge_id = manager.inner.lock().unwrap().bridges[0].safe_id();
+        {
+            let mut state = manager.inner.lock().unwrap();
+            state.workers[0].bridge_id = Some(bridge_id.clone());
+            state.workers[0].reliability_state = "healthy".into();
+            state.workers[1].bridge_id = Some(bridge_id.clone());
+            state.workers[1].reliability_state = "bootstrapping".into();
+            state.workers[4].bridge_id = Some(bridge_id);
+            state.workers[4].reliability_state = "healthy".into();
+        }
+        assert_eq!(manager.eligible_custom_xray_workers(), vec![(1, 19060)]);
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

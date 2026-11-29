@@ -308,7 +308,7 @@ fn route_with_options(
             Err(_) => (
                 409,
                 "application/json",
-                "{\"error\":\"four eligible bridges required\"}".into(),
+                "{\"error\":\"worker pool initialization failed\"}".into(),
             ),
         },
         ("POST", "/api/refresh") => {
@@ -316,12 +316,15 @@ fn route_with_options(
                 None
             } else {
                 match body.trim().parse::<usize>() {
-                    Ok(i) if (1..=4).contains(&i) => Some(i),
+                    Ok(i) if (1..=m.serving_worker_count()).contains(&i) => Some(i),
                     _ => {
                         return (
                             400,
                             "application/json",
-                            "{\"error\":\"worker must be 1 through 4\"}".into(),
+                            format!(
+                                "{{\"error\":\"worker must be 1 through {}\"}}",
+                                m.serving_worker_count()
+                            ),
                         )
                     }
                 }
@@ -331,12 +334,15 @@ fn route_with_options(
         }
         ("POST", "/api/rotate") => {
             let id = match body.trim().parse::<usize>() {
-                Ok(i) if (1..=4).contains(&i) => i,
+                Ok(i) if (1..=m.serving_worker_count()).contains(&i) => i,
                 _ => {
                     return (
                         400,
                         "application/json",
-                        "{\"error\":\"worker must be 1 through 4\"}".into(),
+                        format!(
+                            "{{\"error\":\"worker must be 1 through {}\"}}",
+                            m.serving_worker_count()
+                        ),
                     )
                 }
             };
@@ -502,7 +508,8 @@ mod tests {
             "",
             &m,
         );
-        assert_eq!(status, 409);
+        assert_eq!(status, 202);
+        m.shutdown();
         let (status, _, result) = route(
             "POST", "/api/bridges",
             &format!("POST /api/bridges HTTP/1.1\r\nAuthorization: Bearer {}\r\n\r\n", m.token()),
@@ -513,6 +520,32 @@ mod tests {
         assert!(result.contains("\"added\":4"));
         assert!(m.status_json().contains("\"pool_state\":\"ready\""));
         assert!(m.status_json().contains("\"pool_can_initialize\":true"));
+        fs::remove_dir_all(&m.root).unwrap();
+    }
+
+    #[test]
+    fn custom_worker_actions_reject_ids_outside_configured_serving_range() {
+        let m = empty_manager();
+        let root = m.root.clone();
+        m.update_settings("custom_serving_workers=1\ncustom_tester_workers=0")
+            .unwrap();
+        assert_eq!(m.serving_worker_count(), 4, "count applies after restart");
+        m.shutdown();
+        let m = Arc::new(Manager::load(root.clone()).unwrap());
+        assert_eq!(m.serving_worker_count(), 1);
+        let (status, _, body) = route(
+            "POST",
+            "/api/rotate",
+            &format!(
+                "POST /api/rotate HTTP/1.1\r\nAuthorization: Bearer {}\r\n\r\n",
+                m.token()
+            ),
+            "2",
+            &m,
+        );
+        assert_eq!(status, 400);
+        assert!(body.contains("worker must be 1 through 1"));
+        m.shutdown();
         fs::remove_dir_all(&m.root).unwrap();
     }
 

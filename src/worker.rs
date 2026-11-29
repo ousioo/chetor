@@ -11,6 +11,7 @@ use std::{
 pub struct Worker {
     pub id: usize,
     pub port: u16,
+    pub is_tester: bool,
     pub bridge_id: Option<String>,
     pub bridge_type: Option<String>,
     pub status: String,
@@ -32,12 +33,16 @@ pub struct Worker {
 }
 impl Worker {
     pub fn new(id: usize) -> Self {
+        Self::new_with_role(id, false)
+    }
+    pub fn new_with_role(id: usize, is_tester: bool) -> Self {
         Self {
             id,
             port: 19059 + id as u16,
+            is_tester,
             bridge_id: None,
             bridge_type: None,
-            status: if id >= 5 { "tester idle" } else { "starting" }.into(),
+            status: if is_tester { "tester idle" } else { "starting" }.into(),
             bootstrap: 0,
             last_progress_epoch: 0,
             bootstrap_started_epoch: 0,
@@ -46,8 +51,8 @@ impl Worker {
             last_check: 0,
             rotations: 0,
             last_rotation_epoch: 0,
-            stage: if id >= 5 { "idle" } else { "" }.into(),
-            reliability_state: if id >= 5 {
+            stage: if is_tester { "idle" } else { "" }.into(),
+            reliability_state: if is_tester {
                 "tester-idle"
             } else {
                 "bootstrapping"
@@ -99,19 +104,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn six_worker_configs_have_unique_private_state_control_cookie_and_logs() {
+    fn maximum_worker_configs_have_unique_private_state_control_cookie_and_logs() {
         let root = std::env::temp_dir().join(format!("chetor-tor-config-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let bridge = Bridge::parse("obfs4 relay.example:443 cert=fixture iat-mode=0").unwrap();
         let mut controls = Vec::new();
         let mut cookies = Vec::new();
         let mut logs = Vec::new();
-        for id in 1..=6 {
+        for id in 1..=15 {
             let path =
                 write_config(&root, id, 19059 + id as u16, 19159 + id as u16, &bridge).unwrap();
             let config = fs::read_to_string(&path).unwrap();
             assert!(config.contains(&format!("SocksPort 127.0.0.1:{}", 19059 + id as u16)));
             assert!(config.contains(&format!("ControlPort 127.0.0.1:{}", 19159 + id as u16)));
+            assert!((19060..=19074).contains(&(19059 + id as u16)));
+            assert!((19160..=19174).contains(&(19159 + id as u16)));
             assert!(config.contains(&format!(
                 "CookieAuthFile {}/data/instances/tor{id}/state/control_auth_cookie",
                 root.display()
@@ -130,9 +137,9 @@ mod tests {
         controls.dedup();
         cookies.dedup();
         logs.dedup();
-        assert_eq!(controls.len(), 6);
-        assert_eq!(cookies.len(), 6);
-        assert_eq!(logs.len(), 6);
+        assert_eq!(controls.len(), 15);
+        assert_eq!(cookies.len(), 15);
+        assert_eq!(logs.len(), 15);
         let _ = fs::remove_dir_all(root);
     }
 }

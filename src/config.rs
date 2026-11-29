@@ -22,6 +22,8 @@ pub struct Settings {
     pub default_worker_snowflake_amp_enabled: bool,
     pub default_worker_meek_enabled: bool,
     pub restart_cooldown_seconds: u64,
+    pub custom_serving_workers: usize,
+    pub custom_tester_workers: usize,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -46,6 +48,8 @@ impl Default for Settings {
             default_worker_snowflake_amp_enabled: true,
             default_worker_meek_enabled: true,
             restart_cooldown_seconds: 60,
+            custom_serving_workers: 4,
+            custom_tester_workers: 2,
         }
     }
 }
@@ -143,6 +147,22 @@ impl Settings {
                         s.restart_cooldown_seconds = x;
                     }
                 }
+                "custom_serving_workers" => {
+                    s.custom_serving_workers = v.parse().map_err(|_| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "invalid custom serving worker count",
+                        )
+                    })?;
+                }
+                "custom_tester_workers" => {
+                    s.custom_tester_workers = v.parse().map_err(|_| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "invalid custom tester worker count",
+                        )
+                    })?;
+                }
                 _ => {}
             }
         }
@@ -230,6 +250,16 @@ impl Settings {
                     next.restart_cooldown_seconds =
                         v.parse().map_err(|_| "invalid restart cooldown")?
                 }
+                "custom_serving_workers" => {
+                    next.custom_serving_workers = v
+                        .parse()
+                        .map_err(|_| "invalid custom serving worker count")?
+                }
+                "custom_tester_workers" => {
+                    next.custom_tester_workers = v
+                        .parse()
+                        .map_err(|_| "invalid custom tester worker count")?
+                }
                 _ => return Err(format!("unknown setting: {}", k.trim())),
             }
         }
@@ -270,10 +300,16 @@ impl Settings {
         if !(1..=3600).contains(&self.restart_cooldown_seconds) {
             return Err("restart cooldown must be 1..3600 seconds".into());
         }
+        if !(1..=10).contains(&self.custom_serving_workers) {
+            return Err("custom serving workers must be 1..10".into());
+        }
+        if self.custom_tester_workers > 5 {
+            return Err("custom tester workers must be 0..5".into());
+        }
         Ok(())
     }
     pub fn as_toml(&self) -> String {
-        format!("health_check_seconds = {}\nfailure_threshold = {}\nslow_latency_ms = {}\nexcellent_latency_ms = {}\nslow_checks_threshold = {}\nrecovery_success_checks = {}\nbootstrap_timeout_seconds = {}\nauto_remove_low_score = {}\nauto_remove_min_tests = {}\nauto_remove_below_score = {}\ntester_interval_seconds = {}\nbridge_cooldown_seconds = {}\nautomatic_rotation = {}\nselection_strategy = \"{}\"\ndefault_worker_direct_enabled = {}\ndefault_worker_obfs4_enabled = {}\ndefault_worker_snowflake_enabled = {}\ndefault_worker_snowflake_amp_enabled = {}\ndefault_worker_meek_enabled = {}\nrestart_cooldown_seconds = {}\n",self.health_check_seconds,self.failure_threshold,self.slow_latency_ms,self.excellent_latency_ms,self.slow_checks_threshold,self.recovery_success_checks,self.bootstrap_timeout_seconds,self.auto_remove_low_score,self.auto_remove_min_tests,self.auto_remove_below_score,self.tester_interval_seconds,self.bridge_cooldown_seconds,self.automatic_rotation,self.selection_strategy,self.default_worker_direct_enabled,self.default_worker_obfs4_enabled,self.default_worker_snowflake_enabled,self.default_worker_snowflake_amp_enabled,self.default_worker_meek_enabled,self.restart_cooldown_seconds)
+        format!("health_check_seconds = {}\nfailure_threshold = {}\nslow_latency_ms = {}\nexcellent_latency_ms = {}\nslow_checks_threshold = {}\nrecovery_success_checks = {}\nbootstrap_timeout_seconds = {}\nauto_remove_low_score = {}\nauto_remove_min_tests = {}\nauto_remove_below_score = {}\ntester_interval_seconds = {}\nbridge_cooldown_seconds = {}\nautomatic_rotation = {}\nselection_strategy = \"{}\"\ndefault_worker_direct_enabled = {}\ndefault_worker_obfs4_enabled = {}\ndefault_worker_snowflake_enabled = {}\ndefault_worker_snowflake_amp_enabled = {}\ndefault_worker_meek_enabled = {}\nrestart_cooldown_seconds = {}\ncustom_serving_workers = {}\ncustom_tester_workers = {}\n",self.health_check_seconds,self.failure_threshold,self.slow_latency_ms,self.excellent_latency_ms,self.slow_checks_threshold,self.recovery_success_checks,self.bootstrap_timeout_seconds,self.auto_remove_low_score,self.auto_remove_min_tests,self.auto_remove_below_score,self.tester_interval_seconds,self.bridge_cooldown_seconds,self.automatic_rotation,self.selection_strategy,self.default_worker_direct_enabled,self.default_worker_obfs4_enabled,self.default_worker_snowflake_enabled,self.default_worker_snowflake_amp_enabled,self.default_worker_meek_enabled,self.restart_cooldown_seconds,self.custom_serving_workers,self.custom_tester_workers)
     }
 }
 pub fn save(path: &Path, s: &Settings) -> io::Result<()> {
@@ -358,6 +394,48 @@ mod tests {
         assert!(settings
             .update("default_worker_meek_enabled=perhaps")
             .is_err());
+        let _ = fs::remove_file(p);
+    }
+
+    #[test]
+    fn custom_worker_counts_default_persist_and_support_legacy_configs() {
+        let p =
+            std::env::temp_dir().join(format!("chetor-worker-counts-{}.toml", std::process::id()));
+        fs::write(&p, "health_check_seconds = 25\n").unwrap();
+        let mut settings = Settings::load(&p).unwrap();
+        assert_eq!(
+            (
+                settings.custom_serving_workers,
+                settings.custom_tester_workers
+            ),
+            (4, 2)
+        );
+        settings
+            .update("custom_serving_workers=1\ncustom_tester_workers=0")
+            .unwrap();
+        save(&p, &settings).unwrap();
+        assert_eq!(Settings::load(&p).unwrap(), settings);
+        settings
+            .update("custom_serving_workers=10\ncustom_tester_workers=5")
+            .unwrap();
+        assert_eq!(
+            (
+                settings.custom_serving_workers,
+                settings.custom_tester_workers
+            ),
+            (10, 5)
+        );
+        for invalid in [
+            "custom_serving_workers=0",
+            "custom_serving_workers=11",
+            "custom_serving_workers=no",
+            "custom_tester_workers=6",
+            "custom_tester_workers=no",
+        ] {
+            assert!(settings.update(invalid).is_err(), "accepted {invalid}");
+        }
+        fs::write(&p, "custom_tester_workers=6\n").unwrap();
+        assert!(Settings::load(&p).is_err());
         let _ = fs::remove_file(p);
     }
 }

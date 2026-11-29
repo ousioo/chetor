@@ -9,34 +9,38 @@ use std::{
     },
 };
 
-const WORKER_SLOTS: usize = 6;
-
-/// Owns process handles for the custom four-worker pool and two tester slots.
+/// Owns process handles for configured custom serving and tester slots.
 /// Bridge selection, scores, quarantine, and worker status remain in Manager.
 pub struct CustomWorkerSupervisor {
     root: PathBuf,
     tor_executable: PathBuf,
     children: Mutex<Vec<Option<Child>>>,
+    slots: usize,
     stopping: AtomicBool,
 }
 
 impl CustomWorkerSupervisor {
-    pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self::with_executable(root, "tor")
+    pub fn new(root: impl Into<PathBuf>, slots: usize) -> Self {
+        Self::with_executable(root, "tor", slots)
     }
 
-    fn with_executable(root: impl Into<PathBuf>, executable: impl Into<PathBuf>) -> Self {
+    fn with_executable(
+        root: impl Into<PathBuf>,
+        executable: impl Into<PathBuf>,
+        slots: usize,
+    ) -> Self {
         Self {
             root: root.into(),
             tor_executable: executable.into(),
-            children: Mutex::new((0..WORKER_SLOTS).map(|_| None).collect()),
+            children: Mutex::new((0..slots).map(|_| None).collect()),
+            slots,
             stopping: AtomicBool::new(false),
         }
     }
 
     /// Start one slot. Returns `false` when its existing process is still alive.
     pub fn start(&self, id: usize, port: u16, bridge: &Bridge) -> io::Result<bool> {
-        let index = slot(id)?;
+        let index = self.slot(id)?;
         if self.stopping.load(Ordering::SeqCst) {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
@@ -70,7 +74,7 @@ impl CustomWorkerSupervisor {
     }
 
     pub fn stop(&self, id: usize) -> io::Result<()> {
-        let index = slot(id)?;
+        let index = self.slot(id)?;
         let child = self.children.lock().unwrap()[index].take();
         if let Some(child) = child {
             worker::terminate_child(child)?;
@@ -83,7 +87,7 @@ impl CustomWorkerSupervisor {
         let mut children = self.children.lock().unwrap();
         let mut exited = Vec::new();
         for id in ids {
-            let Ok(index) = slot(id) else { continue };
+            let Ok(index) = self.slot(id) else { continue };
             let Some(child) = children[index].as_mut() else {
                 continue;
             };
@@ -108,7 +112,7 @@ impl CustomWorkerSupervisor {
 
     /// Check one slot and reap it if its process exited.
     pub fn is_running(&self, id: usize) -> io::Result<bool> {
-        let index = slot(id)?;
+        let index = self.slot(id)?;
         let mut children = self.children.lock().unwrap();
         let Some(child) = children[index].as_mut() else {
             return Ok(false);
@@ -126,7 +130,7 @@ impl CustomWorkerSupervisor {
 
     #[cfg(test)]
     fn child_id(&self, id: usize) -> Option<u32> {
-        let index = slot(id).ok()?;
+        let index = self.slot(id).ok()?;
         self.children.lock().unwrap()[index].as_ref().map(Child::id)
     }
 
@@ -144,22 +148,22 @@ impl CustomWorkerSupervisor {
             let _ = worker::terminate_child(child);
         }
     }
+
+    fn slot(&self, id: usize) -> io::Result<usize> {
+        if (1..=self.slots).contains(&id) {
+            Ok(id - 1)
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("custom worker ID must be in 1..={}", self.slots),
+            ))
+        }
+    }
 }
 
 impl Drop for CustomWorkerSupervisor {
     fn drop(&mut self) {
         self.shutdown();
-    }
-}
-
-fn slot(id: usize) -> io::Result<usize> {
-    if (1..=WORKER_SLOTS).contains(&id) {
-        Ok(id - 1)
-    } else {
-        Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "custom worker ID must be in 1..=6",
-        ))
     }
 }
 
@@ -185,7 +189,7 @@ mod tests {
         let script = root.join("mock-tor");
         fs::write(&script, "#!/bin/sh\nsleep 30\n").unwrap();
         fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
-        let supervisor = CustomWorkerSupervisor::with_executable(&root, &script);
+        let supervisor = CustomWorkerSupervisor::with_executable(&root, &script, 6);
         let bridge = Bridge::parse("obfs4 relay.example:443 cert=fixture iat-mode=0").unwrap();
         (root, supervisor, bridge)
     }
@@ -222,7 +226,7 @@ mod tests {
         )
         .unwrap();
         fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
-        let supervisor = CustomWorkerSupervisor::with_executable(&root, &script);
+        let supervisor = CustomWorkerSupervisor::with_executable(&root, &script, 6);
         assert!(supervisor.start(1, 19060, &bridge).unwrap());
         assert!(supervisor.start(2, 19061, &bridge).unwrap());
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -288,7 +292,7 @@ mod tests {
         )
         .unwrap();
         fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
-        let supervisor = CustomWorkerSupervisor::with_executable(&root, &script);
+        let supervisor = CustomWorkerSupervisor::with_executable(&root, &script, 6);
         supervisor.start(2, 19061, &bridge).unwrap();
         let deadline = Instant::now() + Duration::from_secs(2);
         while !pid_file.exists() && Instant::now() < deadline {

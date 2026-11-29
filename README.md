@@ -8,7 +8,15 @@ Custom bridges that meet the configured automatic rejection criteria are quarant
 
 ## Custom worker lifecycle
 
-The custom bridge manager retains bridge selection, scores, quarantine, and worker runtime status. One `CustomWorkerSupervisor` owns process handles for the fixed six slots: four serving workers and two testers. Each slot starts, stops, restarts, and reaps independently; duplicate starts are ignored. Tor runs in an isolated process group so shutdown also terminates Lyrebird descendants. Existing worker IDs, ports, and data directories remain unchanged. This supervisor is separate from the autonomous default-worker manager.
+The custom bridge manager retains bridge selection, scores, quarantine, and worker runtime status. One `CustomWorkerSupervisor` owns process handles for configured serving and tester slots. Each slot starts, stops, restarts, and reaps independently; duplicate starts are ignored. Tor runs in an isolated process group so shutdown also terminates Lyrebird descendants. Existing allocations remain unchanged at default counts. This supervisor is separate from the autonomous default-worker manager.
+
+Custom pool size is configured with `custom_serving_workers` (default `4`, range `1..=10`) and `custom_tester_workers` (default `2`, range `0..=5`) in `config/chetor.toml`. Counts take effect after service restart. Serving workers receive IDs first; tester IDs follow, preserving IDs `1..=6` for the original `4+2` layout. SOCKS ports use `19060..=19074`, control ports use `19160..=19174`, and data directories use `data/instances/tor<ID>`. Unassigned serving slots remain idle when inventory is smaller than the configured serving count; zero eligible custom bridges and zero testers are supported.
+
+Custom Xray runtime configuration is generated at `data/custom-workers/xray.json` from `config/xray.json`. The template remains unchanged. It must contain custom-worker routing rules that target numeric `tor-<ID>` outbounds or a `tor-pool` balancer, plus a `blocked` outbound using the `blackhole` protocol. Only healthy, assigned serving workers enter the generated custom balancer; testers and unallocated ports stay excluded. An empty eligible pool routes custom traffic to the `blocked` outbound. Generated configuration is checked before Xray starts.
+
+### B03 verification note
+
+One full test run transiently failed in the existing synthetic descendant-process test with `Text file busy`. The test passed individually on retry, and the subsequent complete suite passed all 87 tests.
 
 ## Features
 
