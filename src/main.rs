@@ -5,6 +5,7 @@ mod custom_worker;
 mod default_worker;
 mod manager;
 mod metrics;
+mod network_identity;
 mod scoring;
 mod worker;
 mod xray;

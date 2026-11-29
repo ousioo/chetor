@@ -14,6 +14,10 @@ Custom pool size is configured with `custom_serving_workers` (default `4`, range
 
 Custom Xray runtime configuration is generated at `data/custom-workers/xray.json` from `config/xray.json`. The template remains unchanged. It must contain custom-worker routing rules that target numeric `tor-<ID>` outbounds or a `tor-pool` balancer, plus a `blocked` outbound using the `blackhole` protocol. Only healthy, assigned serving workers enter the generated custom balancer; testers and unallocated ports stay excluded. An empty eligible pool routes custom traffic to the `blocked` outbound. Generated configuration is checked before Xray starts.
 
+Network identity uses persistent `network_identity_id` in `config/chetor.toml` as the verified operator assertion, for example `network_identity_id = "home-fiber"`. `verified` means explicitly configured; it does not mean independently validated. Optional host metadata can be supplied through `CHETOR_NETWORK_IDENTITY_FILE`, pointing to a host-generated file mounted read-only with allowlisted `interface`, `connection_profile`, and `provider` fields. The host integration must supply accurate values; CHETOR does not infer the host's Internet-facing interface from container virtual interfaces. Metadata without an explicit ID is `incomplete`; no identity data is `unknown`.
+
+Identity fingerprints use normalized metadata and deterministic FNV-1a. FNV-1a fingerprints are identifiers for grouping equivalent supplied identities, not authentication mechanisms. Host metadata must not contain credentials.
+
 ### B03 verification note
 
 One full test run transiently failed in the existing synthetic descendant-process test with `Text file busy`. The test passed individually on retry, and the subsequent complete suite passed all 87 tests.

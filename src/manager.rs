@@ -2,6 +2,7 @@ use crate::{
     bridge::{self, Bridge},
     config::{self, Settings},
     custom_worker::CustomWorkerSupervisor,
+    network_identity::{IdentityStatus, NetworkIdentity, NetworkMetadata},
     scoring::{MeasurementKind, Score, HISTORY_LIMIT},
     worker::{self, ProbeSummary, Worker},
 };
@@ -40,6 +41,7 @@ pub struct Manager {
     pub root: PathBuf,
     serving_workers: usize,
     tester_workers: usize,
+    network_identity: NetworkIdentity,
     inner: Mutex<Inner>,
     supervisor: CustomWorkerSupervisor,
     xray: Mutex<Option<Child>>,
@@ -73,6 +75,19 @@ impl Manager {
             scores.entry(b.safe_id()).or_default();
         }
         let settings = Settings::load(&root.join("config/chetor.toml"))?;
+        let network_metadata = match std::env::var_os("CHETOR_NETWORK_IDENTITY_FILE") {
+            Some(path) => match NetworkIdentity::read_host_metadata(&PathBuf::from(path)) {
+                Ok(metadata) => metadata,
+                Err(error) => {
+                    eprintln!("host network identity metadata unavailable: {error}");
+                    NetworkMetadata::default()
+                }
+            },
+            None => NetworkMetadata::default(),
+        };
+        let network_identity =
+            NetworkIdentity::new(settings.network_identity_id.as_deref(), network_metadata)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         let queue = bridges
             .iter()
             .filter(|b| {
@@ -114,6 +129,7 @@ impl Manager {
             root,
             serving_workers,
             tester_workers,
+            network_identity,
             inner: Mutex::new(Inner {
                 bridges,
                 scores,
@@ -1054,8 +1070,13 @@ impl Manager {
         } else {
             "setup-required"
         };
-        format!("{{\"stream_id\":\"{}\",\"revision\":{revision},\"pool_state\":\"{pool_state}\",\"eligible_bridge_count\":{eligible},\"pool_required\":{},\"pool_can_initialize\":{},\"workers\":[{workers}],\"bridges\":[{bridges}],\"rejected_bridges\":[{rejected}],\"bridge_count\":{},\"healthy_workers\":{},\"tester_queue\":{},\"active_tests\":{},\"uptime_seconds\":{},\"tester_paused\":{},\"xray_running\":{},\"xray_selected\":{},\"metrics\":{{\"cpu_percent\":{cpu},\"memory_bytes\":{memory}}},\"settings\":{},\"events\":[{}]}}",
-            self.stream_id, self.serving_workers, !self.running.load(Ordering::SeqCst), state.bridges.len(), healthy_workers, state.queue.len(), state.active_tests.len(), now()-state.started, state.tester_paused, xray_running, optstr(&xray_selected), settings_json(&state.settings), state.events.iter().rev().take(8).map(|e|format!("\"{}\"",esc(e))).collect::<Vec<_>>().join(","))
+        let identity_status = match self.network_identity.status {
+            IdentityStatus::Verified => "verified",
+            IdentityStatus::Incomplete => "incomplete",
+            IdentityStatus::Unknown => "unknown",
+        };
+        format!("{{\"stream_id\":\"{}\",\"revision\":{revision},\"pool_state\":\"{pool_state}\",\"network_identity\":{{\"status\":\"{identity_status}\",\"stable_id\":{}}},\"eligible_bridge_count\":{eligible},\"pool_required\":{},\"pool_can_initialize\":{},\"workers\":[{workers}],\"bridges\":[{bridges}],\"rejected_bridges\":[{rejected}],\"bridge_count\":{},\"healthy_workers\":{},\"tester_queue\":{},\"active_tests\":{},\"uptime_seconds\":{},\"tester_paused\":{},\"xray_running\":{},\"xray_selected\":{},\"metrics\":{{\"cpu_percent\":{cpu},\"memory_bytes\":{memory}}},\"settings\":{},\"events\":[{}]}}",
+            self.stream_id, optstr(&self.network_identity.stable_id), self.serving_workers, !self.running.load(Ordering::SeqCst), state.bridges.len(), healthy_workers, state.queue.len(), state.active_tests.len(), now()-state.started, state.tester_paused, xray_running, optstr(&xray_selected), settings_json(&state.settings), state.events.iter().rev().take(8).map(|e|format!("\"{}\"",esc(e))).collect::<Vec<_>>().join(","))
     }
 }
 
