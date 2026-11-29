@@ -55,6 +55,7 @@ pub struct Manager {
     tester_workers: usize,
     inner: Mutex<Inner>,
     supervisor: CustomWorkerSupervisor,
+    xray_enabled: bool,
     xray: Mutex<Option<Child>>,
     xray_workers: Mutex<Vec<usize>>,
     xray_reconcile: Mutex<()>,
@@ -70,6 +71,12 @@ pub struct Manager {
 }
 impl Manager {
     pub fn load(root: PathBuf) -> io::Result<Self> {
+        Self::load_with_xray(root, true)
+    }
+    pub fn load_without_xray(root: PathBuf) -> io::Result<Self> {
+        Self::load_with_xray(root, false)
+    }
+    fn load_with_xray(root: PathBuf, xray_enabled: bool) -> io::Result<Self> {
         fs::create_dir_all(root.join("data/instances"))?;
         fs::create_dir_all(root.join("data"))?;
         #[cfg(unix)]
@@ -163,6 +170,7 @@ impl Manager {
                 started: now(),
             }),
             supervisor,
+            xray_enabled,
             xray: Mutex::new(None),
             xray_workers: Mutex::new(Vec::new()),
             xray_reconcile: Mutex::new(()),
@@ -292,6 +300,9 @@ impl Manager {
             .collect()
     }
     fn launch_xray(&self) {
+        if !self.xray_enabled {
+            return;
+        }
         let _reconcile = self.xray_reconcile.lock().unwrap();
         let workers = self.eligible_custom_xray_workers();
         let ids = workers.iter().map(|(id, _)| *id).collect::<Vec<_>>();
@@ -363,6 +374,9 @@ impl Manager {
         }
     }
     fn launch(&self, id: usize, bridge_id: &str, testing: bool) -> bool {
+        if self.stopping.load(Ordering::SeqCst) {
+            return false;
+        }
         let bridge = {
             let state = self.inner.lock().unwrap();
             state
@@ -534,6 +548,22 @@ impl Manager {
             let _ = child.kill();
             let _ = child.wait();
         }
+        let state = self.inner.lock().unwrap();
+        if let Err(error) = save_scores(&state.score_path, &state.scores) {
+            eprintln!("custom worker state persistence failed: {error}");
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn xray_enabled(&self) -> bool {
+        self.xray_enabled
+    }
+    #[cfg(test)]
+    pub(crate) fn xray_running(&self) -> bool {
+        self.xray.lock().unwrap().is_some()
+    }
+    #[cfg(test)]
+    pub(crate) fn is_running(&self) -> bool {
+        self.running.load(Ordering::SeqCst)
     }
     fn event(&self, event: String) {
         let mut state = self.inner.lock().unwrap();
@@ -976,7 +1006,7 @@ impl Manager {
         network_generation: u64,
         health_generation: u64,
     ) {
-        if !(1..=self.serving_workers).contains(&id) {
+        if self.stopping.load(Ordering::SeqCst) || !(1..=self.serving_workers).contains(&id) {
             return;
         }
         self.refresh_network_identity();
@@ -1249,7 +1279,8 @@ impl Manager {
         self.refresh_network_identity();
         let now = now();
         let mut state = self.inner.lock().unwrap();
-        let score_permitted = state.network_generation == network_generation
+        let score_permitted = !self.stopping.load(Ordering::SeqCst)
+            && state.network_generation == network_generation
             && state.network_health.permits_measurements(health_generation);
         let was_recovery_test = state.active_recovery_tests.remove(bridge_id);
         let recovery_still_quarantined = score_permitted

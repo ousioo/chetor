@@ -46,6 +46,8 @@ Run `chetor serve-default-workers` for default-workers-only operation. It starts
 
 Five permanent worker modes have dedicated SOCKS ports `20000`–`20004`, control ports `20100`–`20104`, and directories under `data/default-workers/`. Power settings persist in `config/chetor.toml` as `default_worker_<mode>_enabled`; ranking history and generated Xray configuration live under `data/default-workers/`. Unsupported modes stay unavailable. The current service routes through one highest-ranked eligible worker and fails closed when none qualify.
 
+Run `chetor serve-combined` to supervise default and custom Tor workers in one daemon. Both subsystems keep separate managers, process ownership, health and ranking state; an empty or unavailable custom pool does not prevent default workers from running, and default-worker failures do not stop custom management. Combined mode supports the management API and coordinated SIGTERM/SIGINT shutdown. It disables both subsystems' private Xray processes until shared routing is implemented; use standalone modes for their existing private Xray routing.
+
 ### Acceptance status and limitations
 
 - Built-in obfs4, Snowflake, and meek passed manual end-to-end Tor connectivity acceptance. Snowflake also has repeated successful automated health probes.

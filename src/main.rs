@@ -1,5 +1,6 @@
 mod api;
 mod bridge;
+mod combined;
 mod config;
 mod custom_worker;
 mod default_worker;
@@ -60,6 +61,7 @@ fn main() {
                 eprintln!("default worker shutdown failed: {e}");
             }
         }
+        Some("serve-combined") => serve_combined(root),
         Some("serve") | None => {
             let manager = Arc::new(Manager::load(root).unwrap_or_else(|e| {
                 eprintln!("CHETOR startup failed: {e}");
@@ -107,9 +109,65 @@ fn main() {
         }
         _ => {
             eprintln!(
-                "usage: chetor [serve|status|workers|bridges|refresh [worker-id]|test-bridges]"
+                "usage: chetor [serve|serve-default-workers|serve-combined|status|workers|bridges|refresh [worker-id]|test-bridges]"
             );
             std::process::exit(2);
+        }
+    }
+}
+fn serve_combined(root: PathBuf) {
+    SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
+    #[cfg(unix)]
+    if let Err(error) = install_shutdown_signals() {
+        eprintln!("signal setup failed: {error}");
+        std::process::exit(1);
+    }
+    let settings = config::Settings::load(&root.join("config/chetor.toml")).unwrap_or_else(|e| {
+        eprintln!("settings unavailable; using defaults: {e}");
+        config::Settings::default()
+    });
+    let mut service = combined::CombinedService::start(root, &settings).unwrap_or_else(|e| {
+        eprintln!("combined service startup failed: {e}");
+        std::process::exit(1)
+    });
+    eprintln!("Combined default and custom worker mode active; private Xray instances disabled.");
+
+    #[cfg(unix)]
+    {
+        let server = service.custom_manager().map(|manager| {
+            let addr = env::var("CHETOR_LISTEN").unwrap_or_else(|_| "127.0.0.1:28780".into());
+            std::thread::spawn(move || api::serve(manager, &addr))
+        });
+        while !SHUTDOWN_REQUESTED.load(Ordering::SeqCst)
+            && server.as_ref().is_none_or(|server| !server.is_finished())
+        {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        if let Err(error) = service.shutdown() {
+            eprintln!("combined worker shutdown failed: {error}");
+        }
+        if let Some(server) = server.filter(|server| server.is_finished()) {
+            match server.join() {
+                Ok(Err(error)) => eprintln!("management server failed: {error}"),
+                Err(_) => eprintln!("management server thread panicked"),
+                Ok(Ok(())) => {}
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if let Some(manager) = service.custom_manager() {
+            let addr = env::var("CHETOR_LISTEN").unwrap_or_else(|_| "127.0.0.1:28780".into());
+            if let Err(error) = api::serve(manager, &addr) {
+                eprintln!("management server failed: {error}");
+            }
+        } else {
+            loop {
+                std::thread::park();
+            }
+        }
+        if let Err(error) = service.shutdown() {
+            eprintln!("combined worker shutdown failed: {error}");
         }
     }
 }

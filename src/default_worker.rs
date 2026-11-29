@@ -383,13 +383,43 @@ pub struct DefaultWorkerService {
     claimed: bool,
     stopping: Arc<AtomicBool>,
     xray: Arc<Mutex<Option<Child>>>,
+    #[cfg(test)]
+    xray_disabled: bool,
 }
 static DEFAULT_SERVICE_ACTIVE: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+pub(crate) static DEFAULT_SERVICE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 impl DefaultWorkerService {
     pub fn start(root: impl Into<PathBuf>, settings: &Settings) -> Self {
-        Self::start_with_manager(Arc::new(DefaultWorkerManager::new(root, settings)))
+        Self::start_with_xray(root, settings, true)
     }
+    pub fn start_without_xray(root: impl Into<PathBuf>, settings: &Settings) -> Self {
+        Self::start_with_xray(root, settings, false)
+    }
+    #[cfg(test)]
+    pub(crate) fn start_without_xray_with_executable(
+        root: impl Into<PathBuf>,
+        settings: &Settings,
+        executable: impl Into<PathBuf>,
+    ) -> Self {
+        Self::start_with_manager_and_xray(
+            Arc::new(DefaultWorkerManager::with_executable(
+                root, settings, executable,
+            )),
+            false,
+        )
+    }
+    fn start_with_xray(root: impl Into<PathBuf>, settings: &Settings, xray_enabled: bool) -> Self {
+        Self::start_with_manager_and_xray(
+            Arc::new(DefaultWorkerManager::new(root, settings)),
+            xray_enabled,
+        )
+    }
+    #[cfg(test)]
     fn start_with_manager(manager: Arc<DefaultWorkerManager>) -> Self {
+        Self::start_with_manager_and_xray(manager, true)
+    }
+    fn start_with_manager_and_xray(manager: Arc<DefaultWorkerManager>, xray_enabled: bool) -> Self {
         if DEFAULT_SERVICE_ACTIVE
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_err()
@@ -401,6 +431,8 @@ impl DefaultWorkerService {
                 claimed: false,
                 stopping: Arc::new(AtomicBool::new(true)),
                 xray: Arc::new(Mutex::new(None)),
+                #[cfg(test)]
+                xray_disabled: !xray_enabled,
             };
         }
         for mode in ConnectionMode::ALL {
@@ -415,11 +447,17 @@ impl DefaultWorkerService {
         let thread_xray = Arc::clone(&xray_child);
         let thread_config = xray_config.clone();
         let monitor = thread::spawn(move || {
-            sync_default_xray(&thread_manager, &thread_xray, &thread_config);
+            if xray_enabled {
+                sync_default_xray(&thread_manager, &thread_xray, &thread_config);
+            }
             while thread_running.load(Ordering::SeqCst) {
-                thread_manager.monitor_once_with(|| {
-                    sync_default_xray(&thread_manager, &thread_xray, &thread_config)
-                });
+                if xray_enabled {
+                    thread_manager.monitor_once_with(|| {
+                        sync_default_xray(&thread_manager, &thread_xray, &thread_config)
+                    });
+                } else {
+                    thread_manager.monitor_once();
+                }
                 for _ in 0..50 {
                     if !thread_running.load(Ordering::SeqCst) {
                         break;
@@ -435,11 +473,24 @@ impl DefaultWorkerService {
             claimed: true,
             stopping,
             xray: xray_child,
+            #[cfg(test)]
+            xray_disabled: !xray_enabled,
         }
     }
     #[allow(dead_code)]
     pub fn manager(&self) -> &DefaultWorkerManager {
         &self.manager
+    }
+    #[cfg(test)]
+    pub(crate) fn xray_enabled(&self) -> bool {
+        !self.xray_disabled
+    }
+    #[cfg(test)]
+    pub(crate) fn xray_running(&self) -> bool {
+        self.xray.lock().unwrap().is_some()
+    }
+    pub(crate) fn is_active(&self) -> bool {
+        self.claimed
     }
     pub fn shutdown(&mut self) -> io::Result<()> {
         if !self.claimed {
@@ -1327,7 +1378,6 @@ impl Drop for DefaultWorkerManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    static SERVICE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn five_default_workers_are_stable_enabled_and_collision_free() {
@@ -1446,7 +1496,7 @@ mod tests {
 
     #[test]
     fn default_only_service_starts_supported_workers_and_shuts_them_down() {
-        let _guard = SERVICE_TEST_LOCK.lock().unwrap();
+        let _guard = DEFAULT_SERVICE_TEST_LOCK.lock().unwrap();
         let root =
             std::env::temp_dir().join(format!("chetor-default-service-{}", std::process::id()));
         let manager = Arc::new(DefaultWorkerManager::with_executable(
@@ -1481,7 +1531,7 @@ mod tests {
 
     #[test]
     fn default_only_service_all_disabled_creates_no_children() {
-        let _guard = SERVICE_TEST_LOCK.lock().unwrap();
+        let _guard = DEFAULT_SERVICE_TEST_LOCK.lock().unwrap();
         let root = std::env::temp_dir().join(format!("chetor-default-off-{}", std::process::id()));
         let mut settings = Settings::default();
         settings.default_worker_direct_enabled = false;
