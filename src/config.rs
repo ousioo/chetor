@@ -29,6 +29,11 @@ pub struct Settings {
     pub network_identity_id: Option<String>,
     pub network_probe_destinations: String,
     pub quarantine_retest_interval_seconds: u64,
+    pub dns_query_timeout_seconds: u64,
+    pub dns_resolution_timeout_seconds: u64,
+    pub tor_socks_connect_timeout_seconds: u64,
+    pub tor_socks_handshake_timeout_seconds: u64,
+    pub worker_connectivity_probe_timeout_seconds: u64,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -58,6 +63,11 @@ impl Default for Settings {
             network_identity_id: None,
             network_probe_destinations: "1.1.1.1:443,8.8.8.8:443,9.9.9.9:443".into(),
             quarantine_retest_interval_seconds: 1800,
+            dns_query_timeout_seconds: 30,
+            dns_resolution_timeout_seconds: 60,
+            tor_socks_connect_timeout_seconds: 30,
+            tor_socks_handshake_timeout_seconds: 30,
+            worker_connectivity_probe_timeout_seconds: 90,
         }
     }
 }
@@ -193,6 +203,24 @@ impl Settings {
                         )
                     })?;
                 }
+                "dns_query_timeout_seconds" => {
+                    s.dns_query_timeout_seconds = parse_timeout(v, "DNS query timeout")?
+                }
+                "dns_resolution_timeout_seconds" => {
+                    s.dns_resolution_timeout_seconds = parse_timeout(v, "DNS resolution timeout")?
+                }
+                "tor_socks_connect_timeout_seconds" => {
+                    s.tor_socks_connect_timeout_seconds =
+                        parse_timeout(v, "Tor SOCKS connect timeout")?
+                }
+                "tor_socks_handshake_timeout_seconds" => {
+                    s.tor_socks_handshake_timeout_seconds =
+                        parse_timeout(v, "Tor SOCKS handshake timeout")?
+                }
+                "worker_connectivity_probe_timeout_seconds" => {
+                    s.worker_connectivity_probe_timeout_seconds =
+                        parse_timeout(v, "worker probe timeout")?
+                }
                 _ => {}
             }
         }
@@ -307,6 +335,27 @@ impl Settings {
                         .parse()
                         .map_err(|_| "invalid quarantine retest interval")?;
                 }
+                "dns_query_timeout_seconds" => {
+                    next.dns_query_timeout_seconds =
+                        v.parse().map_err(|_| "invalid DNS query timeout")?
+                }
+                "dns_resolution_timeout_seconds" => {
+                    next.dns_resolution_timeout_seconds =
+                        v.parse().map_err(|_| "invalid DNS resolution timeout")?
+                }
+                "tor_socks_connect_timeout_seconds" => {
+                    next.tor_socks_connect_timeout_seconds =
+                        v.parse().map_err(|_| "invalid Tor SOCKS connect timeout")?
+                }
+                "tor_socks_handshake_timeout_seconds" => {
+                    next.tor_socks_handshake_timeout_seconds = v
+                        .parse()
+                        .map_err(|_| "invalid Tor SOCKS handshake timeout")?
+                }
+                "worker_connectivity_probe_timeout_seconds" => {
+                    next.worker_connectivity_probe_timeout_seconds =
+                        v.parse().map_err(|_| "invalid worker probe timeout")?
+                }
                 _ => return Err(format!("unknown setting: {}", k.trim())),
             }
         }
@@ -360,11 +409,27 @@ impl Settings {
         if !(1..=86_400).contains(&self.quarantine_retest_interval_seconds) {
             return Err("quarantine retest interval must be 1..=86400 seconds".into());
         }
+        if !(1..=60).contains(&self.dns_query_timeout_seconds)
+            || !(1..=120).contains(&self.dns_resolution_timeout_seconds)
+            || self.dns_resolution_timeout_seconds < self.dns_query_timeout_seconds
+            || !(1..=120).contains(&self.tor_socks_connect_timeout_seconds)
+            || !(1..=120).contains(&self.tor_socks_handshake_timeout_seconds)
+            || !(1..=180).contains(&self.worker_connectivity_probe_timeout_seconds)
+        {
+            return Err(
+                "DNS, Tor SOCKS, and worker probe timeouts exceed their valid bounds".into(),
+            );
+        }
         Ok(())
     }
     pub fn as_toml(&self) -> String {
-        format!("health_check_seconds = {}\nfailure_threshold = {}\nslow_latency_ms = {}\nexcellent_latency_ms = {}\nslow_checks_threshold = {}\nrecovery_success_checks = {}\nbootstrap_timeout_seconds = {}\nauto_remove_low_score = {}\nauto_remove_min_tests = {}\nauto_remove_below_score = {}\ntester_interval_seconds = {}\nbridge_cooldown_seconds = {}\nautomatic_rotation = {}\nselection_strategy = \"{}\"\ndefault_worker_direct_enabled = {}\ndefault_worker_obfs4_enabled = {}\ndefault_worker_snowflake_enabled = {}\ndefault_worker_snowflake_amp_enabled = {}\ndefault_worker_meek_enabled = {}\nrestart_cooldown_seconds = {}\ncustom_serving_workers = {}\ncustom_tester_workers = {}\nnetwork_identity_id = \"{}\"\nnetwork_probe_destinations = \"{}\"\nquarantine_retest_interval_seconds = {}\n",self.health_check_seconds,self.failure_threshold,self.slow_latency_ms,self.excellent_latency_ms,self.slow_checks_threshold,self.recovery_success_checks,self.bootstrap_timeout_seconds,self.auto_remove_low_score,self.auto_remove_min_tests,self.auto_remove_below_score,self.tester_interval_seconds,self.bridge_cooldown_seconds,self.automatic_rotation,self.selection_strategy,self.default_worker_direct_enabled,self.default_worker_obfs4_enabled,self.default_worker_snowflake_enabled,self.default_worker_snowflake_amp_enabled,self.default_worker_meek_enabled,self.restart_cooldown_seconds,self.custom_serving_workers,self.custom_tester_workers,self.network_identity_id.as_deref().unwrap_or(""),self.network_probe_destinations,self.quarantine_retest_interval_seconds)
+        format!("health_check_seconds = {}\nfailure_threshold = {}\nslow_latency_ms = {}\nexcellent_latency_ms = {}\nslow_checks_threshold = {}\nrecovery_success_checks = {}\nbootstrap_timeout_seconds = {}\nauto_remove_low_score = {}\nauto_remove_min_tests = {}\nauto_remove_below_score = {}\ntester_interval_seconds = {}\nbridge_cooldown_seconds = {}\nautomatic_rotation = {}\nselection_strategy = \"{}\"\ndefault_worker_direct_enabled = {}\ndefault_worker_obfs4_enabled = {}\ndefault_worker_snowflake_enabled = {}\ndefault_worker_snowflake_amp_enabled = {}\ndefault_worker_meek_enabled = {}\nrestart_cooldown_seconds = {}\ncustom_serving_workers = {}\ncustom_tester_workers = {}\nnetwork_identity_id = \"{}\"\nnetwork_probe_destinations = \"{}\"\nquarantine_retest_interval_seconds = {}\ndns_query_timeout_seconds = {}\ndns_resolution_timeout_seconds = {}\ntor_socks_connect_timeout_seconds = {}\ntor_socks_handshake_timeout_seconds = {}\nworker_connectivity_probe_timeout_seconds = {}\n",self.health_check_seconds,self.failure_threshold,self.slow_latency_ms,self.excellent_latency_ms,self.slow_checks_threshold,self.recovery_success_checks,self.bootstrap_timeout_seconds,self.auto_remove_low_score,self.auto_remove_min_tests,self.auto_remove_below_score,self.tester_interval_seconds,self.bridge_cooldown_seconds,self.automatic_rotation,self.selection_strategy,self.default_worker_direct_enabled,self.default_worker_obfs4_enabled,self.default_worker_snowflake_enabled,self.default_worker_snowflake_amp_enabled,self.default_worker_meek_enabled,self.restart_cooldown_seconds,self.custom_serving_workers,self.custom_tester_workers,self.network_identity_id.as_deref().unwrap_or(""),self.network_probe_destinations,self.quarantine_retest_interval_seconds,self.dns_query_timeout_seconds,self.dns_resolution_timeout_seconds,self.tor_socks_connect_timeout_seconds,self.tor_socks_handshake_timeout_seconds,self.worker_connectivity_probe_timeout_seconds)
     }
+}
+fn parse_timeout(value: &str, label: &str) -> io::Result<u64> {
+    value
+        .parse()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, format!("invalid {label}")))
 }
 pub fn save(path: &Path, s: &Settings) -> io::Result<()> {
     if let Some(p) = path.parent() {
@@ -392,6 +457,38 @@ mod tests {
         assert_eq!(Settings::load(&p).unwrap(), s);
         assert!(s.update("failure_threshold=0").is_err());
         let _ = fs::remove_file(p);
+    }
+
+    #[test]
+    fn network_deadline_defaults_validate_and_persist() {
+        let path =
+            std::env::temp_dir().join(format!("chetor-timeouts-{}.toml", std::process::id()));
+        let mut settings = Settings::default();
+        assert_eq!(settings.dns_query_timeout_seconds, 30);
+        assert_eq!(settings.dns_resolution_timeout_seconds, 60);
+        assert_eq!(settings.tor_socks_connect_timeout_seconds, 30);
+        assert_eq!(settings.tor_socks_handshake_timeout_seconds, 30);
+        assert_eq!(settings.worker_connectivity_probe_timeout_seconds, 90);
+        settings.update("dns_query_timeout_seconds=45\ndns_resolution_timeout_seconds=60\ntor_socks_connect_timeout_seconds=60\ntor_socks_handshake_timeout_seconds=60\nworker_connectivity_probe_timeout_seconds=120").unwrap();
+        save(&path, &settings).unwrap();
+        assert_eq!(Settings::load(&path).unwrap(), settings);
+        for invalid in [
+            "dns_query_timeout_seconds=0",
+            "dns_query_timeout_seconds=61",
+            "dns_resolution_timeout_seconds=30",
+            "dns_resolution_timeout_seconds=121",
+            "tor_socks_connect_timeout_seconds=121",
+            "tor_socks_handshake_timeout_seconds=121",
+            "worker_connectivity_probe_timeout_seconds=181",
+        ] {
+            assert!(settings.update(invalid).is_err(), "accepted {invalid}");
+        }
+        fs::write(&path, "dns_query_timeout_seconds=bad\n").unwrap();
+        assert_eq!(
+            Settings::load(&path).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        let _ = fs::remove_file(path);
     }
 
     #[test]

@@ -18,18 +18,33 @@ pub struct CustomWorkerSupervisor {
     adapters: Mutex<Vec<Option<crate::dns_adapter::AdapterHandle>>>,
     starts: Mutex<()>,
     slots: usize,
+    adapter_timeouts: crate::dns_adapter::AdapterTimeouts,
     stopping: AtomicBool,
 }
 
 impl CustomWorkerSupervisor {
-    pub fn new(root: impl Into<PathBuf>, slots: usize) -> Self {
-        Self::with_executable(root, "tor", slots)
+    pub fn with_timeouts(
+        root: impl Into<PathBuf>,
+        slots: usize,
+        adapter_timeouts: crate::dns_adapter::AdapterTimeouts,
+    ) -> Self {
+        Self::with_executable_and_timeouts(root, "tor", slots, adapter_timeouts)
     }
 
+    #[cfg(test)]
     fn with_executable(
         root: impl Into<PathBuf>,
         executable: impl Into<PathBuf>,
         slots: usize,
+    ) -> Self {
+        Self::with_executable_and_timeouts(root, executable, slots, Default::default())
+    }
+
+    fn with_executable_and_timeouts(
+        root: impl Into<PathBuf>,
+        executable: impl Into<PathBuf>,
+        slots: usize,
+        adapter_timeouts: crate::dns_adapter::AdapterTimeouts,
     ) -> Self {
         Self {
             root: root.into(),
@@ -38,6 +53,7 @@ impl CustomWorkerSupervisor {
             adapters: Mutex::new((0..slots).map(|_| None).collect()),
             starts: Mutex::new(()),
             slots,
+            adapter_timeouts,
             stopping: AtomicBool::new(false),
         }
     }
@@ -251,13 +267,15 @@ impl CustomWorkerSupervisor {
         }
         adapters[index].take();
         let config = crate::dns_adapter::AdapterConfig {
+            worker_id: format!("custom-{worker}", worker = index + 1),
             bind: ([127, 0, 0, 1], adapter_port).into(),
             tor_dns: ([127, 0, 0, 1], dns_port).into(),
             tor_socks: ([127, 0, 0, 1], socks_port).into(),
             max_connections: 32,
-            dns_timeout: std::time::Duration::from_secs(2),
-            connect_timeout: std::time::Duration::from_secs(5),
-            handshake_timeout: std::time::Duration::from_secs(5),
+            dns_timeout: self.adapter_timeouts.dns_query,
+            dns_resolution_timeout: self.adapter_timeouts.dns_resolution,
+            connect_timeout: self.adapter_timeouts.tor_socks_connect,
+            handshake_timeout: self.adapter_timeouts.tor_socks_handshake,
         };
         match crate::dns_adapter::start(config) {
             Ok(adapter) => {

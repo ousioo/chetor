@@ -11,7 +11,7 @@ use crate::{
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fs, io,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Child,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -123,6 +123,12 @@ impl Manager {
         sort_testing_queue(&mut queue, &scores, &inherited_scores);
         let serving_workers = settings.custom_serving_workers;
         let tester_workers = settings.custom_tester_workers;
+        let adapter_timeouts = crate::dns_adapter::AdapterTimeouts {
+            dns_query: Duration::from_secs(settings.dns_query_timeout_seconds),
+            dns_resolution: Duration::from_secs(settings.dns_resolution_timeout_seconds),
+            tor_socks_connect: Duration::from_secs(settings.tor_socks_connect_timeout_seconds),
+            tor_socks_handshake: Duration::from_secs(settings.tor_socks_handshake_timeout_seconds),
+        };
         let workers = (1..=serving_workers + tester_workers)
             .map(|id| Worker::new_with_role(id, id > serving_workers))
             .collect();
@@ -147,8 +153,11 @@ impl Manager {
         };
         save_scores(&score_path, &scores)?;
         let started = now();
-        let supervisor =
-            CustomWorkerSupervisor::new(root.clone(), serving_workers + tester_workers);
+        let supervisor = CustomWorkerSupervisor::with_timeouts(
+            root.clone(),
+            serving_workers + tester_workers,
+            adapter_timeouts,
+        );
         Ok(Self {
             root,
             serving_workers,
@@ -862,7 +871,35 @@ impl Manager {
             }
             self.refresh_network_identity();
             self.assess_network_health();
-            let probes = (1..=self.serving_workers)
+            let exits = self.supervisor.reap_exited(1..=self.serving_workers);
+            if !exits.is_empty() {
+                let mut state = self.inner.lock().unwrap();
+                for id in &exits {
+                    let worker = &mut state.workers[id - 1];
+                    worker.status = "disconnected".into();
+                    worker.reliability_state = "disconnected".into();
+                    worker.bootstrap = 0;
+                    worker.stage = "process-exited".into();
+                    state.events.push(format!("Tor {id} process exited"));
+                    if state.settings.automatic_rotation {
+                        self.pending_rotations
+                            .lock()
+                            .unwrap()
+                            .insert(*id, "process-exit");
+                    }
+                }
+                drop(state);
+                self.publish_update();
+            }
+            let alive_assigned = {
+                let state = self.inner.lock().unwrap();
+                (1..=self.serving_workers)
+                    .filter(|id| state.workers[id - 1].bridge_id.is_some())
+                    .filter(|id| self.supervisor.process_alive(*id).unwrap_or(false))
+                    .collect::<Vec<_>>()
+            };
+            let probes = alive_assigned
+                .into_iter()
                 .map(|id| {
                     let root = self.root.clone();
                     let manager = Arc::clone(&self);
@@ -872,8 +909,19 @@ impl Manager {
                             (state.network_generation, state.network_health.generation)
                         };
                         let (pct, circuit) = worker::control_status(&root, id);
-                        let result =
-                            worker::probe_many(19059 + id as u16, 1, Duration::from_secs(8));
+                        let timeout = manager
+                            .inner
+                            .lock()
+                            .unwrap()
+                            .settings
+                            .worker_connectivity_probe_timeout_seconds;
+                        let result = worker::probe_many_cancellable(
+                            Path::new("curl"),
+                            19059 + id as u16,
+                            1,
+                            Duration::from_secs(timeout),
+                            &manager.running,
+                        );
                         manager.record_health(
                             id,
                             pct,
@@ -887,10 +935,6 @@ impl Manager {
                 .collect::<Vec<_>>();
             for probe in probes {
                 let _ = probe.join();
-            }
-            let exits = self.supervisor.reap_exited(1..=self.serving_workers);
-            for id in exits {
-                self.event(format!("Tor {id} process exited"));
             }
             let quarantined_workers = {
                 let state = self.inner.lock().unwrap();
@@ -1104,11 +1148,13 @@ impl Manager {
             );
             (worker.bridge_id.clone(), effect, score_permitted)
         };
-        if score_permitted {
+        if score_permitted || effect.score.is_some_and(MeasurementKind::successful) {
             if let (Some(key), Some(kind)) = (bridge_id.as_ref(), effect.score) {
                 let mut state = self.inner.lock().unwrap();
                 if state.network_generation == network_generation
-                    && state.network_health.permits_measurements(health_generation)
+                    && state.network_health.generation == health_generation
+                    && (state.network_health.permits_measurements(health_generation)
+                        || kind.successful())
                 {
                     if let Some(score) = state.scores.get_mut(key) {
                         score.record(kind, effect.latency_ms, now, false);
@@ -1118,7 +1164,7 @@ impl Manager {
             }
         }
         let automatic_rotation = self.inner.lock().unwrap().settings.automatic_rotation;
-        if effect.rotate && automatic_rotation {
+        if score_permitted && effect.rotate && automatic_rotation {
             self.pending_rotations
                 .lock()
                 .unwrap()
@@ -1312,7 +1358,13 @@ impl Manager {
             drop(state);
             self.publish_update();
         }
-        let summary = worker::probe_many(19059 + worker_id as u16, 3, Duration::from_secs(12));
+        let summary = worker::probe_many_cancellable(
+            Path::new("curl"),
+            19059 + worker_id as u16,
+            3,
+            Duration::from_secs(settings.worker_connectivity_probe_timeout_seconds),
+            &self.running,
+        );
         let latency = summary.representative_latency_ms();
         let kind = if !summary.connected(2) {
             MeasurementKind::ConnectionFailure
@@ -1519,73 +1571,45 @@ pub fn apply_health_sample(
     }
     worker.bootstrap = 100;
     let Some(ms) = latency else {
-        worker.status = "disconnected".into();
         worker.connection_failures = worker.connection_failures.saturating_add(1);
         worker.failures = worker.failures.saturating_add(1);
-        if worker.reliability_state == "recovering" {
-            worker.reliability_state = "slow".into();
-            worker.slow_checks = 0;
-            worker.recovery_checks = 0;
-            effect.score = Some(MeasurementKind::RecoveryFailed);
-            effect.rotate = true;
-            effect.reason = Some("recovery-connectivity-failed");
-        } else {
+        effect.score = Some(MeasurementKind::ConnectionFailure);
+        if worker.connection_failures >= settings.failure_threshold {
+            worker.status = "disconnected".into();
             worker.reliability_state = "disconnected".into();
-            effect.score = Some(MeasurementKind::ConnectionFailure);
-            effect.rotate = worker.connection_failures >= settings.failure_threshold;
+            effect.rotate = true;
             effect.reason = Some("connection-failure-threshold");
+        } else {
+            // Keep a previously serving worker eligible through transient failures.
+            worker.status = "suspect".into();
         }
         return effect;
     };
     worker.connection_failures = 0;
     worker.failures = 0;
-    if worker.reliability_state == "recovering" {
-        if ms < settings.excellent_latency_ms {
-            worker.recovery_checks = worker.recovery_checks.saturating_add(1);
-            worker.status = "recovering".into();
-            effect.score = Some(MeasurementKind::Excellent);
-            if worker.recovery_checks >= settings.recovery_success_checks as u8 {
-                worker.reliability_state = "healthy".into();
-                worker.status = "healthy".into();
-                worker.slow_checks = 0;
-                worker.recovery_checks = 0;
-            }
-        } else {
-            worker.reliability_state = "slow".into();
-            worker.status = "recovery-failed".into();
-            worker.slow_checks = 0;
-            worker.recovery_checks = 0;
-            effect.score = Some(MeasurementKind::RecoveryFailed);
-            effect.rotate = true;
-            effect.reason = Some("failed-slow-recovery");
-        }
-        return effect;
-    }
-    if ms > settings.slow_latency_ms {
-        worker.slow_checks = worker.slow_checks.saturating_add(1);
-        worker.status = "slow".into();
-        worker.reliability_state = "slow".into();
-        effect.score = Some(MeasurementKind::Slow);
-        if worker.slow_checks >= settings.slow_checks_threshold as u8 {
-            worker.reliability_state = "recovering".into();
-            worker.status = "recovering".into();
-            worker.recovery_checks = 0;
-        }
+    worker.slow_checks = 0;
+    worker.recovery_checks = 0;
+    worker.status = if ms > settings.slow_latency_ms {
+        "slow"
+    } else if ms < settings.excellent_latency_ms {
+        "healthy"
     } else {
-        worker.slow_checks = 0;
-        worker.status = if ms < settings.excellent_latency_ms {
-            "healthy"
-        } else {
-            "acceptable"
-        }
-        .into();
-        worker.reliability_state = worker.status.clone();
-        effect.score = Some(if ms < settings.excellent_latency_ms {
-            MeasurementKind::Excellent
-        } else {
-            MeasurementKind::Acceptable
-        });
+        "acceptable"
     }
+    .into();
+    // Slow success remains serving-eligible; latency informs ranking only.
+    worker.reliability_state = if ms < settings.excellent_latency_ms {
+        "healthy".into()
+    } else {
+        "acceptable".into()
+    };
+    effect.score = Some(if ms > settings.slow_latency_ms {
+        MeasurementKind::Slow
+    } else if ms < settings.excellent_latency_ms {
+        MeasurementKind::Excellent
+    } else {
+        MeasurementKind::Acceptable
+    });
     effect
 }
 fn initial_assignments(
@@ -1767,7 +1791,7 @@ fn quarantine_reason(state: &Inner, bridge_id: &str, now: u64) -> Option<String>
     })
 }
 fn settings_json(s: &Settings) -> String {
-    format!("{{\"health_check_seconds\":{},\"failure_threshold\":{},\"slow_latency_ms\":{},\"excellent_latency_ms\":{},\"slow_checks_threshold\":{},\"recovery_success_checks\":{},\"bootstrap_timeout_seconds\":{},\"auto_remove_low_score\":{},\"auto_remove_min_tests\":{},\"auto_remove_below_score\":{},\"tester_interval_seconds\":{},\"bridge_cooldown_seconds\":{},\"automatic_rotation\":{},\"selection_strategy\":\"{}\",\"custom_serving_workers\":{},\"custom_tester_workers\":{},\"network_probe_destinations\":\"{}\",\"quarantine_retest_interval_seconds\":{}}}", s.health_check_seconds,s.failure_threshold,s.slow_latency_ms,s.excellent_latency_ms,s.slow_checks_threshold,s.recovery_success_checks,s.bootstrap_timeout_seconds,s.auto_remove_low_score,s.auto_remove_min_tests,s.auto_remove_below_score,s.tester_interval_seconds,s.bridge_cooldown_seconds,s.automatic_rotation,esc(&s.selection_strategy),s.custom_serving_workers,s.custom_tester_workers,esc(&s.network_probe_destinations),s.quarantine_retest_interval_seconds)
+    format!("{{\"health_check_seconds\":{},\"failure_threshold\":{},\"slow_latency_ms\":{},\"excellent_latency_ms\":{},\"slow_checks_threshold\":{},\"recovery_success_checks\":{},\"bootstrap_timeout_seconds\":{},\"auto_remove_low_score\":{},\"auto_remove_min_tests\":{},\"auto_remove_below_score\":{},\"tester_interval_seconds\":{},\"bridge_cooldown_seconds\":{},\"automatic_rotation\":{},\"selection_strategy\":\"{}\",\"custom_serving_workers\":{},\"custom_tester_workers\":{},\"network_probe_destinations\":\"{}\",\"quarantine_retest_interval_seconds\":{},\"dns_query_timeout_seconds\":{},\"dns_resolution_timeout_seconds\":{},\"tor_socks_connect_timeout_seconds\":{},\"tor_socks_handshake_timeout_seconds\":{},\"worker_connectivity_probe_timeout_seconds\":{}}}", s.health_check_seconds,s.failure_threshold,s.slow_latency_ms,s.excellent_latency_ms,s.slow_checks_threshold,s.recovery_success_checks,s.bootstrap_timeout_seconds,s.auto_remove_low_score,s.auto_remove_min_tests,s.auto_remove_below_score,s.tester_interval_seconds,s.bridge_cooldown_seconds,s.automatic_rotation,esc(&s.selection_strategy),s.custom_serving_workers,s.custom_tester_workers,esc(&s.network_probe_destinations),s.quarantine_retest_interval_seconds,s.dns_query_timeout_seconds,s.dns_resolution_timeout_seconds,s.tor_socks_connect_timeout_seconds,s.tor_socks_handshake_timeout_seconds,s.worker_connectivity_probe_timeout_seconds)
 }
 fn network_health_name(state: NetworkHealthState) -> &'static str {
     match state {
@@ -2336,31 +2360,23 @@ mod tests {
     }
 
     #[test]
-    fn three_slow_checks_start_two_check_recovery() {
+    fn high_latency_success_stays_eligible_and_only_affects_ranking() {
         let mut w = started_worker(1);
         for t in 1..=3 {
-            let _ = sample(&mut w, Some(1501), 100 + t);
+            let effect = sample(&mut w, Some(30_000), 100 + t);
+            assert!(!effect.rotate);
+            assert_eq!(effect.score, Some(MeasurementKind::Slow));
         }
-        assert_eq!(w.reliability_state, "recovering");
-        assert_eq!(w.slow_checks, 3);
-        let _ = sample(&mut w, Some(999), 104);
-        assert_eq!(w.recovery_checks, 1);
-        assert_eq!(w.reliability_state, "recovering");
-        let _ = sample(&mut w, Some(999), 105);
-        assert_eq!(w.reliability_state, "healthy");
-        assert_eq!(w.recovery_checks, 0);
+        assert_eq!(w.reliability_state, "acceptable");
     }
 
     #[test]
-    fn failed_recovery_rotates_and_three_connection_failures_rotate() {
+    fn successful_latency_never_rotates_but_three_failures_can_rotate() {
         let mut slow = started_worker(1);
         for t in 1..=3 {
-            let _ = sample(&mut slow, Some(1700), 100 + t);
+            assert!(!sample(&mut slow, Some(30_000), 100 + t).rotate);
         }
-        let effect = sample(&mut slow, Some(1000), 104);
-        assert!(effect.rotate);
-        assert_eq!(effect.score, Some(MeasurementKind::RecoveryFailed));
-        assert_eq!(effect.score.unwrap().delta(), -10);
+        assert_eq!(slow.reliability_state, "acceptable");
 
         let mut disconnected = started_worker(2);
         assert!(!sample(&mut disconnected, None, 101).rotate);
@@ -3143,6 +3159,14 @@ mod tests {
             let mut state = manager.inner.lock().unwrap();
             let bridge_id = state.bridges[0].safe_id();
             state.workers[0].bridge_id = Some(bridge_id.clone());
+            state.workers[0].reliability_state = "healthy".into();
+            state.workers[0].status = "healthy".into();
+            state.scores.get_mut(&bridge_id).unwrap().record(
+                MeasurementKind::Excellent,
+                Some(500),
+                now(),
+                false,
+            );
             mark_network_available(&mut state.network_health);
             (
                 bridge_id,
@@ -3150,23 +3174,96 @@ mod tests {
                 state.network_health.generation,
             )
         };
+        assert_eq!(manager.eligible_custom_xray_workers().len(), 1);
+        for failure in 1..=3 {
+            manager.record_health(
+                1,
+                100,
+                true,
+                ProbeSummary {
+                    latency_samples_ms: Vec::new(),
+                    failures: 1,
+                },
+                network_generation,
+                health_generation,
+            );
+            if failure < 3 {
+                assert_eq!(manager.eligible_custom_xray_workers().len(), 1);
+            }
+        }
+        let state = manager.inner.lock().unwrap();
+        assert_eq!(state.scores[&bridge_id].connection_failures, 3);
+        assert_eq!(state.workers[0].reliability_state, "disconnected");
+        drop(state);
+        assert!(manager.eligible_custom_xray_workers().is_empty());
+        drop(manager);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn direct_network_outage_does_not_penalize_successful_tor_worker() {
+        let root = std::env::temp_dir().join(format!(
+            "chetor-direct-outage-tor-ok-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("config")).unwrap();
+        fs::write(
+            root.join("config/bridges.txt"),
+            "obfs4 relay.example:443 cert=fixture iat-mode=0\n",
+        )
+        .unwrap();
+        let manager = Manager::load(root.clone()).unwrap();
+        let (bridge_id, network_generation, health_generation) = {
+            let mut state = manager.inner.lock().unwrap();
+            let bridge_id = state.bridges[0].safe_id();
+            state.workers[0].bridge_id = Some(bridge_id.clone());
+            state.workers[0].status = "healthy".into();
+            state.workers[0].reliability_state = "healthy".into();
+            state.scores.get_mut(&bridge_id).unwrap().record(
+                MeasurementKind::Excellent,
+                Some(400),
+                now(),
+                false,
+            );
+            for tick in 1..=network_health::FAILURE_THRESHOLD {
+                state.network_health.observe(
+                    network_health::ProbeRound {
+                        succeeded: 0,
+                        failed: 3,
+                    },
+                    tick as u64,
+                );
+            }
+            (
+                bridge_id,
+                state.network_generation,
+                state.network_health.generation,
+            )
+        };
+        assert_eq!(
+            manager.inner.lock().unwrap().network_health.state,
+            NetworkHealthState::Unavailable
+        );
         manager.record_health(
             1,
             100,
             true,
             ProbeSummary {
-                latency_samples_ms: Vec::new(),
-                failures: 1,
+                latency_samples_ms: vec![30_000],
+                failures: 0,
             },
             network_generation,
             health_generation,
         );
         let state = manager.inner.lock().unwrap();
-        assert_eq!(state.scores[&bridge_id].connection_failures, 1);
-        assert_eq!(state.workers[0].reliability_state, "disconnected");
+        assert!(state.scores[&bridge_id].successes >= 2);
+        assert_eq!(state.scores[&bridge_id].connection_failures, 0);
+        assert_eq!(state.workers[0].reliability_state, "acceptable");
         drop(state);
-        assert!(manager.eligible_custom_xray_workers().is_empty());
-        drop(manager);
+        assert_eq!(manager.eligible_custom_xray_workers().len(), 1);
+        assert!(manager.pending_rotations.lock().unwrap().is_empty());
+        manager.shutdown();
         let _ = fs::remove_dir_all(root);
     }
 
@@ -3254,14 +3351,14 @@ mod tests {
         assert_eq!(state.workers[1].rotations, 0);
         assert_eq!(state.workers[0].reliability_state, "disconnected");
         drop(state);
-        assert_eq!(manager.pending_rotations.lock().unwrap().len(), 2);
+        assert!(manager.pending_rotations.lock().unwrap().is_empty());
         assert!(manager.eligible_custom_xray_workers().is_empty());
         {
             let mut state = manager.inner.lock().unwrap();
             mark_network_available(&mut state.network_health);
             let mut pending = manager.pending_rotations.lock().unwrap();
-            assert_eq!(take_pending_rotation(&state, &mut pending).unwrap().0, 1);
-            assert_eq!(pending.len(), 1);
+            assert!(take_pending_rotation(&state, &mut pending).is_none());
+            assert!(pending.is_empty());
         }
         drop(manager);
         let _ = fs::remove_dir_all(root);

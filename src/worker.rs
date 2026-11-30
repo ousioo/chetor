@@ -4,6 +4,7 @@ use std::{
     net::{TcpStream, ToSocketAddrs},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 
@@ -273,14 +274,31 @@ impl ProbeSummary {
         Some(values[values.len() / 2])
     }
 }
-pub fn probe_many(port: u16, count: usize, timeout: Duration) -> ProbeSummary {
+pub fn probe_many_cancellable(
+    curl: &Path,
+    port: u16,
+    count: usize,
+    timeout: Duration,
+    stopping: &AtomicBool,
+) -> ProbeSummary {
     let mut summary = ProbeSummary::default();
     for _ in 0..count {
+        if stopping.load(Ordering::Acquire) {
+            break;
+        }
         let start = Instant::now();
-        let out = Command::new("curl")
+        let mut command = Command::new(curl);
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        let child = command
             .args([
                 "-q",
                 "-fsS",
+                "--connect-timeout",
+                &timeout.as_secs().to_string(),
                 "--max-time",
                 &timeout.as_secs().to_string(),
                 "--proxy",
@@ -291,17 +309,59 @@ pub fn probe_many(port: u16, count: usize, timeout: Duration) -> ProbeSummary {
             ])
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .output();
-        match out {
-            Ok(out)
-                if out.status.success()
-                    && String::from_utf8_lossy(&out.stdout).contains("\"IsTor\":true") =>
-            {
-                summary
-                    .latency_samples_ms
-                    .push(start.elapsed().as_millis() as u64);
+            .spawn();
+        match child {
+            Ok(child) => {
+                let deadline = Instant::now() + timeout;
+                let mut child = Some(child);
+                let status = loop {
+                    if stopping.load(Ordering::Acquire) {
+                        if let Some(child) = child.take() {
+                            let _ = terminate_child(child);
+                        }
+                        break None;
+                    }
+                    match child.as_mut().expect("probe child is owned").try_wait() {
+                        Ok(Some(status)) => break Some(status),
+                        Ok(None) if Instant::now() < deadline => {
+                            std::thread::sleep(Duration::from_millis(50))
+                        }
+                        Ok(None) => {
+                            if let Some(child) = child.take() {
+                                let _ = terminate_child(child);
+                            }
+                            break None;
+                        }
+                        Err(_) => {
+                            if let Some(child) = child.take() {
+                                let _ = terminate_child(child);
+                            }
+                            break None;
+                        }
+                    }
+                };
+                let output = match (status, child.take()) {
+                    (Some(status), Some(child)) => {
+                        child.wait_with_output().ok().map(|out| (status, out))
+                    }
+                    _ => None,
+                };
+                if let Some((status, output)) = output {
+                    if status.success()
+                        && output.status.success()
+                        && String::from_utf8_lossy(&output.stdout).contains("\"IsTor\":true")
+                    {
+                        summary
+                            .latency_samples_ms
+                            .push(start.elapsed().as_millis() as u64);
+                    } else {
+                        summary.failures = summary.failures.saturating_add(1);
+                    }
+                } else {
+                    summary.failures = summary.failures.saturating_add(1);
+                }
             }
-            _ => summary.failures = summary.failures.saturating_add(1),
+            Err(_) => summary.failures = summary.failures.saturating_add(1),
         }
     }
     summary
@@ -337,4 +397,43 @@ pub fn control_status(root: &Path, id: usize) -> (u8, bool) {
         .unwrap_or(0);
     let circuit = b.contains("status/circuit-established=1") || b.contains("circuit-established=1");
     (pct, circuit)
+}
+
+#[cfg(test)]
+mod reliability_tests {
+    use super::*;
+    use std::{
+        fs,
+        os::unix::fs::PermissionsExt,
+        sync::{atomic::AtomicBool, Arc},
+    };
+
+    #[test]
+    fn worker_probe_cancellation_reaps_synthetic_curl_promptly() {
+        let root = std::env::temp_dir().join(format!("chetor-cancel-probe-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let curl = root.join("curl");
+        fs::write(&curl, "#!/bin/sh\nsleep 30\n").unwrap();
+        fs::set_permissions(&curl, fs::Permissions::from_mode(0o700)).unwrap();
+        let stopping = Arc::new(AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stopping);
+        let worker_curl = curl.clone();
+        let started = Instant::now();
+        let probe = std::thread::spawn(move || {
+            probe_many_cancellable(
+                &worker_curl,
+                20000,
+                1,
+                Duration::from_secs(90),
+                &worker_stop,
+            )
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        stopping.store(true, Ordering::Release);
+        let result = probe.join().unwrap();
+        assert_eq!(result.failures, 1);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let _ = fs::remove_dir_all(root);
+    }
 }

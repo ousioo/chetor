@@ -14,9 +14,10 @@ use std::time::Duration;
 const MAX_DNS_PACKET: usize = 4096;
 const MAX_DNS_RECORDS: usize = 256;
 const MAX_ADDRESS_CANDIDATES: usize = 16;
-const MAX_DNS_TIMEOUT: Duration = Duration::from_secs(2);
-const MAX_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-const MAX_IO_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_DNS_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_DNS_RESOLUTION_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_CONNECT_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_IO_TIMEOUT: Duration = Duration::from_secs(120);
 const IO_POLL: Duration = Duration::from_millis(100);
 const MAX_DAEMON_CONNECTIONS: usize = 128;
 static ACTIVE_DAEMON_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
@@ -30,6 +31,8 @@ pub(crate) fn active_daemon_connections_for_test() -> usize {
 
 #[derive(Clone, Debug)]
 pub struct AdapterConfig {
+    /// Stable internal worker ID; never a destination or secret.
+    pub worker_id: String,
     /// Must be an IPv4 or IPv6 loopback address.
     pub bind: SocketAddr,
     /// This worker's loopback-only Tor DNSPort.
@@ -38,8 +41,97 @@ pub struct AdapterConfig {
     pub tor_socks: SocketAddr,
     pub max_connections: usize,
     pub dns_timeout: Duration,
+    pub dns_resolution_timeout: Duration,
     pub connect_timeout: Duration,
     pub handshake_timeout: Duration,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct AdapterTimeouts {
+    pub dns_query: Duration,
+    pub dns_resolution: Duration,
+    pub tor_socks_connect: Duration,
+    pub tor_socks_handshake: Duration,
+}
+
+impl Default for AdapterTimeouts {
+    fn default() -> Self {
+        Self {
+            dns_query: Duration::from_secs(30),
+            dns_resolution: Duration::from_secs(60),
+            tor_socks_connect: Duration::from_secs(30),
+            tor_socks_handshake: Duration::from_secs(30),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdapterFailureCategory {
+    DnsTimeout,
+    InvalidDnsResponse,
+    ProhibitedAddress,
+    EmptyDnsResponse,
+    UpstreamSocksFailure,
+    WorkerUnavailable,
+    Cancellation,
+}
+
+impl AdapterFailureCategory {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::DnsTimeout => "dns_timeout",
+            Self::InvalidDnsResponse => "invalid_dns_response",
+            Self::ProhibitedAddress => "prohibited_address",
+            Self::EmptyDnsResponse => "empty_dns_response",
+            Self::UpstreamSocksFailure => "upstream_socks_failure",
+            Self::WorkerUnavailable => "worker_unavailable",
+            Self::Cancellation => "cancellation",
+        }
+    }
+}
+
+fn record_failure(
+    config: &AdapterConfig,
+    stage: &str,
+    category: AdapterFailureCategory,
+    elapsed: Duration,
+) {
+    let worker = config.worker_id.as_bytes();
+    let safe_id = if !worker.is_empty()
+        && worker.len() <= 32
+        && worker
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'_'))
+    {
+        config.worker_id.as_str()
+    } else {
+        "unknown"
+    };
+    eprintln!(
+        "dns-adapter failure worker={safe_id} stage={stage} category={} elapsed_ms={}",
+        category.as_str(),
+        elapsed.as_millis()
+    );
+}
+
+fn classify_dns_error(error: &io::Error) -> AdapterFailureCategory {
+    if matches!(
+        error.kind(),
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+    ) {
+        AdapterFailureCategory::DnsTimeout
+    } else {
+        let message = error.to_string();
+        if message.contains("prohibited address") {
+            AdapterFailureCategory::ProhibitedAddress
+        } else if message.contains("no usable address") || message.contains("no address") {
+            AdapterFailureCategory::EmptyDnsResponse
+        } else if error.kind() == io::ErrorKind::InvalidData {
+            AdapterFailureCategory::InvalidDnsResponse
+        } else {
+            AdapterFailureCategory::WorkerUnavailable
+        }
+    }
 }
 
 impl AdapterConfig {
@@ -75,6 +167,8 @@ impl AdapterConfig {
             ));
         }
         if self.dns_timeout > MAX_DNS_TIMEOUT
+            || self.dns_resolution_timeout > MAX_DNS_RESOLUTION_TIMEOUT
+            || self.dns_resolution_timeout < self.dns_timeout
             || self.connect_timeout > MAX_CONNECT_TIMEOUT
             || self.handshake_timeout > MAX_IO_TIMEOUT
         {
@@ -246,32 +340,34 @@ fn handle_client(
     config: &AdapterConfig,
     stop: &AtomicBool,
 ) -> io::Result<()> {
-    set_stream_timeouts(&client, Some(config.handshake_timeout))?;
+    let connection_started = std::time::Instant::now();
+    set_stream_timeouts(&client, Some(IO_POLL))?;
+    let client_deadline = std::time::Instant::now() + config.handshake_timeout;
     let mut hello = [0u8; 2];
-    client.read_exact(&mut hello)?;
+    read_cancellable(&mut client, &mut hello, client_deadline, stop)?;
     if hello[0] != 5 || hello[1] == 0 {
         return Err(invalid_data("invalid SOCKS5 greeting"));
     }
     let mut methods = vec![0; hello[1] as usize];
-    client.read_exact(&mut methods)?;
+    read_cancellable(&mut client, &mut methods, client_deadline, stop)?;
     if !methods.contains(&0) {
-        client.write_all(&[5, 0xff])?;
+        write_cancellable(&mut client, &[5, 0xff], client_deadline, stop)?;
         return Ok(());
     }
-    client.write_all(&[5, 0])?;
+    write_cancellable(&mut client, &[5, 0], client_deadline, stop)?;
 
     let mut head = [0u8; 4];
-    client.read_exact(&mut head)?;
+    read_cancellable(&mut client, &mut head, client_deadline, stop)?;
     if head[0] != 5 || head[2] != 0 || head[1] != 1 {
-        socks_reply(&mut client, 7, None)?;
+        socks_reply(&mut client, 7, None, client_deadline, stop)?;
         return Ok(());
     }
-    let host = read_socks_host(&mut client, head[3])?;
+    let host = read_socks_host(&mut client, head[3], client_deadline, stop)?;
     let mut port = [0u8; 2];
-    client.read_exact(&mut port)?;
+    read_cancellable(&mut client, &mut port, client_deadline, stop)?;
     let port = u16::from_be_bytes(port);
     if port == 0 {
-        socks_reply(&mut client, 1, None)?;
+        socks_reply(&mut client, 1, None, client_deadline, stop)?;
         return Ok(());
     }
 
@@ -282,29 +378,96 @@ fn handle_client(
         false
     };
     if parsed_ip.is_none() && host.ends_with(".onion") && !onion {
-        socks_reply(&mut client, 2, None)?;
+        record_failure(
+            config,
+            "address_policy",
+            AdapterFailureCategory::ProhibitedAddress,
+            connection_started.elapsed(),
+        );
+        socks_reply(&mut client, 2, None, client_deadline, stop)?;
         return Ok(());
     }
 
     let upstream = if let Some(ip) = parsed_ip {
+        let connect_started = std::time::Instant::now();
         let ip = normalize_ip(ip);
         if !is_public_destination(ip) {
-            socks_reply(&mut client, 2, None)?;
+            record_failure(
+                config,
+                "address_policy",
+                AdapterFailureCategory::ProhibitedAddress,
+                connection_started.elapsed(),
+            );
+            socks_reply(&mut client, 2, None, client_deadline, stop)?;
             return Ok(());
         }
-        connect_numeric(config, ip, port, stop, config.connect_timeout)?
+        match connect_numeric(config, ip, port, stop, config.connect_timeout) {
+            Ok(stream) => stream,
+            Err(error) => {
+                record_failure(
+                    config,
+                    "tor_socks",
+                    classify_connect_error(&error, stop),
+                    connect_started.elapsed(),
+                );
+                socks_reply(
+                    &mut client,
+                    socks_error_reply_code(&error),
+                    None,
+                    client_deadline,
+                    stop,
+                )?;
+                return Ok(());
+            }
+        }
     } else if onion {
-        connect_onion(config, &host, port, stop)?
+        let connect_started = std::time::Instant::now();
+        match connect_onion(config, &host, port, stop) {
+            Ok(stream) => stream,
+            Err(error) => {
+                record_failure(
+                    config,
+                    "tor_socks",
+                    classify_connect_error(&error, stop),
+                    connect_started.elapsed(),
+                );
+                socks_reply(
+                    &mut client,
+                    socks_error_reply_code(&error),
+                    None,
+                    client_deadline,
+                    stop,
+                )?;
+                return Ok(());
+            }
+        }
     } else {
+        let dns_started = std::time::Instant::now();
         let addresses = match resolve_through_tor(config, &host, stop) {
             Ok(addresses) => addresses,
-            Err(_) => {
-                socks_reply(&mut client, 4, None)?;
+            Err(error) => {
+                let category = if stop.load(Ordering::Acquire) {
+                    AdapterFailureCategory::Cancellation
+                } else {
+                    classify_dns_error(&error)
+                };
+                record_failure(config, "dns", category, dns_started.elapsed());
+                if category == AdapterFailureCategory::Cancellation {
+                    return Ok(());
+                }
+                let reply = if category == AdapterFailureCategory::ProhibitedAddress {
+                    2
+                } else {
+                    4
+                };
+                socks_reply(&mut client, reply, None, client_deadline, stop)?;
                 return Ok(());
             }
         };
+        let connect_started = std::time::Instant::now();
         let deadline = std::time::Instant::now() + config.connect_timeout;
         let mut connected = None;
+        let mut last_connect_error = None;
         for ip in addresses {
             if stop.load(Ordering::Acquire) {
                 return Ok(());
@@ -313,44 +476,69 @@ fn handle_client(
             if remaining.is_zero() {
                 break;
             }
-            if let Ok(stream) = connect_numeric(config, ip, port, stop, remaining) {
-                connected = Some(stream);
-                break;
+            match connect_numeric(config, ip, port, stop, remaining) {
+                Ok(stream) => {
+                    connected = Some(stream);
+                    break;
+                }
+                Err(error) => last_connect_error = Some(error),
             }
         }
         match connected {
             Some(stream) => stream,
             None => {
-                socks_reply(&mut client, 4, None)?;
+                let error = last_connect_error.unwrap_or_else(|| {
+                    io::Error::new(io::ErrorKind::TimedOut, "Tor SOCKS connection timed out")
+                });
+                let category = classify_connect_error(&error, stop);
+                record_failure(config, "tor_socks", category, connect_started.elapsed());
+                socks_reply(
+                    &mut client,
+                    socks_error_reply_code(&error),
+                    None,
+                    client_deadline,
+                    stop,
+                )?;
                 return Ok(());
             }
         }
     };
 
-    socks_reply(&mut client, 0, Some(upstream.local_addr()?.ip()))?;
+    socks_reply(
+        &mut client,
+        0,
+        Some(upstream.local_addr()?.ip()),
+        client_deadline,
+        stop,
+    )?;
     relay(client, upstream, stop, config.handshake_timeout)
 }
 
-fn read_socks_host(stream: &mut TcpStream, atyp: u8) -> io::Result<String> {
+fn read_socks_host(
+    stream: &mut TcpStream,
+    atyp: u8,
+    deadline: std::time::Instant,
+    stop: &AtomicBool,
+) -> io::Result<String> {
     let bytes = match atyp {
         1 => {
             let mut bytes = [0; 4];
-            stream.read_exact(&mut bytes)?;
+            read_cancellable(stream, &mut bytes, deadline, stop)?;
             bytes.to_vec()
         }
         4 => {
             let mut bytes = [0; 16];
-            stream.read_exact(&mut bytes)?;
+            read_cancellable(stream, &mut bytes, deadline, stop)?;
             bytes.to_vec()
         }
         3 => {
             let mut length = [0];
-            stream.read_exact(&mut length)?;
+            read_cancellable(stream, &mut length, deadline, stop)?;
             if length[0] == 0 {
                 return Err(invalid_data("empty SOCKS5 destination name"));
             }
             let mut bytes = vec![0; length[0] as usize];
-            stream.read_exact(&mut bytes)?;
+            read_cancellable(stream, &mut bytes, deadline, stop)?;
             bytes
         }
         _ => return Err(invalid_data("unsupported SOCKS5 address type")),
@@ -376,6 +564,7 @@ fn resolve_through_tor(
     stop: &AtomicBool,
 ) -> io::Result<Vec<IpAddr>> {
     validate_dns_name(hostname)?;
+    let resolution_deadline = std::time::Instant::now() + config.dns_resolution_timeout;
     let mut addresses = Vec::new();
     let mut got_a_nxdomain = false;
     for qtype in [1u16, 28u16] {
@@ -385,7 +574,20 @@ fn resolve_through_tor(
                 "adapter stopping",
             ));
         }
-        let reply = dns_query(config.tor_dns, hostname, qtype, config.dns_timeout)?;
+        let remaining = resolution_deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "DNS resolution deadline elapsed",
+            ));
+        }
+        let reply = dns_query(
+            config.tor_dns,
+            hostname,
+            qtype,
+            config.dns_timeout.min(remaining),
+            stop,
+        )?;
         if reply.nxdomain {
             got_a_nxdomain |= qtype == 1;
         }
@@ -422,6 +624,7 @@ fn dns_query(
     name: &str,
     qtype: u16,
     timeout: Duration,
+    stop: &AtomicBool,
 ) -> io::Result<DnsReply> {
     let id = random_dns_id()?;
     let request = make_dns_query(name, qtype, id)?;
@@ -432,11 +635,36 @@ fn dns_query(
     };
     let socket = UdpSocket::bind(bind)?;
     socket.connect(server)?;
-    socket.set_read_timeout(Some(timeout))?;
+    socket.set_read_timeout(Some(IO_POLL.min(timeout)))?;
     socket.set_write_timeout(Some(timeout))?;
     socket.send(&request)?;
     let mut response = vec![0u8; u16::MAX as usize];
-    let len = socket.recv(&mut response)?;
+    let deadline = std::time::Instant::now() + timeout;
+    let len = loop {
+        if stop.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "adapter stopping",
+            ));
+        }
+        match socket.recv(&mut response) {
+            Ok(len) => break len,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                if std::time::Instant::now() >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "Tor DNS query timed out",
+                    ));
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    };
     if len > MAX_DNS_PACKET {
         return Err(invalid_data("DNS response exceeds configured packet bound"));
     }
@@ -710,21 +938,12 @@ fn connect_numeric(
             "destination rejected",
         ));
     }
-    let deadline = std::time::Instant::now() + timeout;
     let mut tor = TcpStream::connect_timeout(&config.tor_socks, timeout)?;
-    let handshake_timeout = config
-        .handshake_timeout
-        .min(deadline.saturating_duration_since(std::time::Instant::now()));
-    if handshake_timeout.is_zero() {
-        return Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "Tor SOCKS connection deadline elapsed",
-        ));
-    }
-    set_stream_timeouts(&tor, Some(handshake_timeout))?;
-    tor.write_all(&[5, 1, 0])?;
+    set_stream_timeouts(&tor, Some(IO_POLL))?;
+    let handshake_deadline = std::time::Instant::now() + config.handshake_timeout;
+    write_cancellable(&mut tor, &[5, 1, 0], handshake_deadline, stop)?;
     let mut method = [0; 2];
-    tor.read_exact(&mut method)?;
+    read_cancellable(&mut tor, &mut method, handshake_deadline, stop)?;
     if method != [5, 0] {
         return Err(invalid_data("paired Tor SOCKS endpoint rejected no-auth"));
     }
@@ -740,8 +959,8 @@ fn connect_numeric(
         }
     }
     request.extend_from_slice(&port.to_be_bytes());
-    tor.write_all(&request)?;
-    read_socks_reply(&mut tor)?;
+    write_cancellable(&mut tor, &request, handshake_deadline, stop)?;
+    read_socks_reply(&mut tor, handshake_deadline, stop)?;
     set_stream_timeouts(&tor, Some(IO_POLL))?;
     Ok(tor)
 }
@@ -755,21 +974,12 @@ fn connect_onion(
     if stop.load(Ordering::Acquire) || !valid_v3_onion(hostname) {
         return Err(invalid_data("invalid onion destination"));
     }
-    let deadline = std::time::Instant::now() + config.connect_timeout;
     let mut tor = TcpStream::connect_timeout(&config.tor_socks, config.connect_timeout)?;
-    let handshake_timeout = config
-        .handshake_timeout
-        .min(deadline.saturating_duration_since(std::time::Instant::now()));
-    if handshake_timeout.is_zero() {
-        return Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "Tor SOCKS connection deadline elapsed",
-        ));
-    }
-    set_stream_timeouts(&tor, Some(handshake_timeout))?;
-    tor.write_all(&[5, 1, 0])?;
+    set_stream_timeouts(&tor, Some(IO_POLL))?;
+    let handshake_deadline = std::time::Instant::now() + config.handshake_timeout;
+    write_cancellable(&mut tor, &[5, 1, 0], handshake_deadline, stop)?;
     let mut method = [0; 2];
-    tor.read_exact(&mut method)?;
+    read_cancellable(&mut tor, &mut method, handshake_deadline, stop)?;
     if method != [5, 0] {
         return Err(invalid_data("paired Tor SOCKS endpoint rejected no-auth"));
     }
@@ -777,45 +987,55 @@ fn connect_onion(
     let mut request = vec![5, 1, 0, 3, name.len() as u8];
     request.extend_from_slice(name);
     request.extend_from_slice(&port.to_be_bytes());
-    tor.write_all(&request)?;
-    read_socks_reply(&mut tor)?;
+    write_cancellable(&mut tor, &request, handshake_deadline, stop)?;
+    read_socks_reply(&mut tor, handshake_deadline, stop)?;
     set_stream_timeouts(&tor, Some(IO_POLL))?;
     Ok(tor)
 }
 
-fn read_socks_reply(stream: &mut TcpStream) -> io::Result<()> {
+fn read_socks_reply(
+    stream: &mut TcpStream,
+    deadline: std::time::Instant,
+    stop: &AtomicBool,
+) -> io::Result<()> {
     let mut reply = [0; 4];
-    stream.read_exact(&mut reply)?;
+    read_cancellable(stream, &mut reply, deadline, stop)?;
     if reply[0] != 5 || reply[2] != 0 {
         return Err(invalid_data("invalid upstream SOCKS5 reply"));
     }
     match reply[3] {
         1 => {
             let mut rest = [0; 6];
-            stream.read_exact(&mut rest)?;
+            read_cancellable(stream, &mut rest, deadline, stop)?;
         }
         4 => {
             let mut rest = [0; 18];
-            stream.read_exact(&mut rest)?;
+            read_cancellable(stream, &mut rest, deadline, stop)?;
         }
         3 => {
             let mut len = [0];
-            stream.read_exact(&mut len)?;
+            read_cancellable(stream, &mut len, deadline, stop)?;
             let mut rest = vec![0; len[0] as usize + 2];
-            stream.read_exact(&mut rest)?;
+            read_cancellable(stream, &mut rest, deadline, stop)?;
         }
         _ => return Err(invalid_data("invalid upstream SOCKS5 bound address")),
     }
     if reply[1] != 0 {
         return Err(io::Error::new(
             io::ErrorKind::ConnectionRefused,
-            "Tor SOCKS CONNECT failed",
+            format!("Tor SOCKS CONNECT failed with reply code {}", reply[1]),
         ));
     }
     Ok(())
 }
 
-fn socks_reply(stream: &mut TcpStream, code: u8, bound: Option<IpAddr>) -> io::Result<()> {
+fn socks_reply(
+    stream: &mut TcpStream,
+    code: u8,
+    bound: Option<IpAddr>,
+    deadline: std::time::Instant,
+    stop: &AtomicBool,
+) -> io::Result<()> {
     let mut reply = vec![5, code, 0];
     match bound {
         Some(IpAddr::V4(ip)) => {
@@ -829,7 +1049,118 @@ fn socks_reply(stream: &mut TcpStream, code: u8, bound: Option<IpAddr>) -> io::R
         None => reply.extend_from_slice(&[1, 0, 0, 0, 0]),
     }
     reply.extend_from_slice(&0u16.to_be_bytes());
-    stream.write_all(&reply)
+    write_cancellable(stream, &reply, deadline, stop)
+}
+
+fn read_cancellable(
+    stream: &mut TcpStream,
+    buffer: &mut [u8],
+    deadline: std::time::Instant,
+    stop: &AtomicBool,
+) -> io::Result<()> {
+    stream.set_read_timeout(Some(IO_POLL))?;
+    let mut read = 0;
+    while read < buffer.len() {
+        if stop.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "adapter stopping",
+            ));
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "I/O deadline elapsed",
+            ));
+        }
+        match stream.read(&mut buffer[read..]) {
+            Ok(0) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "peer closed")),
+            Ok(count) => read += count,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+fn write_cancellable(
+    stream: &mut TcpStream,
+    buffer: &[u8],
+    deadline: std::time::Instant,
+    stop: &AtomicBool,
+) -> io::Result<()> {
+    stream.set_write_timeout(Some(IO_POLL))?;
+    let mut written = 0;
+    while written < buffer.len() {
+        if stop.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "adapter stopping",
+            ));
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "I/O deadline elapsed",
+            ));
+        }
+        match stream.write(&buffer[written..]) {
+            Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "peer closed")),
+            Ok(count) => written += count,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+fn classify_connect_error(error: &io::Error, stop: &AtomicBool) -> AdapterFailureCategory {
+    if stop.load(Ordering::Acquire) || error.kind() == io::ErrorKind::Interrupted {
+        AdapterFailureCategory::Cancellation
+    } else if error.to_string().contains("Tor SOCKS CONNECT failed") {
+        AdapterFailureCategory::UpstreamSocksFailure
+    } else if matches!(
+        error.kind(),
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+    ) {
+        AdapterFailureCategory::UpstreamSocksFailure
+    } else if matches!(
+        error.kind(),
+        io::ErrorKind::ConnectionRefused | io::ErrorKind::NotConnected
+    ) {
+        AdapterFailureCategory::WorkerUnavailable
+    } else {
+        AdapterFailureCategory::UpstreamSocksFailure
+    }
+}
+
+fn socks_error_reply_code(error: &io::Error) -> u8 {
+    let message = error.to_string();
+    if let Some(code) = message
+        .strip_prefix("Tor SOCKS CONNECT failed with reply code ")
+        .and_then(|value| value.parse::<u8>().ok())
+        .filter(|code| (1..=8).contains(code))
+    {
+        return code;
+    }
+    if matches!(
+        error.kind(),
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+    ) {
+        4
+    } else if error.kind() == io::ErrorKind::ConnectionRefused {
+        5
+    } else {
+        1
+    }
 }
 
 fn relay(
@@ -1123,11 +1454,13 @@ mod tests {
 
     fn config(bind: SocketAddr, dns: SocketAddr, socks: SocketAddr) -> AdapterConfig {
         AdapterConfig {
+            worker_id: "fixture-worker".into(),
             bind,
             tor_dns: dns,
             tor_socks: socks,
             max_connections: 8,
             dns_timeout: Duration::from_millis(150),
+            dns_resolution_timeout: Duration::from_millis(300),
             connect_timeout: Duration::from_millis(200),
             handshake_timeout: Duration::from_millis(500),
         }
@@ -1455,19 +1788,58 @@ mod tests {
                 } else {
                     "2606:4700:4700::1111".parse().unwrap()
                 };
+                thread::sleep(Duration::from_millis(120));
                 dns.send_to(&response(query, answer), peer).unwrap();
             }
         });
-        let cfg = config(
+        let mut cfg = config(
             "127.0.0.1:0".parse().unwrap(),
             address,
             "127.0.0.1:9".parse().unwrap(),
         );
+        cfg.dns_timeout = Duration::from_millis(250);
+        cfg.dns_resolution_timeout = Duration::from_millis(500);
         let stop = AtomicBool::new(false);
         let ips = resolve_through_tor(&cfg, "public.example", &stop).unwrap();
         assert!(ips.contains(&"8.8.4.4".parse().unwrap()));
         assert!(ips.contains(&"2606:4700:4700::1111".parse().unwrap()));
         dns_thread.join().unwrap();
+    }
+
+    #[test]
+    fn tor_socks_handshake_has_deadline_separate_from_tcp_connect() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut greeting = [0; 3];
+            stream.read_exact(&mut greeting).unwrap();
+            thread::sleep(Duration::from_millis(150));
+            stream.write_all(&[5, 0]).unwrap();
+            let mut request = [0; 10];
+            stream.read_exact(&mut request).unwrap();
+            stream.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
+        });
+        let mut cfg = config(
+            "127.0.0.1:0".parse().unwrap(),
+            "127.0.0.1:9".parse().unwrap(),
+            address,
+        );
+        cfg.connect_timeout = Duration::from_millis(50);
+        cfg.handshake_timeout = Duration::from_millis(500);
+        let stop = AtomicBool::new(false);
+        let started = Instant::now();
+        let connected = connect_numeric(
+            &cfg,
+            "8.8.8.8".parse().unwrap(),
+            443,
+            &stop,
+            cfg.connect_timeout,
+        )
+        .unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(150));
+        drop(connected);
+        server.join().unwrap();
     }
 
     #[test]
@@ -1532,7 +1904,15 @@ mod tests {
             dns_addr,
             "127.0.0.1:9".parse().unwrap(),
         );
-        assert!(dns_query(dns_addr, "timeout.example", 1, Duration::from_millis(40)).is_err());
+        let stop = AtomicBool::new(false);
+        assert!(dns_query(
+            dns_addr,
+            "timeout.example",
+            1,
+            Duration::from_millis(40),
+            &stop
+        )
+        .is_err());
         let mut discarded = [0; 512];
         let _ = dns.recv_from(&mut discarded).unwrap();
 
@@ -1571,6 +1951,78 @@ mod tests {
         adapter.shutdown().unwrap();
         dns_thread.join().unwrap();
         tor_thread.join().unwrap();
+    }
+
+    #[test]
+    fn dns_query_cancellation_interrupts_long_deadline_and_releases_budget() {
+        let _adapter_test = ADAPTER_TEST_LOCK.lock().unwrap();
+        let dns = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let dns_address = dns.local_addr().unwrap();
+        let (seen_tx, seen_rx) = mpsc::channel();
+        let dns_thread = thread::spawn(move || {
+            let mut packet = [0; 1024];
+            let _ = dns.recv_from(&mut packet).unwrap();
+            seen_tx.send(()).unwrap();
+            thread::sleep(Duration::from_millis(200));
+        });
+        let mut cfg = config(
+            "127.0.0.1:0".parse().unwrap(),
+            dns_address,
+            "127.0.0.1:9".parse().unwrap(),
+        );
+        cfg.dns_timeout = Duration::from_secs(30);
+        cfg.dns_resolution_timeout = Duration::from_secs(60);
+        let adapter = start(cfg).unwrap();
+        let adapter_address = adapter.local_addr();
+        let client = client_connect(adapter_address, "slow.example", 3);
+        seen_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let started = Instant::now();
+        adapter.shutdown().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(active_daemon_connections_for_test(), 0);
+        drop(client);
+        dns_thread.join().unwrap();
+    }
+
+    #[test]
+    fn adapter_failure_categories_are_sanitized_and_distinct() {
+        assert_eq!(
+            classify_dns_error(&io::Error::new(io::ErrorKind::TimedOut, "timeout")),
+            AdapterFailureCategory::DnsTimeout
+        );
+        assert_eq!(
+            classify_dns_error(&invalid_data("DNS response question mismatch")),
+            AdapterFailureCategory::InvalidDnsResponse
+        );
+        assert_eq!(
+            classify_dns_error(&invalid_data("DNS response contains prohibited address")),
+            AdapterFailureCategory::ProhibitedAddress
+        );
+        assert_eq!(
+            classify_dns_error(&invalid_data("Tor DNS returned no usable address")),
+            AdapterFailureCategory::EmptyDnsResponse
+        );
+        assert_eq!(
+            classify_dns_error(&io::Error::new(io::ErrorKind::ConnectionRefused, "refused")),
+            AdapterFailureCategory::WorkerUnavailable
+        );
+        assert_eq!(
+            classify_connect_error(
+                &io::Error::new(
+                    io::ErrorKind::ConnectionRefused,
+                    "Tor SOCKS CONNECT failed with reply code 5"
+                ),
+                &AtomicBool::new(false)
+            ),
+            AdapterFailureCategory::UpstreamSocksFailure
+        );
+        assert_eq!(
+            socks_error_reply_code(&io::Error::new(
+                io::ErrorKind::ConnectionRefused,
+                "Tor SOCKS CONNECT failed with reply code 5"
+            )),
+            5
+        );
     }
 
     #[test]

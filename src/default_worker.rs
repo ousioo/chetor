@@ -371,6 +371,7 @@ pub struct DefaultWorkerManager {
     adapters: Mutex<Vec<Option<crate::dns_adapter::AdapterHandle>>>,
     health: Mutex<Vec<WorkerHealth>>,
     connectivity: Mutex<Vec<ConnectivityHealth>>,
+    probe_in_flight: Vec<AtomicBool>,
     executable: PathBuf,
     xray_executable: PathBuf,
     curl: PathBuf,
@@ -381,6 +382,10 @@ pub struct DefaultWorkerManager {
     pending_restarts: Mutex<Vec<Option<String>>>,
     last_restart_started: Mutex<Option<Instant>>,
     restart_stagger: Duration,
+    adapter_timeouts: crate::dns_adapter::AdapterTimeouts,
+    probe_timeout: Duration,
+    probe_connect_timeout: Duration,
+    connectivity_failure_threshold: u32,
     network_health: Mutex<NetworkHealthTracker>,
     #[cfg(not(test))]
     network_health_clock: Instant,
@@ -390,6 +395,13 @@ pub struct DefaultWorkerManager {
     rankings: Mutex<Vec<WorkerRanking>>,
     ranking_path: PathBuf,
     stopping: AtomicBool,
+}
+
+struct AtomicFlagReset<'a>(&'a AtomicBool);
+impl Drop for AtomicFlagReset<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 pub struct DefaultWorkerService {
@@ -815,6 +827,7 @@ impl DefaultWorkerManager {
                     })
                     .collect(),
             ),
+            probe_in_flight: (0..5).map(|_| AtomicBool::new(false)).collect(),
             executable: executable.into(),
             xray_executable: PathBuf::from("/usr/local/bin/xray"),
             curl: "curl".into(),
@@ -825,6 +838,17 @@ impl DefaultWorkerManager {
             pending_restarts: Mutex::new((0..5).map(|_| None).collect()),
             last_restart_started: Mutex::new(None),
             restart_stagger: Duration::from_secs(5),
+            adapter_timeouts: crate::dns_adapter::AdapterTimeouts {
+                dns_query: Duration::from_secs(settings.dns_query_timeout_seconds),
+                dns_resolution: Duration::from_secs(settings.dns_resolution_timeout_seconds),
+                tor_socks_connect: Duration::from_secs(settings.tor_socks_connect_timeout_seconds),
+                tor_socks_handshake: Duration::from_secs(
+                    settings.tor_socks_handshake_timeout_seconds,
+                ),
+            },
+            probe_timeout: Duration::from_secs(settings.worker_connectivity_probe_timeout_seconds),
+            probe_connect_timeout: Duration::from_secs(settings.tor_socks_connect_timeout_seconds),
+            connectivity_failure_threshold: settings.failure_threshold,
             network_health: Mutex::new(network_health),
             #[cfg(not(test))]
             network_health_clock: Instant::now(),
@@ -872,8 +896,8 @@ impl DefaultWorkerManager {
             .filter_map(|(i, w)| {
                 if !self.enabled[i]
                     || health[i].state != WorkerState::Bootstrapped
-                    || connectivity[i].state != ConnectivityState::Connected
-                    || connectivity[i].consecutive_failures != 0
+                    || connectivity[i].last_success.is_none()
+                    || connectivity[i].consecutive_failures >= self.connectivity_failure_threshold
                 {
                     return None;
                 }
@@ -884,9 +908,6 @@ impl DefaultWorkerManager {
         ranked
     }
     pub(crate) fn eligible_serving_workers(&self) -> Vec<EligibleServingWorker> {
-        if self.network_snapshot().state != NetworkHealthState::Available {
-            return Vec::new();
-        }
         self.workers
             .iter()
             .enumerate()
@@ -902,8 +923,9 @@ impl DefaultWorkerManager {
                 }
                 let connected = {
                     let connectivity = self.connectivity.lock().unwrap();
-                    connectivity[i].state == ConnectivityState::Connected
-                        && connectivity[i].consecutive_failures == 0
+                    connectivity[i].last_success.is_some()
+                        && connectivity[i].consecutive_failures
+                            < self.connectivity_failure_threshold
                         && connectivity[i].last_success.is_some()
                 };
                 let has_history = self.rankings.lock().unwrap()[i].score().is_some();
@@ -1143,6 +1165,7 @@ impl DefaultWorkerManager {
         adapters[i].take();
         let worker = &self.workers[i];
         let config = crate::dns_adapter::AdapterConfig {
+            worker_id: self.workers[i].mode.id().to_string(),
             bind: (
                 [127, 0, 0, 1],
                 crate::serving::DEFAULT_ADAPTER_PORT_BASE + i as u16,
@@ -1151,9 +1174,10 @@ impl DefaultWorkerManager {
             tor_dns: ([127, 0, 0, 1], worker.dns_port).into(),
             tor_socks: ([127, 0, 0, 1], worker.socks_port).into(),
             max_connections: 32,
-            dns_timeout: Duration::from_secs(2),
-            connect_timeout: Duration::from_secs(5),
-            handshake_timeout: Duration::from_secs(5),
+            dns_timeout: self.adapter_timeouts.dns_query,
+            dns_resolution_timeout: self.adapter_timeouts.dns_resolution,
+            connect_timeout: self.adapter_timeouts.tor_socks_connect,
+            handshake_timeout: self.adapter_timeouts.tor_socks_handshake,
         };
         match crate::dns_adapter::start(config) {
             Ok(adapter) => {
@@ -1175,6 +1199,7 @@ impl DefaultWorkerManager {
 
     fn monitor_once_with(&self, mut after_worker: impl FnMut()) {
         self.refresh_network_health();
+        let mut probes = Vec::new();
         for i in 0..self.workers.len() {
             if self.stopping.load(Ordering::SeqCst) {
                 break;
@@ -1231,7 +1256,7 @@ impl DefaultWorkerManager {
                         None,
                     );
                     if progress >= 100 {
-                        self.measure_worker(i);
+                        probes.push(i);
                     } else {
                         self.invalidate_connectivity(i);
                     }
@@ -1250,6 +1275,11 @@ impl DefaultWorkerManager {
             }
             after_worker();
         }
+        thread::scope(|scope| {
+            for i in probes {
+                scope.spawn(move || self.measure_worker(i));
+            }
+        });
         self.process_pending_restart();
     }
 
@@ -1281,17 +1311,7 @@ impl DefaultWorkerManager {
 
     fn apply_network_health_snapshot(&self, observed: NetworkHealthTracker) {
         let mut current = self.network_health.lock().unwrap();
-        let changed = current.state != observed.state || current.generation != observed.generation;
         *current = observed;
-        if changed {
-            let offline = current.state != NetworkHealthState::Available;
-            drop(current);
-            if offline {
-                for i in 0..self.workers.len() {
-                    self.invalidate_connectivity(i);
-                }
-            }
-        }
     }
 
     fn network_snapshot(&self) -> NetworkHealthTracker {
@@ -1302,29 +1322,40 @@ impl DefaultWorkerManager {
     }
 
     fn measure_worker(&self, i: usize) {
+        if self.probe_in_flight[i]
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let _probe_guard = AtomicFlagReset(&self.probe_in_flight[i]);
         if !self.enabled[i] || self.health.lock().unwrap()[i].state != WorkerState::Bootstrapped {
             return;
         }
         let initial_health = self.network_snapshot();
         let health_generation = initial_health.generation;
-        if !initial_health.permits_measurements(health_generation) {
-            return;
-        }
         let result = probe_socks(
             &self.curl,
             self.workers[i].socks_port,
             &self.probe_url,
-            Duration::from_secs(2),
-            Duration::from_secs(8),
+            self.probe_connect_timeout,
+            self.probe_timeout,
             &self.stopping,
         );
         self.refresh_network_health();
-        if !self
-            .network_snapshot()
-            .permits_measurements(health_generation)
-        {
-            return;
-        }
+        let score_permitted = initial_health.permits_measurements(health_generation)
+            && self
+                .network_snapshot()
+                .permits_measurements(health_generation);
+        self.record_connectivity_result(i, result, score_permitted);
+    }
+
+    fn record_connectivity_result(
+        &self,
+        i: usize,
+        result: Result<u64, ConnectivityState>,
+        score_permitted: bool,
+    ) {
         let mut all = self.connectivity.lock().unwrap();
         let previous = &all[i];
         all[i] = match result {
@@ -1357,13 +1388,11 @@ impl DefaultWorkerManager {
                 latency_ms: None,
             },
         };
-        self.rankings.lock().unwrap()[i].record(sample);
-        self.save_rankings();
-        let slow = all[i].latency_ms.is_some_and(latency_restart_required);
-        drop(all);
-        if slow {
-            self.request_restart(i, "latency at least 2000 ms".into());
+        if score_permitted || result.is_ok() {
+            self.rankings.lock().unwrap()[i].record(sample);
+            self.save_rankings();
         }
+        drop(all);
     }
     fn request_restart(&self, i: usize, reason: String) {
         if self.stopping.load(Ordering::SeqCst)
@@ -1478,10 +1507,6 @@ fn restart_due(state: &RestartHealth, now: Instant, cooldown: Duration) -> bool 
         .last_restart
         .is_none_or(|last| now.saturating_duration_since(last) >= cooldown.max(backoff))
 }
-fn latency_restart_required(latency_ms: u64) -> bool {
-    latency_ms >= 2000
-}
-
 fn probe_socks(
     curl: &PathBuf,
     port: u16,
@@ -1874,6 +1899,61 @@ mod tests {
         assert_eq!(eligible.len(), 1);
         assert_eq!(eligible[0].id, "direct");
         assert_eq!(eligible[0].socks_port, 20000);
+        manager.shutdown().unwrap();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn tor_success_survives_direct_network_failure_two_worker_failures_and_recovers() {
+        let root =
+            std::env::temp_dir().join(format!("chetor-default-hysteresis-{}", std::process::id()));
+        let manager =
+            DefaultWorkerManager::with_executable(&root, &Settings::default(), mock_tor(&root));
+        manager.start("direct").unwrap();
+        manager.health.lock().unwrap()[0].state = WorkerState::Bootstrapped;
+        manager.rankings.lock().unwrap()[0].record(Measurement {
+            success: true,
+            latency_ms: Some(30_000),
+        });
+        manager.connectivity.lock().unwrap()[0] = ConnectivityHealth {
+            state: ConnectivityState::Connected,
+            latency_ms: Some(30_000),
+            last_success: Some(1),
+            consecutive_failures: 0,
+        };
+        for tick in 1..=network_health::FAILURE_THRESHOLD {
+            manager.observe_network_round(
+                network_health::ProbeRound {
+                    succeeded: 0,
+                    failed: 3,
+                },
+                tick as u64,
+            );
+        }
+        assert_eq!(
+            manager.network_health.lock().unwrap().state,
+            NetworkHealthState::Unavailable
+        );
+        assert_eq!(manager.eligible_serving_workers().len(), 1);
+
+        manager.record_connectivity_result(0, Err(ConnectivityState::Timeout), false);
+        manager.record_connectivity_result(0, Err(ConnectivityState::Timeout), false);
+        assert_eq!(manager.eligible_serving_workers().len(), 1);
+        manager.record_connectivity_result(0, Err(ConnectivityState::Timeout), false);
+        assert!(manager.eligible_serving_workers().is_empty());
+
+        manager.record_connectivity_result(0, Ok(30_000), false);
+        assert_eq!(
+            manager.connectivity("direct").unwrap().latency_ms,
+            Some(30_000)
+        );
+        assert_eq!(manager.eligible_serving_workers().len(), 1);
+        assert!(manager
+            .pending_restarts
+            .lock()
+            .unwrap()
+            .iter()
+            .all(Option::is_none));
         manager.shutdown().unwrap();
         let _ = fs::remove_dir_all(root);
     }
@@ -2480,11 +2560,10 @@ mod tests {
         );
         assert_eq!(
             manager.connectivity("direct").unwrap().state,
-            ConnectivityState::Untested
+            ConnectivityState::Connected
         );
         manager.measure_worker(0);
-        assert_eq!(manager.ranking("direct").unwrap().history.len(), 1);
-        manager.request_restart(0, "latency at least 2000 ms".into());
+        assert_eq!(manager.ranking("direct").unwrap().history.len(), 2);
         manager.request_restart(1, "bootstrap failure".into());
         assert!(manager
             .pending_restarts
@@ -2523,7 +2602,7 @@ mod tests {
         );
         manager.health.lock().unwrap()[0].state = WorkerState::Bootstrapped;
         manager.measure_worker(0);
-        assert_eq!(manager.ranking("direct").unwrap().history.len(), 2);
+        assert_eq!(manager.ranking("direct").unwrap().history.len(), 3);
         manager.shutdown().unwrap();
         assert!(manager.children.lock().unwrap().iter().all(Option::is_none));
         drop(manager);
@@ -2588,10 +2667,10 @@ mod tests {
             latency_ms: Some(500),
         });
         manager.measure_worker(0);
-        assert_eq!(manager.ranking("direct").unwrap().history.len(), 1);
+        assert_eq!(manager.ranking("direct").unwrap().history.len(), 2);
         assert_eq!(
             manager.connectivity("direct").unwrap().state,
-            ConnectivityState::Untested
+            ConnectivityState::Connected
         );
         assert_eq!(
             manager.network_health.lock().unwrap().generation,
@@ -2603,9 +2682,6 @@ mod tests {
 
     #[test]
     fn restart_policy_threshold_cooldown_and_backoff_are_bounded() {
-        assert!(!latency_restart_required(1999));
-        assert!(latency_restart_required(2000));
-        assert!(latency_restart_required(2001));
         let start = Instant::now();
         let mut state = RestartHealth {
             last_restart: Some(start),
