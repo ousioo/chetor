@@ -359,6 +359,12 @@ pub fn configure_shared_workers_with_policy(
     } else {
         outbound_objects.push(r#"{"tag":"blocked","protocol":"blackhole"}"#.into());
     }
+    let blocked_index = outbound_objects
+        .iter()
+        .position(|object| string_property(object, "tag") == Some("blocked"))
+        .ok_or_else(|| invalid_xray("shared Xray config requires 'blocked' outbound"))?;
+    let blocked_outbound = outbound_objects.remove(blocked_index);
+    outbound_objects.insert(0, blocked_outbound);
     let blackhole_tags = outbound_objects
         .iter()
         .filter_map(|object| {
@@ -369,7 +375,7 @@ pub fn configure_shared_workers_with_policy(
         .collect::<std::collections::HashSet<_>>();
     for worker in &workers {
         outbound_objects.push(format!(
-            "{{\"tag\":\"{}\",\"protocol\":\"socks\",\"settings\":{{\"servers\":[{{\"address\":\"127.0.0.1\",\"port\":{}}}]}}}}",
+            "{{\"tag\":\"{}\",\"protocol\":\"socks\",\"targetStrategy\":\"AsIs\",\"settings\":{{\"servers\":[{{\"address\":\"127.0.0.1\",\"port\":{}}}]}}}}",
             worker.outbound_tag(),
             worker.socks_port
         ));
@@ -510,7 +516,7 @@ pub fn configure_shared_workers_with_policy(
             .collect::<Vec<_>>()
             .join(",");
         balancers.push(format!(
-            "{{\"tag\":\"tor-shared-pool\",\"selector\":[{selectors}],\"strategy\":{{\"type\":\"leastPing\"}}}}"
+            "{{\"tag\":\"tor-shared-pool\",\"selector\":[{selectors}],\"fallbackTag\":\"blocked\",\"strategy\":{{\"type\":\"leastPing\"}}}}"
         ));
     }
     replace_or_add_array_property(
@@ -552,13 +558,13 @@ pub fn validate_shared_worker_config_with_policy(
     let proxy_tags = validate_shared_proxy_inbounds(&text, policy)?;
     let (outbounds, end) = direct_array_property_range(&text, "outbounds")?;
     let objects = array_objects(&text[outbounds + 1..end])?;
-    if !objects.iter().any(|object| {
+    if !objects.first().is_some_and(|object| {
         string_property(object, "tag") == Some("blocked")
             && string_property(object, "protocol") == Some("blackhole")
     }) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "shared Xray config missing fail-closed blackhole outbound",
+            "shared Xray config must default to the fail-closed blackhole outbound",
         ));
     }
     for worker in workers {
@@ -573,6 +579,11 @@ pub fn validate_shared_worker_config_with_policy(
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "shared worker outbound port mismatch",
+            ));
+        }
+        if direct_string_property(outbound, "targetStrategy")? != Some("AsIs") {
+            return Err(invalid_xray(
+                "shared worker SOCKS outbounds must preserve remote hostname resolution",
             ));
         }
     }
@@ -710,6 +721,11 @@ pub fn validate_shared_worker_config_with_policy(
             .ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidData, "shared Xray balancer missing")
             })?;
+        if direct_string_property(pool, "fallbackTag")? != Some("blocked") {
+            return Err(invalid_xray(
+                "shared Xray balancer must use the blocked fallback",
+            ));
+        }
         let selector = property_array(pool, "selector", "routing.balancers[].selector")?;
         let selector_end = matching(pool, selector, '[', ']')?;
         let selected = pool[selector + 1..selector_end]
@@ -2427,6 +2443,54 @@ mod tests {
             routing.find("\"outboundTag\":\"blocked\"").unwrap()
                 < routing.find("\"outboundTag\":\"freedom\"").unwrap()
         );
+        let _ = fs::remove_dir_all(template.parent().unwrap());
+    }
+
+    #[test]
+    fn shared_generator_uses_blackhole_for_default_and_least_ping_fallback() {
+        use crate::serving::{EligibleServingWorker as Worker, WorkerSubsystem as Pool};
+        let (template, output) = shared_fixture("blackhole-fallback");
+        let original = fs::read_to_string(&template).unwrap();
+        let freedom_first = original.replace(
+            r#"{"tag":"blocked","protocol":"blackhole"},{"tag":"freedom","protocol":"freedom"}"#,
+            r#"{"tag":"freedom","protocol":"freedom"},{"tag":"blocked","protocol":"blackhole"}"#,
+        );
+        assert_ne!(original, freedom_first);
+        fs::write(&template, freedom_first).unwrap();
+        let workers = [
+            Worker {
+                subsystem: Pool::Custom,
+                id: "1".into(),
+                socks_port: 19060,
+            },
+            Worker {
+                subsystem: Pool::Default,
+                id: "snowflake".into(),
+                socks_port: 20002,
+            },
+        ];
+        configure_shared_workers(&template, &output, &workers).unwrap();
+        let generated = fs::read_to_string(&output).unwrap();
+        assert!(generated.contains(r#""outbounds":[{"tag":"blocked","protocol":"blackhole"}"#));
+        assert!(generated.contains(r#""fallbackTag":"blocked""#));
+        assert!(generated.contains(r#""targetStrategy":"AsIs""#));
+        assert!(validate_shared_worker_config(&output, &workers).is_ok());
+
+        fs::write(
+            &output,
+            generated.replace(r#""targetStrategy":"AsIs""#, r#""targetStrategy":"UseIP""#),
+        )
+        .unwrap();
+        let error = validate_shared_worker_config(&output, &workers).unwrap_err();
+        assert!(error.to_string().contains("remote hostname resolution"));
+
+        fs::write(
+            &output,
+            generated.replace(",\"fallbackTag\":\"blocked\"", ""),
+        )
+        .unwrap();
+        let error = validate_shared_worker_config(&output, &workers).unwrap_err();
+        assert!(error.to_string().contains("blocked fallback"));
         let _ = fs::remove_dir_all(template.parent().unwrap());
     }
 
