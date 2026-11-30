@@ -315,7 +315,7 @@ pub fn configure_shared_workers_with_policy(
     workers.sort();
     let mut tags = std::collections::HashSet::new();
     for worker in &workers {
-        let port_valid = match worker.subsystem {
+        let tor_port_valid = match worker.subsystem {
             crate::serving::WorkerSubsystem::Default => match worker.id.as_str() {
                 "direct" => worker.socks_port == 20000,
                 "obfs4" => worker.socks_port == 20001,
@@ -332,7 +332,8 @@ pub fn configure_shared_workers_with_policy(
                     && worker.socks_port == 19059 + worker.id.parse::<u16>().unwrap_or(0)
             }
         };
-        if !port_valid || !tags.insert(worker.outbound_tag()) {
+        if !tor_port_valid || worker.adapter_port().is_none() || !tags.insert(worker.outbound_tag())
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "invalid or duplicate shared serving worker",
@@ -341,6 +342,11 @@ pub fn configure_shared_workers_with_policy(
     }
 
     let mut text = fs::read_to_string(template)?;
+    if direct_property_value(&text, "dns")?.is_some() {
+        return Err(invalid_xray(
+            "shared Xray template must not define DNS; use pinned worker adapters",
+        ));
+    }
     let proxy_tags = validate_shared_proxy_inbounds(&text, policy)?;
     let (outbounds, outbounds_end) = direct_array_property_range(&text, "outbounds")?;
     let mut outbound_objects = array_objects(&text[outbounds + 1..outbounds_end])?;
@@ -377,7 +383,7 @@ pub fn configure_shared_workers_with_policy(
         outbound_objects.push(format!(
             "{{\"tag\":\"{}\",\"protocol\":\"socks\",\"targetStrategy\":\"AsIs\",\"settings\":{{\"servers\":[{{\"address\":\"127.0.0.1\",\"port\":{}}}]}}}}",
             worker.outbound_tag(),
-            worker.socks_port
+            worker.adapter_port().expect("validated adapter allocation")
         ));
     }
     text.replace_range(
@@ -387,7 +393,7 @@ pub fn configure_shared_workers_with_policy(
 
     let (routing, routing_end) = direct_object_property_range(&text, "routing")?;
     let mut routing_object = text[routing..=routing_end].to_string();
-    replace_or_add_string_property(&mut routing_object, "domainStrategy", "IPOnDemand")?;
+    replace_or_add_string_property(&mut routing_object, "domainStrategy", "AsIs")?;
     let mut balancers = match property_array(&routing_object, "balancers", "routing.balancers") {
         Ok(start) => {
             let end = matching(&routing_object, start, '[', ']')?;
@@ -555,6 +561,11 @@ pub fn validate_shared_worker_config_with_policy(
     policy: InboundValidationPolicy,
 ) -> io::Result<()> {
     let text = fs::read_to_string(path)?;
+    if direct_property_value(&text, "dns")?.is_some() {
+        return Err(invalid_xray(
+            "shared Xray config must not define DNS; use pinned worker adapters",
+        ));
+    }
     let proxy_tags = validate_shared_proxy_inbounds(&text, policy)?;
     let (outbounds, end) = direct_array_property_range(&text, "outbounds")?;
     let objects = array_objects(&text[outbounds + 1..end])?;
@@ -575,10 +586,13 @@ pub fn validate_shared_worker_config_with_policy(
             .ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidData, "shared worker outbound missing")
             })?;
-        if !has_port_value(outbound, worker.socks_port) {
+        let Some(adapter_port) = worker.adapter_port() else {
+            return Err(invalid_xray("shared worker adapter port is invalid"));
+        };
+        if !has_port_value(outbound, adapter_port) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "shared worker outbound port mismatch",
+                "shared worker adapter outbound port mismatch",
             ));
         }
         if direct_string_property(outbound, "targetStrategy")? != Some("AsIs") {
@@ -589,9 +603,9 @@ pub fn validate_shared_worker_config_with_policy(
     }
     let (routing, routing_end) = direct_object_property_range(&text, "routing")?;
     let routing = &text[routing..=routing_end];
-    if direct_string_property(routing, "domainStrategy")? != Some("IPOnDemand") {
+    if direct_string_property(routing, "domainStrategy")? != Some("AsIs") {
         return Err(invalid_xray(
-            "shared Xray routing must resolve destinations for private-range blocking",
+            "shared Xray routing must leave hostname resolution to pinned worker adapters",
         ));
     }
     let rules = property_array(routing, "rules", "routing.rules")?;
@@ -2171,7 +2185,7 @@ mod tests {
         };
         configure_shared_workers(&template, &output, std::slice::from_ref(&worker)).unwrap();
         let generated = fs::read_to_string(&output).unwrap();
-        assert!(generated.contains("\"domainStrategy\":\"IPOnDemand\""));
+        assert!(generated.contains("\"domainStrategy\":\"AsIs\""));
         for range in private_destination_ranges() {
             assert!(generated.contains(range));
         }
@@ -2403,14 +2417,61 @@ mod tests {
         assert!(!generated.contains("\"tag\":\"tor-default-snowflake\""));
         assert!(!generated.contains("\"tag\":\"tor-1\""));
         assert!(generated.contains("\"tag\":\"tor-shared-pool\""));
+        assert!(generated.contains("\"address\":\"127.0.0.1\",\"port\":22005"));
+        assert!(generated.contains("\"address\":\"127.0.0.1\",\"port\":22002"));
+        assert!(!generated.contains("\"address\":\"127.0.0.1\",\"port\":19060"));
         assert!(generated
             .contains("\"selector\":[\"tor-shared-default-snowflake\",\"tor-shared-custom-1\"]"));
+        assert!(generated.contains("\"domainStrategy\":\"AsIs\""));
         assert_eq!(
             generated
                 .matches("\"balancerTag\":\"tor-shared-pool\"")
                 .count(),
             2
         );
+        assert!(validate_shared_worker_config(&output, &workers).is_ok());
+        let _ = fs::remove_dir_all(template.parent().unwrap());
+    }
+
+    #[test]
+    fn shared_generator_rejects_template_dns_section() {
+        let (template, output) = shared_fixture("reject-dns");
+        let original = fs::read_to_string(&template).unwrap();
+        fs::write(
+            &template,
+            original.replacen('{', r#"{"dns":{"servers":["1.1.1.1"]},"#, 1),
+        )
+        .unwrap();
+        let error = configure_shared_workers(&template, &output, &[]).unwrap_err();
+        assert!(error.to_string().contains("must not define DNS"));
+        assert!(!output.exists());
+        let _ = fs::remove_dir_all(template.parent().unwrap());
+    }
+
+    #[test]
+    fn stale_adapter_route_fails_closed_until_worker_reconciliation() {
+        use crate::serving::{EligibleServingWorker as Worker, WorkerSubsystem as Pool};
+        let (template, output) = shared_fixture("stale-adapter");
+        let workers = [
+            Worker {
+                subsystem: Pool::Custom,
+                id: "1".into(),
+                socks_port: 19060,
+            },
+            Worker {
+                subsystem: Pool::Default,
+                id: "snowflake".into(),
+                socks_port: 20002,
+            },
+        ];
+        // No adapter listeners exist here: stale routes still target adapter-only ports.
+        configure_shared_workers(&template, &output, &workers).unwrap();
+        let generated = fs::read_to_string(&output).unwrap();
+        assert!(generated.contains("\"port\":22005"));
+        assert!(generated.contains("\"port\":22002"));
+        assert!(!generated.contains("\"port\":19060"));
+        assert!(!generated.contains("\"port\":20002"));
+        assert!(generated.contains("\"fallbackTag\":\"blocked\""));
         assert!(validate_shared_worker_config(&output, &workers).is_ok());
         let _ = fs::remove_dir_all(template.parent().unwrap());
     }

@@ -179,7 +179,7 @@ impl SharedXrayService {
         let monitor = thread::spawn(move || {
             let mut last_error = None;
             while thread_running.load(Ordering::SeqCst) {
-                let mut workers = defaults.eligible_serving_workers();
+                let mut workers = defaults.eligible_shared_serving_workers();
                 if let Some(custom) = &custom {
                     workers.extend(custom.eligible_shared_custom_workers());
                 }

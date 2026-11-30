@@ -332,12 +332,21 @@ impl Manager {
         };
         candidates
             .into_iter()
-            .filter(|worker| {
-                worker
-                    .id
-                    .parse::<usize>()
-                    .ok()
-                    .is_some_and(|id| self.supervisor.process_alive(id).unwrap_or(false))
+            .filter(|candidate| {
+                let Ok(id) = candidate.id.parse::<usize>() else {
+                    return false;
+                };
+                let record = Worker::new_with_role(id, false);
+                let (Some(dns_port), Some(adapter_port)) = (record.dns_port, record.adapter_port)
+                else {
+                    return false;
+                };
+                self.supervisor.ensure_serving_adapter(
+                    id,
+                    candidate.socks_port,
+                    dns_port,
+                    adapter_port,
+                ) && self.supervisor.adapter_port(id) == Some(adapter_port)
             })
             .collect()
     }
@@ -428,8 +437,14 @@ impl Manager {
                 .cloned()
         };
         let Some(bridge) = bridge else { return false };
-        let port = Worker::new(id).port;
-        let result = self.supervisor.start(id, port, &bridge);
+        let worker = Worker::new_with_role(id, id > self.serving_workers);
+        let result =
+            if let (Some(dns_port), Some(adapter_port)) = (worker.dns_port, worker.adapter_port) {
+                self.supervisor
+                    .start_serving(id, worker.port, dns_port, adapter_port, &bridge)
+            } else {
+                self.supervisor.start(id, worker.port, &bridge)
+            };
         if matches!(&result, Ok(false)) {
             return true;
         }
@@ -2230,6 +2245,7 @@ mod tests {
 
     #[test]
     fn custom_xray_eligibility_includes_only_healthy_assigned_serving_workers() {
+        let _adapter_test = crate::dns_adapter::ADAPTER_TEST_LOCK.lock().unwrap();
         let root =
             std::env::temp_dir().join(format!("chetor-xray-eligible-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
@@ -2256,6 +2272,9 @@ mod tests {
         }
         assert_eq!(manager.eligible_custom_xray_workers(), vec![(1, 19060)]);
         assert!(manager.eligible_shared_custom_workers().is_empty());
+        assert!(manager
+            .supervisor
+            .ensure_serving_adapter(1, 19060, 23005, 22005));
         {
             let mut state = manager.inner.lock().unwrap();
             state.scores.get_mut(&bridge_id).unwrap().record(

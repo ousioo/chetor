@@ -1,6 +1,5 @@
 //! Loopback SOCKS5 adapter that resolves names through one paired Tor DNSPort
 //! and connects through that same Tor worker using a validated numeric address.
-#![allow(dead_code)] // Standalone until supervisor integration in a later milestone.
 
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -19,6 +18,15 @@ const MAX_DNS_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_IO_TIMEOUT: Duration = Duration::from_secs(5);
 const IO_POLL: Duration = Duration::from_millis(100);
+const MAX_DAEMON_CONNECTIONS: usize = 128;
+static ACTIVE_DAEMON_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+pub(crate) static ADAPTER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+pub(crate) fn active_daemon_connections_for_test() -> usize {
+    ACTIVE_DAEMON_CONNECTIONS.load(Ordering::Acquire)
+}
 
 #[derive(Clone, Debug)]
 pub struct AdapterConfig {
@@ -31,7 +39,7 @@ pub struct AdapterConfig {
     pub max_connections: usize,
     pub dns_timeout: Duration,
     pub connect_timeout: Duration,
-    pub io_timeout: Duration,
+    pub handshake_timeout: Duration,
 }
 
 impl AdapterConfig {
@@ -53,9 +61,13 @@ impl AdapterConfig {
                 "max_connections must be between 1 and 64",
             ));
         }
-        if [self.dns_timeout, self.connect_timeout, self.io_timeout]
-            .iter()
-            .any(Duration::is_zero)
+        if [
+            self.dns_timeout,
+            self.connect_timeout,
+            self.handshake_timeout,
+        ]
+        .iter()
+        .any(Duration::is_zero)
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -64,7 +76,7 @@ impl AdapterConfig {
         }
         if self.dns_timeout > MAX_DNS_TIMEOUT
             || self.connect_timeout > MAX_CONNECT_TIMEOUT
-            || self.io_timeout > MAX_IO_TIMEOUT
+            || self.handshake_timeout > MAX_IO_TIMEOUT
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -76,14 +88,26 @@ impl AdapterConfig {
 }
 
 pub struct AdapterHandle {
+    #[cfg(test)]
     local_addr: SocketAddr,
+    #[cfg(test)]
+    active_connections: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
     accept_thread: Option<JoinHandle<()>>,
 }
 
 impl AdapterHandle {
+    #[cfg(test)]
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
+    }
+
+    pub fn is_running(&self) -> bool {
+        !self.stop.load(Ordering::Acquire)
+            && self
+                .accept_thread
+                .as_ref()
+                .is_some_and(|thread| !thread.is_finished())
     }
 
     /// Stop accepting, cancel active relays, and join all owned threads.
@@ -111,21 +135,31 @@ pub fn start(config: AdapterConfig) -> io::Result<AdapterHandle> {
     config.validate()?;
     let listener = TcpListener::bind(config.bind)?;
     listener.set_nonblocking(true)?;
+    #[cfg(test)]
     let local_addr = listener.local_addr()?;
+    let active_connections = Arc::new(AtomicUsize::new(0));
+    let thread_active_connections = Arc::clone(&active_connections);
     let stop = Arc::new(AtomicBool::new(false));
     let thread_stop = Arc::clone(&stop);
     let accept_thread = thread::Builder::new()
         .name("chetor-dns-adapter".into())
-        .spawn(move || accept_loop(listener, config, thread_stop))?;
+        .spawn(move || accept_loop(listener, config, thread_stop, thread_active_connections))?;
     Ok(AdapterHandle {
+        #[cfg(test)]
         local_addr,
+        #[cfg(test)]
+        active_connections,
         stop,
         accept_thread: Some(accept_thread),
     })
 }
 
-fn accept_loop(listener: TcpListener, config: AdapterConfig, stop: Arc<AtomicBool>) {
-    let active = Arc::new(AtomicUsize::new(0));
+fn accept_loop(
+    listener: TcpListener,
+    config: AdapterConfig,
+    stop: Arc<AtomicBool>,
+    active: Arc<AtomicUsize>,
+) {
     let mut connections: Vec<JoinHandle<()>> = Vec::new();
     while !stop.load(Ordering::Acquire) {
         let mut running = Vec::with_capacity(connections.len());
@@ -139,9 +173,14 @@ fn accept_loop(listener: TcpListener, config: AdapterConfig, stop: Arc<AtomicBoo
         connections = running;
         match listener.accept() {
             Ok((stream, _)) => {
+                if !reserve_daemon_connection() {
+                    drop(stream);
+                    continue;
+                }
                 let now = active.fetch_add(1, Ordering::AcqRel);
                 if now >= config.max_connections {
                     active.fetch_sub(1, Ordering::AcqRel);
+                    ACTIVE_DAEMON_CONNECTIONS.fetch_sub(1, Ordering::AcqRel);
                     drop(stream);
                     continue;
                 }
@@ -157,6 +196,7 @@ fn accept_loop(listener: TcpListener, config: AdapterConfig, stop: Arc<AtomicBoo
                     Ok(handle) => connections.push(handle),
                     Err(_) => {
                         active.fetch_sub(1, Ordering::AcqRel);
+                        ACTIVE_DAEMON_CONNECTIONS.fetch_sub(1, Ordering::AcqRel);
                     }
                 }
             }
@@ -175,6 +215,29 @@ struct ActiveGuard(Arc<AtomicUsize>);
 impl Drop for ActiveGuard {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::AcqRel);
+        ACTIVE_DAEMON_CONNECTIONS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn reserve_daemon_connection() -> bool {
+    reserve_connection(&ACTIVE_DAEMON_CONNECTIONS, MAX_DAEMON_CONNECTIONS)
+}
+
+fn reserve_connection(active_count: &AtomicUsize, limit: usize) -> bool {
+    let mut active = active_count.load(Ordering::Acquire);
+    loop {
+        if active >= limit {
+            return false;
+        }
+        match active_count.compare_exchange_weak(
+            active,
+            active + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return true,
+            Err(current) => active = current,
+        }
     }
 }
 
@@ -183,7 +246,7 @@ fn handle_client(
     config: &AdapterConfig,
     stop: &AtomicBool,
 ) -> io::Result<()> {
-    set_stream_timeouts(&client, Some(config.io_timeout))?;
+    set_stream_timeouts(&client, Some(config.handshake_timeout))?;
     let mut hello = [0u8; 2];
     client.read_exact(&mut hello)?;
     if hello[0] != 5 || hello[1] == 0 {
@@ -265,7 +328,7 @@ fn handle_client(
     };
 
     socks_reply(&mut client, 0, Some(upstream.local_addr()?.ip()))?;
-    relay(client, upstream, stop, config.io_timeout)
+    relay(client, upstream, stop, config.handshake_timeout)
 }
 
 fn read_socks_host(stream: &mut TcpStream, atyp: u8) -> io::Result<String> {
@@ -650,7 +713,7 @@ fn connect_numeric(
     let deadline = std::time::Instant::now() + timeout;
     let mut tor = TcpStream::connect_timeout(&config.tor_socks, timeout)?;
     let handshake_timeout = config
-        .io_timeout
+        .handshake_timeout
         .min(deadline.saturating_duration_since(std::time::Instant::now()));
     if handshake_timeout.is_zero() {
         return Err(io::Error::new(
@@ -695,7 +758,7 @@ fn connect_onion(
     let deadline = std::time::Instant::now() + config.connect_timeout;
     let mut tor = TcpStream::connect_timeout(&config.tor_socks, config.connect_timeout)?;
     let handshake_timeout = config
-        .io_timeout
+        .handshake_timeout
         .min(deadline.saturating_duration_since(std::time::Instant::now()));
     if handshake_timeout.is_zero() {
         return Err(io::Error::new(
@@ -1066,7 +1129,7 @@ mod tests {
             max_connections: 8,
             dns_timeout: Duration::from_millis(150),
             connect_timeout: Duration::from_millis(200),
-            io_timeout: Duration::from_millis(500),
+            handshake_timeout: Duration::from_millis(500),
         }
     }
 
@@ -1334,7 +1397,29 @@ mod tests {
     }
 
     #[test]
+    fn daemon_connection_budget_is_atomic_and_bounded() {
+        let active = AtomicUsize::new(0);
+        let reservations = thread::scope(|scope| {
+            (0..MAX_DAEMON_CONNECTIONS + 16)
+                .map(|_| scope.spawn(|| reserve_connection(&active, 128)))
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(
+            reservations
+                .into_iter()
+                .filter(|reserved| *reserved)
+                .count(),
+            128
+        );
+        assert_eq!(active.load(Ordering::Acquire), 128);
+    }
+
+    #[test]
     fn adapter_shutdown_cancels_idle_socks_session() {
+        let _adapter_test = ADAPTER_TEST_LOCK.lock().unwrap();
         let dummy = "127.0.0.1:9".parse().unwrap();
         let adapter = start(config("127.0.0.1:0".parse().unwrap(), dummy, dummy)).unwrap();
         let addr = adapter.local_addr();
@@ -1387,6 +1472,8 @@ mod tests {
 
     #[test]
     fn adapter_pins_dns_answer_to_numeric_tor_connect_and_preserves_tls_bytes() {
+        let _adapter_test = ADAPTER_TEST_LOCK.lock().unwrap();
+        let baseline_permits = ACTIVE_DAEMON_CONNECTIONS.load(Ordering::Acquire);
         let dns = UdpSocket::bind("127.0.0.1:0").unwrap();
         let dns_addr = dns.local_addr().unwrap();
         let dns_thread = thread::spawn(move || {
@@ -1408,6 +1495,7 @@ mod tests {
         let (seen_tx, seen_rx) = mpsc::channel();
         let tor_thread = mock_tor_socks(tor_listener, seen_tx);
         let adapter = start(config("127.0.0.1:0".parse().unwrap(), dns_addr, tor_addr)).unwrap();
+        let adapter_addr = adapter.local_addr();
         let mut client = client_connect(adapter.local_addr(), "public.example", 3);
         let mut reply = [0; 10];
         client.read_exact(&mut reply).unwrap();
@@ -1420,14 +1508,23 @@ mod tests {
         let mut echoed = vec![0; tls_client_hello.len()];
         client.read_exact(&mut echoed).unwrap();
         assert_eq!(echoed, tls_client_hello);
-        drop(client);
+        thread::sleep(Duration::from_millis(250));
+        assert_eq!(adapter.active_connections.load(Ordering::Acquire), 1);
         adapter.shutdown().unwrap();
+        assert_eq!(
+            ACTIVE_DAEMON_CONNECTIONS.load(Ordering::Acquire),
+            baseline_permits
+        );
+        assert!(TcpListener::bind(adapter_addr).is_ok());
+        let mut byte = [0];
+        assert!(matches!(client.read(&mut byte), Ok(0) | Err(_)));
         dns_thread.join().unwrap();
         tor_thread.join().unwrap();
     }
 
     #[test]
     fn dns_timeout_and_tor_upstream_failure_never_fall_back() {
+        let _adapter_test = ADAPTER_TEST_LOCK.lock().unwrap();
         let dns = UdpSocket::bind("127.0.0.1:0").unwrap();
         let dns_addr = dns.local_addr().unwrap();
         let cfg = config(
@@ -1478,6 +1575,7 @@ mod tests {
 
     #[test]
     fn valid_v3_onion_uses_tor_hostname_path_without_dns() {
+        let _adapter_test = ADAPTER_TEST_LOCK.lock().unwrap();
         let key = [11u8; 32];
         let mut input = b".onion checksum".to_vec();
         input.extend_from_slice(&key);
@@ -1513,6 +1611,7 @@ mod tests {
 
     #[test]
     fn prohibited_literal_ip_is_rejected_before_tor_connection() {
+        let _adapter_test = ADAPTER_TEST_LOCK.lock().unwrap();
         let tor_listener = TcpListener::bind("127.0.0.1:0").unwrap();
         tor_listener.set_nonblocking(true).unwrap();
         let tor_addr = tor_listener.local_addr().unwrap();
@@ -1534,6 +1633,7 @@ mod tests {
 
     #[test]
     fn connection_limit_rejects_excess_clients_and_shutdown_reaps_sessions() {
+        let _adapter_test = ADAPTER_TEST_LOCK.lock().unwrap();
         let dummy = "127.0.0.1:9".parse().unwrap();
         let mut cfg = config("127.0.0.1:0".parse().unwrap(), dummy, dummy);
         cfg.max_connections = 1;

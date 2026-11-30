@@ -15,6 +15,8 @@ pub struct CustomWorkerSupervisor {
     root: PathBuf,
     tor_executable: PathBuf,
     children: Mutex<Vec<Option<Child>>>,
+    adapters: Mutex<Vec<Option<crate::dns_adapter::AdapterHandle>>>,
+    starts: Mutex<()>,
     slots: usize,
     stopping: AtomicBool,
 }
@@ -33,6 +35,8 @@ impl CustomWorkerSupervisor {
             root: root.into(),
             tor_executable: executable.into(),
             children: Mutex::new((0..slots).map(|_| None).collect()),
+            adapters: Mutex::new((0..slots).map(|_| None).collect()),
+            starts: Mutex::new(()),
             slots,
             stopping: AtomicBool::new(false),
         }
@@ -40,6 +44,29 @@ impl CustomWorkerSupervisor {
 
     /// Start one slot. Returns `false` when its existing process is still alive.
     pub fn start(&self, id: usize, port: u16, bridge: &Bridge) -> io::Result<bool> {
+        self.start_inner(id, port, None, None, bridge)
+    }
+
+    pub fn start_serving(
+        &self,
+        id: usize,
+        port: u16,
+        dns_port: u16,
+        adapter_port: u16,
+        bridge: &Bridge,
+    ) -> io::Result<bool> {
+        self.start_inner(id, port, Some(dns_port), Some(adapter_port), bridge)
+    }
+
+    fn start_inner(
+        &self,
+        id: usize,
+        port: u16,
+        dns_port: Option<u16>,
+        adapter_port: Option<u16>,
+        bridge: &Bridge,
+    ) -> io::Result<bool> {
+        let _start = self.starts.lock().unwrap();
         let index = self.slot(id)?;
         if self.stopping.load(Ordering::SeqCst) {
             return Err(io::Error::new(
@@ -47,16 +74,26 @@ impl CustomWorkerSupervisor {
                 "custom worker supervisor is stopping",
             ));
         }
-        let mut children = self.children.lock().unwrap();
-        if let Some(child) = children[index].as_mut() {
-            match child.try_wait()? {
-                None => return Ok(false),
-                Some(_) => {
-                    let child = children[index].take().unwrap();
-                    let _ = worker::terminate_child(child);
-                    children[index] = None;
+        let (existing, exited_child) = {
+            let mut children = self.children.lock().unwrap();
+            if let Some(child) = children[index].as_mut() {
+                match child.try_wait()? {
+                    None => (true, None),
+                    Some(_) => (false, children[index].take()),
                 }
+            } else {
+                (false, None)
             }
+        };
+        if let Some(child) = exited_child {
+            self.stop_adapter(index);
+            let _ = worker::terminate_child(child);
+        }
+        if existing {
+            if let (Some(dns_port), Some(adapter_port)) = (dns_port, adapter_port) {
+                let _ = self.ensure_adapter(index, port, dns_port, adapter_port);
+            }
+            return Ok(false);
         }
         if self.stopping.load(Ordering::SeqCst) {
             return Err(io::Error::new(
@@ -64,17 +101,41 @@ impl CustomWorkerSupervisor {
                 "custom worker supervisor is stopping",
             ));
         }
-        let child = if self.tor_executable == Path::new("tor") {
-            worker::spawn(&self.root, id, port, bridge)?
+        self.stop_adapter(index);
+        let child = if let (Some(dns_port), Some(_adapter_port)) = (dns_port, adapter_port) {
+            if self.tor_executable == Path::new("tor") {
+                worker::spawn_serving_with_executable(
+                    &self.root,
+                    id,
+                    port,
+                    dns_port,
+                    bridge,
+                    Path::new("tor"),
+                )?
+            } else {
+                worker::spawn_serving_with_executable(
+                    &self.root,
+                    id,
+                    port,
+                    dns_port,
+                    bridge,
+                    &self.tor_executable,
+                )?
+            }
         } else {
             worker::spawn_with_executable(&self.root, id, port, bridge, &self.tor_executable)?
         };
-        children[index] = Some(child);
+        self.children.lock().unwrap()[index] = Some(child);
+        if let (Some(dns_port), Some(adapter_port)) = (dns_port, adapter_port) {
+            let _ = self.ensure_adapter(index, port, dns_port, adapter_port);
+        }
         Ok(true)
     }
 
     pub fn stop(&self, id: usize) -> io::Result<()> {
+        let _start = self.starts.lock().unwrap();
         let index = self.slot(id)?;
+        self.stop_adapter(index);
         let child = self.children.lock().unwrap()[index].take();
         if let Some(child) = child {
             worker::terminate_child(child)?;
@@ -84,27 +145,23 @@ impl CustomWorkerSupervisor {
 
     /// Poll, reap exited children, and return their worker IDs.
     pub fn reap_exited(&self, ids: impl IntoIterator<Item = usize>) -> Vec<usize> {
-        let mut children = self.children.lock().unwrap();
         let mut exited = Vec::new();
         for id in ids {
             let Ok(index) = self.slot(id) else { continue };
-            let Some(child) = children[index].as_mut() else {
-                continue;
+            let child = {
+                let mut children = self.children.lock().unwrap();
+                let Some(child) = children[index].as_mut() else {
+                    continue;
+                };
+                match child.try_wait() {
+                    Ok(None) => None,
+                    Ok(Some(_)) | Err(_) => children[index].take(),
+                }
             };
-            match child.try_wait() {
-                Ok(Some(_)) => {
-                    if let Some(child) = children[index].take() {
-                        let _ = worker::terminate_child(child);
-                    }
-                    exited.push(id);
-                }
-                Ok(None) => {}
-                Err(_) => {
-                    if let Some(child) = children[index].take() {
-                        let _ = worker::terminate_child(child);
-                    }
-                    exited.push(id);
-                }
+            if let Some(child) = child {
+                self.stop_adapter(index);
+                let _ = worker::terminate_child(child);
+                exited.push(id);
             }
         }
         exited
@@ -113,19 +170,21 @@ impl CustomWorkerSupervisor {
     /// Check one slot and reap it if its process exited.
     pub fn is_running(&self, id: usize) -> io::Result<bool> {
         let index = self.slot(id)?;
-        let mut children = self.children.lock().unwrap();
-        let Some(child) = children[index].as_mut() else {
-            return Ok(false);
-        };
-        match child.try_wait()? {
-            None => Ok(true),
-            Some(_) => {
-                if let Some(child) = children[index].take() {
-                    worker::terminate_child(child)?;
-                }
-                Ok(false)
+        let (running, exited_child) = {
+            let mut children = self.children.lock().unwrap();
+            let Some(child) = children[index].as_mut() else {
+                return Ok(false);
+            };
+            match child.try_wait()? {
+                None => (true, None),
+                Some(_) => (false, children[index].take()),
             }
+        };
+        if let Some(child) = exited_child {
+            self.stop_adapter(index);
+            worker::terminate_child(child)?;
         }
+        Ok(running)
     }
 
     /// Observe process liveness without removing its handle; the lifecycle loop can still reap it.
@@ -135,7 +194,84 @@ impl CustomWorkerSupervisor {
         let Some(child) = children[index].as_mut() else {
             return Ok(false);
         };
-        child.try_wait().map(|status| status.is_none())
+        let alive = child.try_wait().map(|status| status.is_none())?;
+        drop(children);
+        if !alive {
+            self.stop_adapter(index);
+        }
+        Ok(alive)
+    }
+
+    pub fn ensure_serving_adapter(
+        &self,
+        id: usize,
+        socks_port: u16,
+        dns_port: u16,
+        adapter_port: u16,
+    ) -> bool {
+        let Ok(index) = self.slot(id) else {
+            return false;
+        };
+        self.ensure_adapter(index, socks_port, dns_port, adapter_port)
+    }
+
+    pub fn adapter_port(&self, id: usize) -> Option<u16> {
+        let index = self.slot(id).ok()?;
+        if !self.process_alive(id).unwrap_or(false) {
+            return None;
+        }
+        let mut adapters = self.adapters.lock().unwrap();
+        if adapters[index]
+            .as_ref()
+            .is_some_and(|adapter| adapter.is_running())
+        {
+            Some(crate::serving::CUSTOM_ADAPTER_PORT_BASE + index as u16)
+        } else {
+            adapters[index].take();
+            None
+        }
+    }
+
+    fn ensure_adapter(
+        &self,
+        index: usize,
+        socks_port: u16,
+        dns_port: u16,
+        adapter_port: u16,
+    ) -> bool {
+        if self.stopping.load(Ordering::SeqCst) || !self.process_alive(index + 1).unwrap_or(false) {
+            return false;
+        }
+        let mut adapters = self.adapters.lock().unwrap();
+        if adapters[index]
+            .as_ref()
+            .is_some_and(|adapter| adapter.is_running())
+        {
+            return true;
+        }
+        adapters[index].take();
+        let config = crate::dns_adapter::AdapterConfig {
+            bind: ([127, 0, 0, 1], adapter_port).into(),
+            tor_dns: ([127, 0, 0, 1], dns_port).into(),
+            tor_socks: ([127, 0, 0, 1], socks_port).into(),
+            max_connections: 32,
+            dns_timeout: std::time::Duration::from_secs(2),
+            connect_timeout: std::time::Duration::from_secs(5),
+            handshake_timeout: std::time::Duration::from_secs(5),
+        };
+        match crate::dns_adapter::start(config) {
+            Ok(adapter) => {
+                adapters[index] = Some(adapter);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn stop_adapter(&self, index: usize) {
+        if let Some(adapter) = self.adapters.lock().unwrap()[index].take() {
+            let _ = adapter.shutdown();
+        }
     }
 
     #[cfg(test)]
@@ -152,7 +288,11 @@ impl CustomWorkerSupervisor {
 
     /// Reject future starts, then terminate and reap every owned process group.
     pub fn shutdown(&self) {
+        let _start = self.starts.lock().unwrap();
         self.stopping.store(true, Ordering::SeqCst);
+        for index in 0..self.slots {
+            self.stop_adapter(index);
+        }
         let children = self
             .children
             .lock()
@@ -188,7 +328,7 @@ mod tests {
     use super::*;
     use std::{
         fs,
-        io::Write,
+        io::{Read, Write},
         os::unix::fs::PermissionsExt,
         sync::atomic::{AtomicU64, Ordering},
         time::{Duration, Instant},
@@ -224,6 +364,43 @@ mod tests {
         let supervisor = CustomWorkerSupervisor::with_executable(&root, &script, 6);
         let bridge = Bridge::parse("obfs4 relay.example:443 cert=fixture iat-mode=0").unwrap();
         (root, supervisor, bridge)
+    }
+
+    fn mock_tor_socks() -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
+        let listener =
+            std::net::TcpListener::bind(std::net::SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let address = listener.local_addr().unwrap();
+        let thread = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut greeting = [0; 3];
+            stream.read_exact(&mut greeting).unwrap();
+            assert_eq!(greeting, [5, 1, 0]);
+            stream.write_all(&[5, 0]).unwrap();
+            let mut request = [0; 10];
+            stream.read_exact(&mut request).unwrap();
+            assert_eq!(&request[..4], &[5, 1, 0, 1]);
+            assert_eq!(&request[4..8], &[8, 8, 8, 8]);
+            stream.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0]).unwrap();
+            let mut buffer = [0; 64];
+            while stream.read(&mut buffer).is_ok_and(|count| count != 0) {}
+        });
+        (address, thread)
+    }
+
+    fn connect_adapter_tunnel(address: std::net::SocketAddr) -> std::net::TcpStream {
+        let mut client = std::net::TcpStream::connect(address).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        client.write_all(&[5, 1, 0]).unwrap();
+        let mut method = [0; 2];
+        client.read_exact(&mut method).unwrap();
+        assert_eq!(method, [5, 0]);
+        client.write_all(&[5, 1, 0, 1, 8, 8, 8, 8, 1, 187]).unwrap();
+        let mut response = [0; 10];
+        client.read_exact(&mut response).unwrap();
+        assert_eq!(response[1], 0);
+        client
     }
 
     #[test]
@@ -306,6 +483,65 @@ mod tests {
         assert_eq!(launched, 1);
         assert!(supervisor.is_running(3).unwrap());
         supervisor.shutdown();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn worker_stop_cancels_adapter_tunnel_and_releases_port_and_permit() {
+        let _adapter_test = crate::dns_adapter::ADAPTER_TEST_LOCK.lock().unwrap();
+        let (root, supervisor, bridge) = fixture();
+        let baseline = crate::dns_adapter::active_daemon_connections_for_test();
+        let (tor1, tor_thread1) = mock_tor_socks();
+        let (tor2, tor_thread2) = mock_tor_socks();
+        for id in 1..=2 {
+            let child =
+                crate::default_worker::spawn_owned(std::process::Command::new("sleep").arg("30"))
+                    .unwrap();
+            supervisor.attach_child_for_test(id, child);
+        }
+        assert!(supervisor.ensure_serving_adapter(1, tor1.port(), 23005, 22005));
+        assert!(supervisor.ensure_serving_adapter(2, tor2.port(), 23006, 22006));
+        let mut client1 = connect_adapter_tunnel(([127, 0, 0, 1], 22005).into());
+        let mut client2 = connect_adapter_tunnel(([127, 0, 0, 1], 22006).into());
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while crate::dns_adapter::active_daemon_connections_for_test() < baseline + 2
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            crate::dns_adapter::active_daemon_connections_for_test(),
+            baseline + 2
+        );
+
+        supervisor.stop(1).unwrap();
+        assert_eq!(
+            crate::dns_adapter::active_daemon_connections_for_test(),
+            baseline + 1
+        );
+        assert!(
+            std::net::TcpListener::bind(std::net::SocketAddr::from(([127, 0, 0, 1], 22005,)))
+                .is_ok()
+        );
+        assert!(matches!(client1.read(&mut [0; 1]), Ok(0) | Err(_)));
+        assert!(supervisor
+            .start_serving(1, 19060, 23005, 22005, &bridge)
+            .unwrap());
+        assert_eq!(supervisor.adapter_port(1), Some(22005));
+        supervisor.stop(1).unwrap();
+
+        supervisor.shutdown();
+        assert_eq!(
+            crate::dns_adapter::active_daemon_connections_for_test(),
+            baseline
+        );
+        assert!(
+            std::net::TcpListener::bind(std::net::SocketAddr::from(([127, 0, 0, 1], 22006,)))
+                .is_ok()
+        );
+        assert!(matches!(client2.read(&mut [0; 1]), Ok(0) | Err(_)));
+        tor_thread1.join().unwrap();
+        tor_thread2.join().unwrap();
         let _ = fs::remove_dir_all(root);
     }
 

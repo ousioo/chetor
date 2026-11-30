@@ -11,6 +11,8 @@ use std::{
 pub struct Worker {
     pub id: usize,
     pub port: u16,
+    pub dns_port: Option<u16>,
+    pub adapter_port: Option<u16>,
     pub is_tester: bool,
     pub bridge_id: Option<String>,
     pub bridge_type: Option<String>,
@@ -32,6 +34,7 @@ pub struct Worker {
     pub rotation_reason: Option<String>,
 }
 impl Worker {
+    #[cfg(test)]
     pub fn new(id: usize) -> Self {
         Self::new_with_role(id, false)
     }
@@ -39,6 +42,10 @@ impl Worker {
         Self {
             id,
             port: 19059 + id as u16,
+            dns_port: (!is_tester && (1..=10).contains(&id))
+                .then_some(crate::serving::CUSTOM_DNS_PORT_BASE + id as u16 - 1),
+            adapter_port: (!is_tester && (1..=10).contains(&id))
+                .then_some(crate::serving::CUSTOM_ADAPTER_PORT_BASE + id as u16 - 1),
             is_tester,
             bridge_id: None,
             bridge_type: None,
@@ -67,11 +74,23 @@ impl Worker {
     }
 }
 
+#[cfg(test)]
 pub fn write_config(
     root: &Path,
     id: usize,
     port: u16,
     control: u16,
+    bridge: &Bridge,
+) -> io::Result<PathBuf> {
+    write_config_with_dns_port(root, id, port, control, None, bridge)
+}
+
+pub fn write_config_with_dns_port(
+    root: &Path,
+    id: usize,
+    port: u16,
+    control: u16,
+    dns_port: Option<u16>,
     bridge: &Bridge,
 ) -> io::Result<PathBuf> {
     let dir = root.join(format!("data/instances/tor{id}"));
@@ -88,7 +107,8 @@ pub fn write_config(
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&state, fs::Permissions::from_mode(0o700))?;
     }
-    let config = format!("ClientOnly 1\nUseBridges 1\nSocksPort 127.0.0.1:{port}\nControlPort 127.0.0.1:{control}\nCookieAuthentication 1\nCookieAuthFile {}/control_auth_cookie\nDataDirectory {}\nClientTransportPlugin obfs4,webtunnel exec /usr/bin/lyrebird\nLog notice file {}/tor.log\n{}\n", state.display(), state.display(), dir.display(), bridge.line);
+    let dns_port_line = dns_port.map_or_else(String::new, |p| format!("DNSPort 127.0.0.1:{p}\n"));
+    let config = format!("ClientOnly 1\nUseBridges 1\nSocksPort 127.0.0.1:{port}\nControlPort 127.0.0.1:{control}\n{dns_port_line}CookieAuthentication 1\nCookieAuthFile {}/control_auth_cookie\nDataDirectory {}\nClientTransportPlugin obfs4,webtunnel exec /usr/bin/lyrebird\nLog notice file {}/tor.log\n{}\n", state.display(), state.display(), dir.display(), bridge.line);
     let path = dir.join("torrc");
     fs::write(&path, config)?;
     #[cfg(unix)]
@@ -142,11 +162,21 @@ mod tests {
         assert_eq!(logs.len(), 15);
         let _ = fs::remove_dir_all(root);
     }
-}
-pub fn spawn(root: &Path, id: usize, port: u16, bridge: &Bridge) -> io::Result<Child> {
-    spawn_with_executable(root, id, port, bridge, Path::new("tor"))
-}
 
+    #[test]
+    fn dns_port_is_present_only_for_serving_worker_configurations() {
+        let root = std::env::temp_dir().join(format!("chetor-dns-port-{}", std::process::id()));
+        let bridge = Bridge::parse("obfs4 relay.example:443 cert=fixture iat-mode=0").unwrap();
+        let serving =
+            write_config_with_dns_port(&root, 1, 19060, 19160, Some(23005), &bridge).unwrap();
+        let tester = write_config(&root, 11, 19070, 19170, &bridge).unwrap();
+        assert!(fs::read_to_string(serving)
+            .unwrap()
+            .contains("DNSPort 127.0.0.1:23005"));
+        assert!(!fs::read_to_string(tester).unwrap().contains("DNSPort"));
+        let _ = fs::remove_dir_all(root);
+    }
+}
 pub fn spawn_with_executable(
     root: &Path,
     id: usize,
@@ -154,8 +184,30 @@ pub fn spawn_with_executable(
     bridge: &Bridge,
     executable: &Path,
 ) -> io::Result<Child> {
+    spawn_with_dns_port(root, id, port, bridge, executable, None)
+}
+
+pub fn spawn_serving_with_executable(
+    root: &Path,
+    id: usize,
+    port: u16,
+    dns_port: u16,
+    bridge: &Bridge,
+    executable: &Path,
+) -> io::Result<Child> {
+    spawn_with_dns_port(root, id, port, bridge, executable, Some(dns_port))
+}
+
+fn spawn_with_dns_port(
+    root: &Path,
+    id: usize,
+    port: u16,
+    bridge: &Bridge,
+    executable: &Path,
+    dns_port: Option<u16>,
+) -> io::Result<Child> {
     let control = 19160 + (id - 1) as u16;
-    let cfg = write_config(root, id, port, control, bridge)?;
+    let cfg = write_config_with_dns_port(root, id, port, control, dns_port, bridge)?;
     let mut command = Command::new(executable);
     #[cfg(unix)]
     {

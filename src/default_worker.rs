@@ -65,6 +65,7 @@ pub struct DefaultWorker {
     pub enabled: bool,
     pub socks_port: u16,
     pub control_port: u16,
+    pub dns_port: u16,
     pub data_directory: PathBuf,
 }
 
@@ -78,6 +79,7 @@ pub fn definitions(root: impl Into<PathBuf>) -> [DefaultWorker; 5] {
             enabled: true,
             socks_port: 20000 + i as u16,
             control_port: 20100 + i as u16,
+            dns_port: crate::serving::DEFAULT_DNS_PORT_BASE + i as u16,
             data_directory: root.join("data/default-workers").join(mode.id()),
         }
     })
@@ -105,8 +107,8 @@ pub fn build_config(worker: &DefaultWorker) -> io::Result<String> {
         std::env::current_dir()?.join(&worker.data_directory)
     };
     let cookie = data_directory.join("control_auth_cookie");
-    Ok(format!("ClientOnly 1\nUseBridges 0\nSocksPort 127.0.0.1:{}\nControlPort 127.0.0.1:{}\nCookieAuthentication 1\nCookieAuthFile {}\nDataDirectory {}\nLog notice file {}/tor.log\n",
-        worker.socks_port, worker.control_port, cookie.display(), data_directory.display(), data_directory.display()))
+    Ok(format!("ClientOnly 1\nUseBridges 0\nSocksPort 127.0.0.1:{}\nControlPort 127.0.0.1:{}\nDNSPort 127.0.0.1:{}\nCookieAuthentication 1\nCookieAuthFile {}\nDataDirectory {}\nLog notice file {}/tor.log\n",
+        worker.socks_port, worker.control_port, worker.dns_port, cookie.display(), data_directory.display(), data_directory.display()))
 }
 
 const BUILTIN_CONFIG: &str = include_str!("../resources/default-workers/builtin.json");
@@ -244,8 +246,8 @@ fn build_meek_config(worker: &DefaultWorker) -> io::Result<String> {
         std::env::current_dir()?.join(&worker.data_directory)
     };
     let cookie = data_directory.join("control_auth_cookie");
-    let config = format!("ClientOnly 1\nUseBridges 1\nSocksPort 127.0.0.1:{}\nControlPort 127.0.0.1:{}\nCookieAuthentication 1\nCookieAuthFile {}\nDataDirectory {}\nLog notice file {}/tor.log\nClientTransportPlugin meek_lite exec /usr/bin/lyrebird\nBridge {}\n",
-        worker.socks_port, worker.control_port, cookie.display(), data_directory.display(), data_directory.display(), bridge);
+    let config = format!("ClientOnly 1\nUseBridges 1\nSocksPort 127.0.0.1:{}\nControlPort 127.0.0.1:{}\nDNSPort 127.0.0.1:{}\nCookieAuthentication 1\nCookieAuthFile {}\nDataDirectory {}\nLog notice file {}/tor.log\nClientTransportPlugin meek_lite exec /usr/bin/lyrebird\nBridge {}\n",
+        worker.socks_port, worker.control_port, worker.dns_port, cookie.display(), data_directory.display(), data_directory.display(), bridge);
     Ok(config)
 }
 
@@ -257,8 +259,8 @@ fn build_snowflake_config(worker: &DefaultWorker) -> io::Result<String> {
         std::env::current_dir()?.join(&worker.data_directory)
     };
     let cookie = data_directory.join("control_auth_cookie");
-    let mut config = format!("ClientOnly 1\nUseBridges 1\nSocksPort 127.0.0.1:{}\nControlPort 127.0.0.1:{}\nCookieAuthentication 1\nCookieAuthFile {}\nDataDirectory {}\nLog notice file {}/tor.log\nClientTransportPlugin snowflake exec /usr/bin/lyrebird\n",
-        worker.socks_port, worker.control_port, cookie.display(), data_directory.display(), data_directory.display());
+    let mut config = format!("ClientOnly 1\nUseBridges 1\nSocksPort 127.0.0.1:{}\nControlPort 127.0.0.1:{}\nDNSPort 127.0.0.1:{}\nCookieAuthentication 1\nCookieAuthFile {}\nDataDirectory {}\nLog notice file {}/tor.log\nClientTransportPlugin snowflake exec /usr/bin/lyrebird\n",
+        worker.socks_port, worker.control_port, worker.dns_port, cookie.display(), data_directory.display(), data_directory.display());
     for bridge in bridges {
         config.push_str("Bridge ");
         config.push_str(&bridge);
@@ -275,8 +277,8 @@ fn build_obfs4_config(worker: &DefaultWorker) -> io::Result<String> {
         std::env::current_dir()?.join(&worker.data_directory)
     };
     let cookie = data_directory.join("control_auth_cookie");
-    let mut config = format!("ClientOnly 1\nUseBridges 1\nSocksPort 127.0.0.1:{}\nControlPort 127.0.0.1:{}\nCookieAuthentication 1\nCookieAuthFile {}\nDataDirectory {}\nLog notice file {}/tor.log\nClientTransportPlugin obfs4 exec /usr/bin/lyrebird\n",
-        worker.socks_port, worker.control_port, cookie.display(), data_directory.display(), data_directory.display());
+    let mut config = format!("ClientOnly 1\nUseBridges 1\nSocksPort 127.0.0.1:{}\nControlPort 127.0.0.1:{}\nDNSPort 127.0.0.1:{}\nCookieAuthentication 1\nCookieAuthFile {}\nDataDirectory {}\nLog notice file {}/tor.log\nClientTransportPlugin obfs4 exec /usr/bin/lyrebird\n",
+        worker.socks_port, worker.control_port, worker.dns_port, cookie.display(), data_directory.display(), data_directory.display());
     for bridge in bridges {
         config.push_str("Bridge ");
         config.push_str(&bridge);
@@ -366,6 +368,7 @@ pub struct DefaultWorkerManager {
     workers: [DefaultWorker; 5],
     enabled: [bool; 5],
     children: Mutex<Vec<Option<Child>>>,
+    adapters: Mutex<Vec<Option<crate::dns_adapter::AdapterHandle>>>,
     health: Mutex<Vec<WorkerHealth>>,
     connectivity: Mutex<Vec<ConnectivityHealth>>,
     executable: PathBuf,
@@ -800,6 +803,7 @@ impl DefaultWorkerManager {
             workers,
             enabled,
             children: Mutex::new((0..5).map(|_| None).collect()),
+            adapters: Mutex::new((0..5).map(|_| None).collect()),
             health: Mutex::new(health),
             connectivity: Mutex::new(
                 (0..5)
@@ -911,6 +915,18 @@ impl DefaultWorkerManager {
             })
             .collect()
     }
+    pub(crate) fn eligible_shared_serving_workers(&self) -> Vec<EligibleServingWorker> {
+        self.eligible_serving_workers()
+            .into_iter()
+            .filter_map(|worker| {
+                let i = self.workers.iter().position(|item| item.id == worker.id)?;
+                if !self.ensure_worker_adapter(i) {
+                    return None;
+                }
+                Some(worker)
+            })
+            .collect()
+    }
     pub(crate) fn xray_executable(&self) -> &Path {
         &self.xray_executable
     }
@@ -958,14 +974,25 @@ impl DefaultWorkerManager {
             self.set_health(i, WorkerState::Unavailable(msg.clone()), 0, None);
             return Err(io::Error::new(io::ErrorKind::Unsupported, msg));
         }
-        let mut children = self.children.lock().unwrap();
-        if let Some(child) = children[i].as_mut() {
-            if child.try_wait()?.is_none() {
-                return Ok(());
+        let already_running = {
+            let mut children = self.children.lock().unwrap();
+            if let Some(child) = children[i].as_mut() {
+                if child.try_wait()?.is_none() {
+                    true
+                } else {
+                    let _ = child.wait();
+                    children[i] = None;
+                    false
+                }
+            } else {
+                false
             }
-            let _ = child.wait();
-            children[i] = None;
+        };
+        if already_running {
+            self.ensure_worker_adapter(i);
+            return Ok(());
         }
+        self.stop_worker_adapter(i);
         let worker = &self.workers[i];
         self.set_health(i, WorkerState::Starting, 0, None);
         self.invalidate_connectivity(i);
@@ -994,8 +1021,9 @@ impl DefaultWorkerManager {
         })();
         match result {
             Ok(child) => {
-                children[i] = Some(child);
+                self.children.lock().unwrap()[i] = Some(child);
                 self.set_health(i, WorkerState::Starting, 0, None);
+                self.ensure_worker_adapter(i);
                 Ok(())
             }
             Err(e) => {
@@ -1016,6 +1044,7 @@ impl DefaultWorkerManager {
             .iter()
             .position(|w| w.id == id)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "unknown default worker"))?;
+        self.stop_worker_adapter(i);
         stop_child(&mut self.children.lock().unwrap()[i])?;
         self.pending_restarts.lock().unwrap()[i] = None;
         self.restarts.lock().unwrap()[i].pending_reason = None;
@@ -1042,6 +1071,9 @@ impl DefaultWorkerManager {
         self.pending_restarts.lock().unwrap().fill(None);
         for restart in self.restarts.lock().unwrap().iter_mut() {
             restart.pending_reason = None;
+        }
+        for i in 0..self.workers.len() {
+            self.stop_worker_adapter(i);
         }
         let mut children = self.children.lock().unwrap();
         let mut first_error = None;
@@ -1089,6 +1121,54 @@ impl DefaultWorkerManager {
             consecutive_failures: 0,
         };
     }
+
+    fn ensure_worker_adapter(&self, i: usize) -> bool {
+        if self.stopping.load(Ordering::Acquire) || !self.enabled[i] {
+            return false;
+        }
+        let process_alive = self.children.lock().unwrap()[i]
+            .as_mut()
+            .is_some_and(|child| child.try_wait().is_ok_and(|status| status.is_none()));
+        if !process_alive {
+            self.stop_worker_adapter(i);
+            return false;
+        }
+        let mut adapters = self.adapters.lock().unwrap();
+        if adapters[i]
+            .as_ref()
+            .is_some_and(|adapter| adapter.is_running())
+        {
+            return true;
+        }
+        adapters[i].take();
+        let worker = &self.workers[i];
+        let config = crate::dns_adapter::AdapterConfig {
+            bind: (
+                [127, 0, 0, 1],
+                crate::serving::DEFAULT_ADAPTER_PORT_BASE + i as u16,
+            )
+                .into(),
+            tor_dns: ([127, 0, 0, 1], worker.dns_port).into(),
+            tor_socks: ([127, 0, 0, 1], worker.socks_port).into(),
+            max_connections: 32,
+            dns_timeout: Duration::from_secs(2),
+            connect_timeout: Duration::from_secs(5),
+            handshake_timeout: Duration::from_secs(5),
+        };
+        match crate::dns_adapter::start(config) {
+            Ok(adapter) => {
+                adapters[i] = Some(adapter);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn stop_worker_adapter(&self, i: usize) {
+        if let Some(adapter) = self.adapters.lock().unwrap()[i].take() {
+            let _ = adapter.shutdown();
+        }
+    }
     pub fn monitor_once(&self) {
         self.monitor_once_with(|| {});
     }
@@ -1121,6 +1201,7 @@ impl DefaultWorkerManager {
                 }
             };
             if exited {
+                self.stop_worker_adapter(i);
                 self.set_health(
                     i,
                     WorkerState::Failed("Tor process exited unexpectedly".into()),
@@ -1136,6 +1217,7 @@ impl DefaultWorkerManager {
                 after_worker();
                 continue;
             }
+            self.ensure_worker_adapter(i);
             match control_bootstrap(&self.workers[i]) {
                 Ok(Some(progress)) => {
                     self.set_health(
@@ -2161,6 +2243,7 @@ mod tests {
             .unwrap()
             .join("root/data/default-workers/direct");
         assert!(config.contains("UseBridges 0\n"));
+        assert!(config.contains("DNSPort 127.0.0.1:23000\n"));
         assert!(config.contains("SocksPort 127.0.0.1:20000\n"));
         assert!(config.contains("ControlPort 127.0.0.1:20100\n"));
         assert!(config.contains(&format!("DataDirectory {}\n", expected_data.display())));
@@ -2217,6 +2300,7 @@ mod tests {
             assert!(config.contains(&format!("DataDirectory {}\n", data.display())));
             assert!(config.contains(&format!("SocksPort 127.0.0.1:{}\n", worker.socks_port)));
             assert!(config.contains(&format!("ControlPort 127.0.0.1:{}\n", worker.control_port)));
+            assert!(config.contains(&format!("DNSPort 127.0.0.1:{}\n", worker.dns_port)));
         }
     }
 
