@@ -116,13 +116,22 @@ Local C03.3 acceptance used the bundled Xray 26.9.9 binary. Its configuration va
 - Snowflake AMP parameters are unavailable; Snowflake AMP remains unsupported.
 - Upstream redistribution licensing for bundled bridge configuration, and Lyrebird provenance, remain unresolved. Confirm both before publication or redistribution.
 - Production HTTPS and VLESS integration have not been live-tested with the new default-worker implementation.
-- DNS privacy acceptance remains pending. `IPOnDemand` may resolve client hostnames for private-range matching through Xray's built-in resolver; the current template has no explicit DNS configuration, so Xray uses the ordinary system resolver. The unchanged hostname then goes to Tor under `targetStrategy: AsIs`, where Tor resolves it again. This leaks destination DNS to the system resolver and creates a rebinding mismatch between the address checked by Xray and the address resolved by Tor. No resolver deployment or external DNS service is included.
+- DNS privacy acceptance remains pending for the running gateway. It still uses `IPOnDemand` with Xray's ordinary system resolver, then forwards the hostname to Tor under `targetStrategy: AsIs`; this leaks destination DNS and permits a resolution/re-connection mismatch. The new internal adapter is not integrated into worker supervision or Xray.
 
 ### C04.2 routing security findings
 
 - Shared runtime generation now explicitly keeps `targetStrategy: AsIs` on worker SOCKS outbounds, puts `blocked` first, and sets `fallbackTag: blocked` on the `leastPing` pool. Synthetic local Xray tests confirmed private IPv4, IPv6 loopback, ULA, link-local, and mapped IPv4 loopback requests did not reach the mock SOCKS; a public TEST-NET IPv4 did. Observatory requests were observed reaching only the Tor-tagged mock SOCKS with the synthetic hostname intact.
 - IPv4-mapped IPv6 verification remains incomplete. The bundled Xray rejects an explicit `::ffff:0:0/96` CIDR rule; mapped loopback was blocked through the IPv4 loopback range, but other mapped private ranges were not independently verified.
 - The tracked template's TLS certificate and key are absent from `/run/chetor-secrets`, so the bundled Xray could not validate that exact template in this workspace. Synthetic Xray configs validated successfully. DNS packet attribution and DNS-rebinding resistance remain unverified and unresolved.
+
+### C04.2c internal pinned-address adapter
+
+- Added an isolated Rust SOCKS5 CONNECT adapter. Each instance accepts only on loopback and pairs one Tor `DNSPort` with that same Tor worker's SOCKS endpoint. Hostnames resolve only through the paired Tor DNSPort; the adapter validates results, then asks the paired Tor SOCKS listener to connect to a numeric address. No system resolver, original-hostname retry, or direct Internet path exists in the adapter.
+- DNS replies require a matching randomized transaction ID, source socket, question name, query type and class. Parser rejects malformed, truncated, oversized, mismatched, or excessive responses. A and AAAA answers, including records in other sections, are checked; any prohibited address rejects the complete response.
+- Address policy normalizes IPv4-mapped IPv6 before rejecting non-public ranges, including private, loopback, link-local, unspecified, multicast, reserved, documentation, shared, translation and protocol-assignment ranges. Literal IP requests use the same policy. V3 `.onion` names use Tor SOCKS directly after base32, version and checksum validation; no DNS request is made.
+- Limits: 64 concurrent clients; 4096-byte DNS replies; 256 DNS records; 16 address candidates; DNS timeout 2 seconds per A/AAAA query; Tor connection and I/O timeouts capped at 5 seconds. Shutdown cancels active relays and joins adapter-owned threads; in-flight DNS and connect operations end at their bounded timeouts. Destination names and addresses are not logged.
+- Hostnames must be ASCII (IDNA/punycode form accepted); Unicode hostnames are rejected. Synthetic tests cover DNS/SOCKS fixtures, address pinning, private/mapped-address rejection, onion handling, DNS timeout, upstream failure, TLS-byte transparency, concurrency and shutdown.
+- No live Tor/DNSPort verification has been performed. The adapter is not yet connected to worker supervisors or the running gateway; it currently provides no production DNS privacy or destination-filtering guarantee.
 
 ### C04.1 reliability corrections
 
