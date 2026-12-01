@@ -194,6 +194,15 @@ fn handle_with_facade(
         };
         return stream_combined_events(stream, &m, facade);
     }
+    if path == "/api/v2/settings" && (method == "GET" || method == "POST") {
+        let (status, body) =
+            combined_settings(method, head, body, &m, authentication_required, facade);
+        return respond(&mut stream, status, "application/json", &body);
+    }
+    if method == "POST" && path.starts_with("/api/v2/default-workers/") {
+        let (status, body) = combined_power(head, &m, authentication_required, facade, path, body);
+        return respond(&mut stream, status, "application/json", &body);
+    }
     if method == "GET" && path == "/api/v2/status" {
         let (status, body) = combined_status(head, &m, authentication_required, facade);
         return respond(&mut stream, status, "application/json", &body);
@@ -298,6 +307,160 @@ fn stream_combined_events_inner(
                 )?;
             }
         }
+    }
+}
+
+fn combined_settings(
+    method: &str,
+    head: &str,
+    body: &str,
+    manager: &Manager,
+    auth: bool,
+    facade: Option<&crate::combined::CombinedManagementFacade>,
+) -> (u16, String) {
+    if !stream_authorized(head, manager, auth) {
+        return (401, "{\"error\":\"unauthorized\"}".into());
+    }
+    let Some(facade) = facade else {
+        return (404, "{\"error\":\"combined settings unavailable\"}".into());
+    };
+    if method == "POST" {
+        // Power must pass through the worker lifecycle, not the general settings writer.
+        if body.trim().is_empty()
+            || body.lines().any(|line| {
+                let Some((key, _)) = line.split_once('=') else {
+                    return true;
+                };
+                key.trim().starts_with("default_worker_") || key.trim().is_empty()
+            })
+        {
+            return (400, "{\"error\":\"invalid settings input\"}".into());
+        }
+        let Some((mut candidate, _, _, _)) = facade.settings_snapshot() else {
+            return (503, "{\"error\":\"settings unavailable\"}".into());
+        };
+        if candidate.update(body).is_err() {
+            return (400, "{\"error\":\"invalid settings input\"}".into());
+        }
+        if facade.update_settings(body).is_err() {
+            return (
+                503,
+                "{\"error\":\"settings update failed\",\"application_status\":\"unknown\"}".into(),
+            );
+        }
+    }
+    let Some((configured, live, initial_custom, initial_default)) = facade.settings_snapshot()
+    else {
+        return (503, "{\"error\":\"settings unavailable\"}".into());
+    };
+    let parse = |settings: &crate::config::Settings| -> std::collections::BTreeMap<String, String> {
+        settings
+            .as_toml()
+            .lines()
+            .filter_map(|line| {
+                let (key, value) = line.split_once('=')?;
+                Some((
+                    key.trim().to_owned(),
+                    value.trim().trim_matches('"').to_owned(),
+                ))
+            })
+            .collect()
+    };
+    let (configured, live, initial_custom, initial_default) = (
+        parse(&configured),
+        parse(&live),
+        parse(&initial_custom),
+        parse(&initial_default),
+    );
+    let mut fields = Vec::new();
+    for (key, value) in configured
+        .iter()
+        .filter(|(k, _)| !k.starts_with("default_worker_"))
+    {
+        let custom_fixed = matches!(
+            key.as_str(),
+            "custom_serving_workers"
+                | "custom_tester_workers"
+                | "dns_query_timeout_seconds"
+                | "dns_resolution_timeout_seconds"
+                | "tor_socks_connect_timeout_seconds"
+                | "tor_socks_handshake_timeout_seconds"
+        );
+        let default_fixed = matches!(
+            key.as_str(),
+            "failure_threshold"
+                | "restart_cooldown_seconds"
+                | "dns_query_timeout_seconds"
+                | "dns_resolution_timeout_seconds"
+                | "tor_socks_connect_timeout_seconds"
+                | "tor_socks_handshake_timeout_seconds"
+                | "worker_connectivity_probe_timeout_seconds"
+        );
+        let uncertain = matches!(key.as_str(), "selection_strategy" | "network_identity_id");
+        let custom_value = if uncertain || key == "restart_cooldown_seconds" {
+            None
+        } else if custom_fixed {
+            initial_custom.get(key)
+        } else {
+            live.get(key)
+        };
+        let default_value = if default_fixed {
+            initial_default.get(key)
+        } else {
+            None
+        };
+        let restart_required = if uncertain {
+            "null"
+        } else if (custom_fixed && custom_value != Some(value))
+            || (default_fixed && default_value != Some(value))
+        {
+            "true"
+        } else {
+            "false"
+        };
+        fields.push(format!("{}:{{\"configured\":{},\"effective_custom\":{},\"effective_default\":{},\"restart_required\":{}}}", json_string(key), json_string(value), optional_string(custom_value.map(String::as_str)), optional_string(default_value.map(String::as_str)), restart_required));
+    }
+    (200, format!("{{\"settings\":{{{}}}}}", fields.join(",")))
+}
+
+fn combined_power(
+    head: &str,
+    manager: &Manager,
+    auth: bool,
+    facade: Option<&crate::combined::CombinedManagementFacade>,
+    path: &str,
+    body: &str,
+) -> (u16, String) {
+    if !stream_authorized(head, manager, auth) {
+        return (401, "{\"error\":\"unauthorized\"}".into());
+    }
+    let Some(facade) = facade else {
+        return (404, "{\"error\":\"combined control unavailable\"}".into());
+    };
+    let Some(id) = path
+        .strip_prefix("/api/v2/default-workers/")
+        .and_then(|p| p.strip_suffix("/power"))
+    else {
+        return (404, "{\"error\":\"not found\"}".into());
+    };
+    if !["direct", "obfs4", "snowflake", "snowflake-amp", "meek"].contains(&id) {
+        return (404, "{\"error\":\"unknown worker\"}".into());
+    }
+    let enabled = match body.trim() {
+        "true" => true,
+        "false" => false,
+        _ => return (400, "{\"error\":\"expected boolean\"}".into()),
+    };
+    match facade.set_default_power(id, enabled) {
+        Ok(()) => (200, "{\"ok\":true}".into()),
+        Err(error) if error.starts_with("power preference saved; runtime application failed:") => (
+            503,
+            "{\"error\":\"runtime application failed\",\"preference_saved\":true}".into(),
+        ),
+        Err(_) => (
+            503,
+            "{\"error\":\"power update failed\",\"preference_saved\":null}".into(),
+        ),
     }
 }
 
@@ -1599,6 +1762,155 @@ mod tests {
         server.join().unwrap();
         assert!(response.starts_with("HTTP/1.1 401"));
         assert_eq!(count.load(std::sync::atomic::Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn combined_settings_validate_persist_and_report_effective_values() {
+        let manager = manager();
+        let facade = crate::combined::CombinedManagementFacade::test_facade(Arc::clone(&manager));
+        let head = format!(
+            "POST / HTTP/1.1\r\nAuthorization: Bearer {}\r\n",
+            manager.token()
+        );
+        assert_eq!(
+            combined_settings("GET", "", "", &manager, true, Some(&facade)).0,
+            401
+        );
+        assert_eq!(
+            combined_settings("GET", &head, "", &manager, true, None).0,
+            404
+        );
+        assert_eq!(
+            combined_settings(
+                "POST",
+                &head,
+                "default_worker_direct_enabled=false",
+                &manager,
+                true,
+                Some(&facade)
+            )
+            .0,
+            400
+        );
+        assert_eq!(
+            combined_settings(
+                "POST",
+                &head,
+                "custom_serving_workers=99",
+                &manager,
+                true,
+                Some(&facade)
+            )
+            .0,
+            400
+        );
+        let revision = facade.notifier.revision();
+        let (status, json) = combined_settings(
+            "POST",
+            &head,
+            "custom_serving_workers=7\nhealth_check_seconds=25",
+            &manager,
+            true,
+            Some(&facade),
+        );
+        assert_eq!(status, 200);
+        assert!(json.contains("\"custom_serving_workers\":{\"configured\":\"7\",\"effective_custom\":\"4\",\"effective_default\":null,\"restart_required\":true}"));
+        assert!(json.contains("\"health_check_seconds\":{\"configured\":\"25\",\"effective_custom\":\"25\",\"effective_default\":null,\"restart_required\":false}"));
+        assert!(facade.notifier.revision() > revision);
+        let saved =
+            crate::config::Settings::load(&manager.root.join("config/chetor.toml")).unwrap();
+        assert_eq!(saved.custom_serving_workers, 7);
+        assert_eq!(saved.health_check_seconds, 25);
+        assert!(saved.default_worker_direct_enabled);
+    }
+
+    #[test]
+    fn combined_settings_storage_failure_is_reported_without_secrets() {
+        let manager = manager();
+        let facade = crate::combined::CombinedManagementFacade::test_facade(Arc::clone(&manager));
+        let head = format!(
+            "POST / HTTP/1.1\r\nAuthorization: Bearer {}\r\n",
+            manager.token()
+        );
+        let path = manager.root.join("config/chetor.toml");
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        let (status, response) = combined_settings(
+            "POST",
+            &head,
+            "health_check_seconds=25",
+            &manager,
+            true,
+            Some(&facade),
+        );
+        assert_eq!(status, 503);
+        assert!(response.contains("settings update failed"));
+        assert!(!response.contains(manager.token()));
+        fs::remove_dir(&path).unwrap();
+        let _ = fs::remove_dir_all(&manager.root);
+    }
+
+    #[test]
+    fn combined_settings_concurrent_updates_preserve_each_other() {
+        let manager = manager();
+        let facade = crate::combined::CombinedManagementFacade::test_facade(Arc::clone(&manager));
+        let head = format!(
+            "POST / HTTP/1.1\r\nAuthorization: Bearer {}\r\n",
+            manager.token()
+        );
+        let barrier = Arc::new(std::sync::Barrier::new(3));
+        let handles: Vec<_> = ["custom_serving_workers=6", "health_check_seconds=40"]
+            .into_iter()
+            .map(|body| {
+                let manager = Arc::clone(&manager);
+                let facade = facade.clone();
+                let head = head.clone();
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    combined_settings("POST", &head, body, &manager, true, Some(&facade)).0
+                })
+            })
+            .collect();
+        barrier.wait();
+        for handle in handles {
+            assert_eq!(handle.join().unwrap(), 200);
+        }
+        let saved =
+            crate::config::Settings::load(&manager.root.join("config/chetor.toml")).unwrap();
+        assert_eq!(saved.custom_serving_workers, 6);
+        assert_eq!(saved.health_check_seconds, 40);
+    }
+
+    #[test]
+    fn combined_power_authentication_validation_and_persistence() {
+        let manager = manager();
+        let facade = crate::combined::CombinedManagementFacade::test_facade(Arc::clone(&manager));
+        let path = "/api/v2/default-workers/direct/power";
+        let authorized = format!(
+            "POST / HTTP/1.1\r\nAuthorization: Bearer {}\r\n",
+            manager.token()
+        );
+        assert_eq!(
+            combined_power("", &manager, true, Some(&facade), path, "false").0,
+            401
+        );
+        assert_eq!(
+            combined_power(&authorized, &manager, true, None, path, "false").0,
+            404
+        );
+        assert_eq!(
+            combined_power(&authorized, &manager, true, Some(&facade), path, "invalid").0,
+            400
+        );
+        assert_eq!(
+            combined_power(&authorized, &manager, true, Some(&facade), path, "false").0,
+            200
+        );
+        let settings =
+            crate::config::Settings::load(&manager.root.join("config/chetor.toml")).unwrap();
+        assert!(!settings.default_worker_direct_enabled);
+        assert!(settings.default_worker_obfs4_enabled);
     }
 
     #[test]

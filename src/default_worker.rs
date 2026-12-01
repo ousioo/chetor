@@ -402,8 +402,10 @@ impl WorkerRanking {
 
 pub struct DefaultWorkerManager {
     root: PathBuf,
+    initial_settings: Settings,
     workers: [DefaultWorker; 5],
-    enabled: [bool; 5],
+    enabled: [AtomicBool; 5],
+    power_operations: [Mutex<()>; 5],
     children: Mutex<Vec<Option<Child>>>,
     adapters: Mutex<Vec<Option<crate::dns_adapter::AdapterHandle>>>,
     health: Mutex<Vec<WorkerHealth>>,
@@ -775,6 +777,51 @@ fn validate_xray_bounded(
 
 #[allow(dead_code)]
 impl DefaultWorkerManager {
+    #[allow(dead_code)]
+    pub(crate) fn update_configuration(&self, body: &str) -> Result<Settings, String> {
+        crate::config::update_shared(&self.root.join("config/chetor.toml"), body)
+    }
+
+    pub(crate) fn initial_settings(&self) -> Settings {
+        self.initial_settings.clone()
+    }
+
+    fn worker_index(&self, id: &str) -> io::Result<usize> {
+        self.workers
+            .iter()
+            .position(|worker| worker.id == id)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "unknown default worker"))
+    }
+
+    /// Persist the requested power state before applying it to the owned worker.
+    pub(crate) fn set_power(&self, id: &str, enabled: bool) -> Result<(), String> {
+        let i = self.worker_index(id).map_err(|error| error.to_string())?;
+        let _notify = NotifyDefaultChanges(self);
+        let _operation = self.power_operations[i].lock().unwrap();
+        if self.stopping.load(Ordering::Acquire) {
+            return Err("default worker manager is shutting down".into());
+        }
+        let key = match self.workers[i].mode {
+            ConnectionMode::Direct => "default_worker_direct_enabled",
+            ConnectionMode::Obfs4 => "default_worker_obfs4_enabled",
+            ConnectionMode::Snowflake => "default_worker_snowflake_enabled",
+            ConnectionMode::SnowflakeAmp => "default_worker_snowflake_amp_enabled",
+            ConnectionMode::Meek => "default_worker_meek_enabled",
+        };
+        self.update_configuration(&format!("{key}={enabled}"))?;
+        self.enabled[i].store(enabled, Ordering::Release);
+        let result = if enabled {
+            self.start_locked(id)
+        } else {
+            self.stop_locked(id)
+        };
+        result.map_err(|error| {
+            format!(
+                "power preference saved; runtime application failed: {}",
+                error.kind()
+            )
+        })
+    }
     #[cfg(test)]
     pub(crate) fn has_revision_notifier(
         &self,
@@ -844,6 +891,16 @@ impl DefaultWorkerManager {
             .iter()
             .map(|a| a.as_ref().is_some_and(|a| a.is_running()))
             .collect();
+        let configured =
+            crate::config::cached_settings(&self.root.join("config/chetor.toml")).map(|s| {
+                [
+                    s.default_worker_direct_enabled,
+                    s.default_worker_obfs4_enabled,
+                    s.default_worker_snowflake_enabled,
+                    s.default_worker_snowflake_amp_enabled,
+                    s.default_worker_meek_enabled,
+                ]
+            });
         self.workers
             .iter()
             .enumerate()
@@ -860,8 +917,8 @@ impl DefaultWorkerManager {
                 DefaultWorkerSnapshot {
                     id: worker.id,
                     transport: worker.mode,
-                    configured_enabled: None,
-                    effective_enabled: self.enabled[i],
+                    configured_enabled: configured.as_ref().map(|values| values[i]),
+                    effective_enabled: self.enabled[i].load(Ordering::Acquire),
                     state,
                     process_handle_present: handles[i],
                     bootstrap_percent: health[i].bootstrap,
@@ -971,8 +1028,10 @@ impl DefaultWorkerManager {
         let network_health = NetworkHealthTracker::default();
         Self {
             root,
+            initial_settings: settings.clone(),
             workers,
-            enabled,
+            enabled: enabled.map(AtomicBool::new),
+            power_operations: std::array::from_fn(|_| Mutex::new(())),
             children: Mutex::new((0..5).map(|_| None).collect()),
             adapters: Mutex::new((0..5).map(|_| None).collect()),
             health: Mutex::new(health),
@@ -1054,7 +1113,7 @@ impl DefaultWorkerManager {
             .iter()
             .enumerate()
             .filter_map(|(i, w)| {
-                if !self.enabled[i]
+                if !self.enabled[i].load(Ordering::Acquire)
                     || health[i].state != WorkerState::Bootstrapped
                     || connectivity[i].last_success.is_none()
                     || connectivity[i].consecutive_failures >= self.connectivity_failure_threshold
@@ -1075,7 +1134,7 @@ impl DefaultWorkerManager {
                 let process_alive = self.children.lock().unwrap()[i]
                     .as_mut()
                     .is_some_and(|child| child.try_wait().is_ok_and(|status| status.is_none()));
-                if !self.enabled[i]
+                if !self.enabled[i].load(Ordering::Acquire)
                     || !process_alive
                     || self.health.lock().unwrap()[i].state != WorkerState::Bootstrapped
                 {
@@ -1130,13 +1189,25 @@ impl DefaultWorkerManager {
     }
 
     pub fn start(&self, id: &str) -> io::Result<()> {
+        let i = self.worker_index(id)?;
+        let _operation = self.power_operations[i].lock().unwrap();
+        self.start_locked(id)
+    }
+
+    fn start_locked(&self, id: &str) -> io::Result<()> {
         let _notify = NotifyDefaultChanges(self);
+        if self.stopping.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "default worker manager is shutting down",
+            ));
+        }
         let i = self
             .workers
             .iter()
             .position(|w| w.id == id)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "unknown default worker"))?;
-        if !self.enabled[i] {
+        if !self.enabled[i].load(Ordering::Acquire) {
             self.set_health(i, WorkerState::Disabled, 0, None);
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -1222,6 +1293,12 @@ impl DefaultWorkerManager {
     }
 
     pub fn stop(&self, id: &str) -> io::Result<()> {
+        let i = self.worker_index(id)?;
+        let _operation = self.power_operations[i].lock().unwrap();
+        self.stop_locked(id)
+    }
+
+    fn stop_locked(&self, id: &str) -> io::Result<()> {
         let _notify = NotifyDefaultChanges(self);
         let i = self
             .workers
@@ -1234,7 +1311,7 @@ impl DefaultWorkerManager {
         self.restarts.lock().unwrap()[i].pending_reason = None;
         self.set_health(
             i,
-            if self.enabled[i] {
+            if self.enabled[i].load(Ordering::Acquire) {
                 WorkerState::Stopped
             } else {
                 WorkerState::Disabled
@@ -1247,12 +1324,20 @@ impl DefaultWorkerManager {
     }
 
     pub fn restart(&self, id: &str) -> io::Result<()> {
-        self.stop(id)?;
-        self.start(id)
+        let i = self.worker_index(id)?;
+        let _operation = self.power_operations[i].lock().unwrap();
+        self.stop_locked(id)?;
+        self.start_locked(id)
     }
 
     pub fn shutdown(&self) -> io::Result<()> {
         let _notify = NotifyDefaultChanges(self);
+        self.stopping.store(true, Ordering::Release);
+        let _operations: Vec<_> = self
+            .power_operations
+            .iter()
+            .map(|operation| operation.lock().unwrap())
+            .collect();
         self.pending_restarts.lock().unwrap().fill(None);
         for restart in self.restarts.lock().unwrap().iter_mut() {
             restart.pending_reason = None;
@@ -1272,7 +1357,7 @@ impl DefaultWorkerManager {
         for i in 0..self.enabled.len() {
             self.set_health(
                 i,
-                if self.enabled[i] {
+                if self.enabled[i].load(Ordering::Acquire) {
                     WorkerState::Stopped
                 } else {
                     WorkerState::Disabled
@@ -1309,7 +1394,7 @@ impl DefaultWorkerManager {
 
     fn ensure_worker_adapter(&self, i: usize) -> bool {
         let _notify = NotifyDefaultChanges(self);
-        if self.stopping.load(Ordering::Acquire) || !self.enabled[i] {
+        if self.stopping.load(Ordering::Acquire) || !self.enabled[i].load(Ordering::Acquire) {
             return false;
         }
         let process_alive = self.children.lock().unwrap()[i]
@@ -1369,7 +1454,7 @@ impl DefaultWorkerManager {
             if self.stopping.load(Ordering::SeqCst) {
                 break;
             }
-            if !self.enabled[i] {
+            if !self.enabled[i].load(Ordering::Acquire) {
                 after_worker();
                 continue;
             }
@@ -1511,7 +1596,9 @@ impl DefaultWorkerManager {
             return;
         }
         let _probe_guard = AtomicFlagReset(&self.probe_in_flight[i]);
-        if !self.enabled[i] || self.health.lock().unwrap()[i].state != WorkerState::Bootstrapped {
+        if !self.enabled[i].load(Ordering::Acquire)
+            || self.health.lock().unwrap()[i].state != WorkerState::Bootstrapped
+        {
             return;
         }
         let initial_health = self.network_snapshot();
@@ -1579,7 +1666,7 @@ impl DefaultWorkerManager {
     }
     fn request_restart(&self, i: usize, reason: String) {
         if self.stopping.load(Ordering::SeqCst)
-            || !self.enabled[i]
+            || !self.enabled[i].load(Ordering::Acquire)
             || !matches!(
                 self.workers[i].mode,
                 ConnectionMode::Direct
@@ -1623,7 +1710,7 @@ impl DefaultWorkerManager {
             let mut stats = self.restarts.lock().unwrap();
             (0..self.workers.len()).find_map(|i| {
                 let reason = pending[i].as_ref()?;
-                if !self.enabled[i]
+                if !self.enabled[i].load(Ordering::Acquire)
                     || !matches!(
                         self.workers[i].mode,
                         ConnectionMode::Direct
@@ -1633,7 +1720,7 @@ impl DefaultWorkerManager {
                     )
                     || !restart_due(&stats[i], now, Duration::from_secs(self.restart_cooldown))
                 {
-                    if !self.enabled[i] {
+                    if !self.enabled[i].load(Ordering::Acquire) {
                         pending[i] = None;
                         stats[i].pending_reason = None;
                     }
@@ -1655,10 +1742,15 @@ impl DefaultWorkerManager {
             }
             active[i] = true;
         }
+        let _operation = self.power_operations[i].lock().unwrap();
+        if !self.enabled[i].load(Ordering::Acquire) {
+            self.restarting.lock().unwrap()[i] = false;
+            return None;
+        }
         let _ = stop_child(&mut self.children.lock().unwrap()[i]);
         self.set_health(i, WorkerState::Starting, 0, None);
         self.invalidate_connectivity(i);
-        let result = self.start(self.workers[i].id);
+        let result = self.start_locked(self.workers[i].id);
         let mut stats = self.restarts.lock().unwrap();
         stats[i].count = stats[i].count.saturating_add(1);
         stats[i].last_restart = Some(now);
@@ -2779,6 +2871,72 @@ mod tests {
         assert!(bridge_lines[0].contains(&meek_bridge(BUILTIN_CONFIG).unwrap()));
         assert!(meek_bridge("{\"meek\": []}").is_err());
         assert!(meek_bridge("{\"meek\": [\"meek_lite invalid\"]}").is_err());
+    }
+
+    #[test]
+    fn live_power_persists_independently_and_reports_runtime_failure() {
+        let root = std::env::temp_dir().join(format!("chetor-live-power-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let mut settings = Settings::default();
+        settings.default_worker_direct_enabled = false;
+        settings.default_worker_obfs4_enabled = false;
+        crate::config::save(&root.join("config/chetor.toml"), &settings).unwrap();
+        let manager =
+            DefaultWorkerManager::with_executable(&root, &settings, root.join("missing-tor"));
+        let notifier = Arc::new(crate::revision::RevisionNotifier::new());
+        manager.attach_revision_notifier(Arc::clone(&notifier));
+        let before = notifier.revision();
+        let error = manager.set_power("direct", true).unwrap_err();
+        assert!(error.contains("power preference saved; runtime application failed"));
+        let saved = Settings::load(&root.join("config/chetor.toml")).unwrap();
+        assert!(saved.default_worker_direct_enabled);
+        assert!(!saved.default_worker_obfs4_enabled);
+        let snapshots = manager.worker_snapshots();
+        assert_eq!(snapshots[0].configured_enabled, Some(true));
+        assert!(snapshots[0].effective_enabled);
+        assert_eq!(snapshots[0].state, "failed");
+        assert!(notifier.revision() > before);
+        manager.set_power("direct", false).unwrap();
+        assert_eq!(
+            manager.health("direct").unwrap().state,
+            WorkerState::Disabled
+        );
+        assert!(
+            !Settings::load(&root.join("config/chetor.toml"))
+                .unwrap()
+                .default_worker_direct_enabled
+        );
+        assert!(manager.set_power("unknown", true).is_err());
+        manager.shutdown().unwrap();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn live_power_starts_and_stops_workers_independently() {
+        let root =
+            std::env::temp_dir().join(format!("chetor-live-power-process-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let mut settings = Settings::default();
+        settings.default_worker_direct_enabled = false;
+        settings.default_worker_obfs4_enabled = false;
+        crate::config::save(&root.join("config/chetor.toml"), &settings).unwrap();
+        let manager = DefaultWorkerManager::with_executable(&root, &settings, mock_tor(&root));
+        manager.set_power("direct", true).unwrap();
+        manager.set_power("obfs4", true).unwrap();
+        assert!(manager.worker_snapshots()[0].process_handle_present);
+        assert!(manager.worker_snapshots()[1].process_handle_present);
+        manager.set_power("direct", false).unwrap();
+        assert!(!manager.worker_snapshots()[0].process_handle_present);
+        assert!(manager.worker_snapshots()[1].process_handle_present);
+        assert!(!manager
+            .eligible_serving_workers()
+            .iter()
+            .any(|worker| worker.id == "direct"));
+        let saved = Settings::load(&root.join("config/chetor.toml")).unwrap();
+        assert!(!saved.default_worker_direct_enabled);
+        assert!(saved.default_worker_obfs4_enabled);
+        manager.shutdown().unwrap();
+        let _ = fs::remove_dir_all(root);
     }
 
     fn mock_tor(root: &PathBuf) -> PathBuf {

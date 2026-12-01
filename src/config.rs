@@ -1,6 +1,80 @@
 use crate::network_health::parse_destinations;
 use crate::network_identity::validate_explicit_id;
-use std::{fs, io, path::Path};
+use std::{
+    collections::HashMap,
+    fs, io,
+    path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
+};
+
+// Every in-process configuration mutation uses the same lock, including mutations
+// requested by different subsystem managers.
+static CONFIG_WRITE_LOCK: Mutex<()> = Mutex::new(());
+static CONFIG_CACHE: OnceLock<Mutex<HashMap<PathBuf, Settings>>> = OnceLock::new();
+
+pub(crate) fn cached_settings(path: &Path) -> Option<Settings> {
+    CONFIG_CACHE.get()?.lock().ok()?.get(path).cloned()
+}
+
+pub(crate) fn update_shared(path: &Path, body: &str) -> Result<Settings, String> {
+    let _guard = CONFIG_WRITE_LOCK
+        .lock()
+        .map_err(|_| "configuration writer unavailable")?;
+    let mut settings = Settings::load(path).map_err(|error| error.to_string())?;
+    settings.update(body)?;
+    let original = fs::read_to_string(path).map_err(|error| error.to_string())?;
+    let generated = settings.as_toml();
+    let mut values: Vec<(&str, &str, bool)> = generated
+        .lines()
+        .filter_map(|line| {
+            line.split_once('=')
+                .map(|(key, _)| (key.trim(), line, false))
+        })
+        .collect();
+    let mut output = String::new();
+    let mut root = true;
+    for line in original.lines() {
+        if line.trim_start().starts_with('[') && root {
+            for (_, value, written) in &mut values {
+                if !*written {
+                    output.push_str(value);
+                    output.push('\n');
+                    *written = true;
+                }
+            }
+            root = false;
+        }
+        let replacement = if root {
+            line.split_once('=')
+                .and_then(|(key, _)| values.iter_mut().find(|(known, _, _)| *known == key.trim()))
+        } else {
+            None
+        };
+        if let Some((_, value, written)) = replacement {
+            output.push_str(value);
+            *written = true;
+        } else {
+            output.push_str(line);
+        }
+        output.push('\n');
+    }
+    for (_, value, written) in values {
+        if !written {
+            output.push_str(value);
+            output.push('\n');
+        }
+    }
+    let tmp = path.with_extension("toml.tmp");
+    fs::write(&tmp, output)
+        .and_then(|_| fs::rename(&tmp, path))
+        .map_err(|error| error.to_string())?;
+    CONFIG_CACHE
+        .get_or_init(Default::default)
+        .lock()
+        .map_err(|_| "configuration cache unavailable")?
+        .insert(path.to_path_buf(), settings.clone());
+    Ok(settings)
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
@@ -80,6 +154,10 @@ impl Settings {
         }
         let text = fs::read_to_string(path)?;
         for line in text.lines() {
+            // Settings belong to the root table; later tables are unrelated data.
+            if line.trim_start().starts_with('[') {
+                break;
+            }
             let Some((k, v)) = line.split_once('=') else {
                 continue;
             };
@@ -447,6 +525,68 @@ fn parse_bool(value: &str) -> io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_writer_preserves_root_values_when_section_has_same_key() {
+        let root =
+            std::env::temp_dir().join(format!("chetor-settings-section-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("chetor.toml");
+        fs::write(
+            &path,
+            "health_check_seconds = 15\n[unrelated]\nhealth_check_seconds = 35\n",
+        )
+        .unwrap();
+        update_shared(&path, "default_worker_direct_enabled=false").unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("health_check_seconds = 15\n"));
+        assert!(text.contains("[unrelated]\nhealth_check_seconds = 35\n"));
+        assert_eq!(Settings::load(&path).unwrap().health_check_seconds, 15);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn shared_writer_preserves_unrelated_values_during_concurrent_updates() {
+        use std::sync::{Arc, Barrier};
+        let root =
+            std::env::temp_dir().join(format!("chetor-config-shared-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("chetor.toml");
+        fs::write(
+            &path,
+            "# retained\ncustom_value = \"retained\"\nhealth_check_seconds = 15\n",
+        )
+        .unwrap();
+        let barrier = Arc::new(Barrier::new(3));
+        let threads: Vec<_> = [
+            "health_check_seconds=25",
+            "default_worker_direct_enabled=false",
+        ]
+        .into_iter()
+        .map(|body| {
+            let barrier = Arc::clone(&barrier);
+            let path = path.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                update_shared(&path, body).unwrap();
+            })
+        })
+        .collect();
+        barrier.wait();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        let settings = Settings::load(&path).unwrap();
+        assert_eq!(settings.health_check_seconds, 25);
+        assert!(!settings.default_worker_direct_enabled);
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# retained\ncustom_value = \"retained\""));
+        assert!(update_shared(&path, "health_check_seconds=0").is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        let _ = fs::remove_dir_all(root);
+    }
     #[test]
     fn rejects_invalid_and_roundtrips() {
         let p = std::env::temp_dir().join(format!("chetor-settings-{}.toml", std::process::id()));

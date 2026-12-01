@@ -59,6 +59,30 @@ pub(crate) struct CombinedManagementFacade {
 }
 
 impl CombinedManagementFacade {
+    pub(crate) fn settings_snapshot(&self) -> Option<(Settings, Settings, Settings, Settings)> {
+        let custom = self.custom.as_ref()?;
+        let (live, initial_custom) = custom.settings_snapshot();
+        let configured = crate::config::cached_settings(&custom.root.join("config/chetor.toml"))
+            .unwrap_or_else(|| live.clone());
+        Some((
+            configured,
+            live,
+            initial_custom,
+            self.defaults.initial_settings(),
+        ))
+    }
+
+    pub(crate) fn update_settings(&self, body: &str) -> Result<(), String> {
+        let custom = self.custom.as_ref().ok_or("custom settings unavailable")?;
+        custom.update_settings(body)?;
+        let _ = self.notifier.notify();
+        Ok(())
+    }
+
+    pub(crate) fn set_default_power(&self, id: &str, enabled: bool) -> Result<(), String> {
+        self.defaults.set_power(id, enabled)
+    }
+
     #[cfg(test)]
     pub(crate) fn test_facade(manager: Arc<Manager>) -> Self {
         Self {
@@ -107,9 +131,11 @@ impl CombinedManagementFacade {
             .into_iter()
             .enumerate()
             .map(|(i, mut worker)| {
-                worker.configured_enabled = configured
-                    .as_ref()
-                    .and_then(|values| values.get(i).copied());
+                worker.configured_enabled = worker.configured_enabled.or_else(|| {
+                    configured
+                        .as_ref()
+                        .and_then(|values| values.get(i).copied())
+                });
                 let reconciled_eligibility = eligibility(WorkerSubsystem::Default, worker.id);
                 DefaultManagedWorker {
                     worker,

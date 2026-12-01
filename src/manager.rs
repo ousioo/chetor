@@ -69,6 +69,7 @@ struct InheritedEstimate {
 }
 pub struct Manager {
     pub root: PathBuf,
+    initial_settings: Settings,
     serving_workers: usize,
     tester_workers: usize,
     inner: Mutex<Inner>,
@@ -205,6 +206,13 @@ impl Manager {
             let _ = notifier.notify();
         }
     }
+    pub(crate) fn settings_snapshot(&self) -> (Settings, Settings) {
+        (
+            self.inner.lock().unwrap().settings.clone(),
+            self.initial_settings.clone(),
+        )
+    }
+
     pub(crate) fn configured_default_power(&self) -> [bool; 5] {
         let state = self.inner.lock().unwrap();
         let settings = &state.settings;
@@ -366,6 +374,7 @@ impl Manager {
         );
         Ok(Self {
             root,
+            initial_settings: settings.clone(),
             serving_workers,
             tester_workers,
             inner: Mutex::new(Inner {
@@ -1041,10 +1050,8 @@ impl Manager {
     pub fn update_settings(&self, body: &str) -> Result<(), String> {
         let _operation = self.operations.lock().unwrap();
         let mut state = self.inner.lock().unwrap();
-        let mut next = state.settings.clone();
-        next.update(body)?;
+        let next = config::update_shared(&self.root.join("config/chetor.toml"), body)?;
         let strategy_changed = next.selection_strategy != state.settings.selection_strategy;
-        config::save(&self.root.join("config/chetor.toml"), &next).map_err(|e| e.to_string())?;
         state.settings = next;
         state.events.push("settings updated".into());
         drop(state);
