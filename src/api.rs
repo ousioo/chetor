@@ -167,6 +167,33 @@ fn handle_with_facade(
         }
         return stream_events(stream, &m);
     }
+    if method == "GET" && path == "/api/v2/events" {
+        if !stream_authorized(head, &m, authentication_required) {
+            return respond(
+                &mut stream,
+                401,
+                "application/json",
+                "{\"error\":\"unauthorized\"}",
+            );
+        }
+        let Some(facade) = facade else {
+            return respond(
+                &mut stream,
+                404,
+                "application/json",
+                "{\"error\":\"combined events unavailable\"}",
+            );
+        };
+        let Some(_slot) = CombinedSubscription::acquire(Arc::clone(&facade.subscriptions)) else {
+            return respond(
+                &mut stream,
+                503,
+                "application/json",
+                "{\"error\":\"subscription limit reached\"}",
+            );
+        };
+        return stream_combined_events(stream, &m, facade);
+    }
     if method == "GET" && path == "/api/v2/status" {
         let (status, body) = combined_status(head, &m, authentication_required, facade);
         return respond(&mut stream, status, "application/json", &body);
@@ -174,6 +201,104 @@ fn handle_with_facade(
     let (status, ctype, out) =
         route_with_options(method, path, head, body, &m, authentication_required);
     respond(&mut stream, status, ctype, &out)
+}
+
+const COMBINED_SUBSCRIPTION_LIMIT: usize = 16;
+struct CombinedSubscription(Arc<std::sync::atomic::AtomicUsize>);
+impl CombinedSubscription {
+    fn acquire(count: Arc<std::sync::atomic::AtomicUsize>) -> Option<Self> {
+        use std::sync::atomic::Ordering;
+        let mut current = count.load(Ordering::Acquire);
+        loop {
+            if current >= COMBINED_SUBSCRIPTION_LIMIT {
+                return None;
+            }
+            match count.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => current = actual,
+            }
+        }
+        Some(Self(count))
+    }
+}
+impl Drop for CombinedSubscription {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+fn stream_combined_events(
+    stream: TcpStream,
+    manager: &Manager,
+    facade: &crate::combined::CombinedManagementFacade,
+) -> std::io::Result<()> {
+    stream_combined_events_inner(stream, manager, facade, || facade.snapshot())
+}
+
+#[cfg(test)]
+fn stream_combined_events_with_hook(
+    stream: TcpStream,
+    manager: &Manager,
+    facade: &crate::combined::CombinedManagementFacade,
+    after_initial_revision: impl FnOnce(),
+) -> std::io::Result<()> {
+    stream_combined_events_inner(stream, manager, facade, || {
+        facade.snapshot_with_hook(after_initial_revision)
+    })
+}
+
+fn stream_combined_events_inner(
+    mut stream: TcpStream,
+    manager: &Manager,
+    facade: &crate::combined::CombinedManagementFacade,
+    initial_snapshot: impl FnOnce() -> crate::combined::CombinedManagementSnapshot,
+) -> std::io::Result<()> {
+    use crate::revision::WaitResult;
+    use std::time::Duration;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-store\r\nConnection: keep-alive\r\nX-Accel-Buffering: no\r\n\r\n")?;
+    let mut revision = facade.notifier.revision();
+    let body = combined_snapshot_json(&initial_snapshot());
+    write_sse(
+        &mut stream,
+        "sync",
+        &format!("{}:{revision}", manager.stream_id()),
+        &body,
+    )?;
+    loop {
+        match facade
+            .notifier
+            .wait_after(revision, Duration::from_secs(15))
+        {
+            WaitResult::Shutdown(_) => return Ok(()),
+            WaitResult::TimedOut(_) => {
+                stream.write_all(b": keepalive\n\n")?;
+                stream.flush()?;
+            }
+            WaitResult::Changed(_) => {
+                std::thread::sleep(Duration::from_millis(250));
+                if matches!(
+                    facade.notifier.wait_after(0, Duration::ZERO),
+                    WaitResult::Shutdown(_)
+                ) {
+                    return Ok(());
+                }
+                revision = facade.notifier.revision();
+                let body = combined_snapshot_json(&facade.snapshot());
+                write_sse(
+                    &mut stream,
+                    "state",
+                    &format!("{}:{revision}", manager.stream_id()),
+                    &body,
+                )?;
+            }
+        }
+    }
 }
 
 fn combined_status(
@@ -558,13 +683,1016 @@ fn authorization_token<'a>(head: &'a str) -> Option<&'a str> {
     })
 }
 fn respond(s: &mut TcpStream, status: u16, ctype: &str, body: &str) -> std::io::Result<()> {
-    write!(s,"HTTP/1.1 {status} {}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{body}",if status==200{"OK"}else if status==202{"Accepted"}else if status==401{"Unauthorized"}else if status==409{"Conflict"}else if status==400{"Bad Request"}else if status==413{"Payload Too Large"}else{"Not Found"},body.len())
+    write!(s,"HTTP/1.1 {status} {}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{body}",if status==200{"OK"}else if status==202{"Accepted"}else if status==401{"Unauthorized"}else if status==409{"Conflict"}else if status==400{"Bad Request"}else if status==413{"Payload Too Large"}else if status==503{"Service Unavailable"}else{"Not Found"},body.len())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::{fs, time::Duration};
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn combined_events_backpressure_from_sse_only() {
+        use std::{
+            io::BufRead,
+            os::fd::AsRawFd,
+            sync::{
+                atomic::{AtomicBool, Ordering},
+                mpsc,
+            },
+            time::Instant,
+        };
+        unsafe extern "C" {
+            fn setsockopt(
+                fd: i32,
+                level: i32,
+                name: i32,
+                value: *const std::ffi::c_void,
+                len: u32,
+            ) -> i32;
+        }
+        fn small_buffer(socket: &TcpStream, option: i32) {
+            let size: i32 = 4096;
+            assert_eq!(
+                unsafe {
+                    setsockopt(
+                        socket.as_raw_fd(),
+                        1,
+                        option,
+                        (&size as *const i32).cast(),
+                        std::mem::size_of::<i32>() as u32,
+                    )
+                },
+                0
+            );
+        }
+        let manager = manager();
+        let root = manager.root.clone();
+        let token = manager.token().to_string();
+        let facade = crate::combined::CombinedManagementFacade::test_facade(Arc::clone(&manager));
+        let notifier = Arc::clone(&facade.notifier);
+        let count = Arc::clone(&facade.subscriptions);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (done_tx, done_rx) = mpsc::channel();
+        let server_manager = Arc::clone(&manager);
+        let server_facade = facade.clone();
+        let server = std::thread::spawn(move || {
+            let mut workers = Vec::new();
+            for i in 0..4 {
+                let (stream, _) = listener.accept().unwrap();
+                if i == 0 {
+                    small_buffer(&stream, 7);
+                }
+                let manager = Arc::clone(&server_manager);
+                let facade = server_facade.clone();
+                let done = done_tx.clone();
+                workers.push(std::thread::spawn(move || {
+                    let result = handle_with_facade(stream, manager, true, Some(&facade));
+                    done.send((i, result.err().map(|e| e.kind()))).unwrap();
+                }));
+            }
+            for worker in workers {
+                worker.join().unwrap();
+            }
+        });
+        let request =
+            |path: &str| format!("GET {path} HTTP/1.1\r\nAuthorization: Bearer {token}\r\n\r\n");
+        let mut stalled = TcpStream::connect(address).unwrap();
+        small_buffer(&stalled, 8);
+        stalled
+            .write_all(request("/api/v2/events").as_bytes())
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while count.load(Ordering::Acquire) != 1 && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert_eq!(count.load(Ordering::Acquire), 1);
+        let mut healthy = TcpStream::connect(address).unwrap();
+        healthy
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        healthy
+            .write_all(request("/api/v2/events").as_bytes())
+            .unwrap();
+        let (healthy_tx, healthy_rx) = mpsc::channel();
+        let healthy_thread = std::thread::spawn(move || {
+            let mut reader = std::io::BufReader::new(healthy);
+            loop {
+                let mut line = String::new();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) if line == "event: state\n" => {
+                        let _ = healthy_tx.send(());
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while count.load(Ordering::Acquire) != 2 && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert_eq!(count.load(Ordering::Acquire), 2);
+        let publishing = Arc::new(AtomicBool::new(true));
+        let flag = Arc::clone(&publishing);
+        let publisher = Arc::clone(&notifier);
+        let producer = std::thread::spawn(move || {
+            let mut n = 0;
+            while flag.load(Ordering::Acquire) {
+                publisher.notify();
+                n += 1;
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            n
+        });
+        healthy_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let mut status = TcpStream::connect(address).unwrap();
+        status
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        status
+            .write_all(request("/api/v2/status").as_bytes())
+            .unwrap();
+        let mut response = String::new();
+        status.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 200"));
+        let started = Instant::now();
+        let (id, error) = done_rx.recv_timeout(Duration::from_secs(25)).unwrap();
+        assert_eq!(id, 2, "status request should finish first");
+        assert_eq!(error, None);
+        let (id, error) = done_rx.recv_timeout(Duration::from_secs(25)).unwrap();
+        assert_eq!(id, 0);
+        assert!(matches!(
+            error,
+            Some(std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)
+        ));
+        let elapsed = started.elapsed();
+        assert!(count.load(Ordering::Acquire) <= 1);
+        assert!(
+            healthy_rx.try_iter().count() > 0,
+            "healthy subscriber did not continue receiving updates"
+        );
+        publishing.store(false, Ordering::Release);
+        let publications = producer.join().unwrap();
+        assert!(publications > 3);
+        eprintln!(
+            "SSE-only blocked subscriber timed out after {elapsed:?}; notifications={publications}"
+        );
+        let mut replacement = TcpStream::connect(address).unwrap();
+        replacement
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        replacement
+            .write_all(request("/api/v2/events").as_bytes())
+            .unwrap();
+        let mut replacement_response = [0; 512];
+        let n = replacement.read(&mut replacement_response).unwrap();
+        assert!(std::str::from_utf8(&replacement_response[..n])
+            .unwrap()
+            .contains("200 OK"));
+        assert_eq!(count.load(Ordering::Acquire), 2);
+        let shutdown = Instant::now();
+        notifier.shutdown();
+        server.join().unwrap();
+        healthy_thread.join().unwrap();
+        assert!(shutdown.elapsed() < Duration::from_secs(6));
+        assert_eq!(count.load(Ordering::Acquire), 0);
+        drop((stalled, replacement, facade, manager));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn combined_events_keepalive_and_resource_cache() {
+        const CHILD: &str = "CHETOR_SSE_TIMING_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "api::tests::combined_events_keepalive_and_resource_cache",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success(), "isolated timing test failed: {status}");
+            return;
+        }
+        use std::{
+            io::BufRead,
+            net::Shutdown,
+            sync::{atomic::Ordering, mpsc, Barrier},
+            time::Instant,
+        };
+        fn frame(reader: &mut std::io::BufReader<TcpStream>) -> String {
+            let mut out = String::new();
+            loop {
+                let mut line = String::new();
+                assert!(reader.read_line(&mut line).unwrap() > 0);
+                out.push_str(&line);
+                if line == "\n" {
+                    return out;
+                }
+            }
+        }
+        crate::metrics::reset_management_sample_count();
+        let manager = manager();
+        let root = manager.root.clone();
+        let token = manager.token().to_string();
+        let facade = crate::combined::CombinedManagementFacade::test_facade(Arc::clone(&manager));
+        let notifier = Arc::clone(&facade.notifier);
+        let count = Arc::clone(&facade.subscriptions);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (done_tx, done_rx) = mpsc::channel();
+        let server_manager = Arc::clone(&manager);
+        let server_facade = facade.clone();
+        let server = std::thread::spawn(move || {
+            let mut handles = Vec::new();
+            for _ in 0..4 {
+                let (stream, _) = listener.accept().unwrap();
+                let manager = Arc::clone(&server_manager);
+                let facade = server_facade.clone();
+                let done = done_tx.clone();
+                handles.push(std::thread::spawn(move || {
+                    let result = handle_with_facade(stream, manager, true, Some(&facade));
+                    done.send(result.is_err()).unwrap();
+                }));
+            }
+            for handle in handles {
+                handle.join().unwrap();
+            }
+        });
+        let connect = || {
+            let mut socket = TcpStream::connect(address).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(19)))
+                .unwrap();
+            write!(
+                socket,
+                "GET /api/v2/events HTTP/1.1\r\nAuthorization: Bearer {token}\r\n\r\n"
+            )
+            .unwrap();
+            let mut reader = std::io::BufReader::new(socket);
+            let sync = frame(&mut reader);
+            assert!(sync.contains("event: sync\n"));
+            reader
+        };
+        let mut a = connect();
+        let mut b = connect();
+        let idle = connect();
+        assert_eq!(crate::metrics::management_sample_count(), 1);
+        let revision = notifier.revision();
+        let start = Instant::now();
+        idle.get_ref().shutdown(Shutdown::Both).unwrap();
+        drop(idle);
+        let barrier = Arc::new(Barrier::new(9));
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let facade = facade.clone();
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    facade.snapshot().resources
+                })
+            })
+            .collect();
+        barrier.wait();
+        for handle in handles {
+            let _ = handle.join().unwrap();
+        }
+        assert_eq!(crate::metrics::management_sample_count(), 1);
+        std::thread::sleep(Duration::from_millis(5200));
+        let barrier = Arc::new(Barrier::new(9));
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let facade = facade.clone();
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    facade.snapshot().resources
+                })
+            })
+            .collect();
+        barrier.wait();
+        for handle in handles {
+            let _ = handle.join().unwrap();
+        }
+        assert_eq!(crate::metrics::management_sample_count(), 2);
+        let keepalive = frame(&mut a);
+        let first = start.elapsed();
+        assert_eq!(keepalive, ": keepalive\n\n");
+        assert_eq!(notifier.revision(), revision);
+        assert!(first >= Duration::from_secs(14) && first < Duration::from_secs(19));
+        assert_eq!(crate::metrics::management_sample_count(), 2);
+        assert_eq!(frame(&mut b), ": keepalive\n\n");
+        assert!(done_rx.recv_timeout(Duration::from_secs(19)).unwrap());
+        assert_eq!(count.load(Ordering::Acquire), 2);
+        let mut replacement = connect();
+        assert_eq!(count.load(Ordering::Acquire), 3);
+        let before_state = crate::metrics::management_sample_count();
+        manager
+            .update_settings("default_worker_direct_enabled=false")
+            .unwrap();
+        notifier.notify().unwrap();
+        for reader in [&mut a, &mut b, &mut replacement] {
+            let state = loop {
+                let event = frame(reader);
+                if event.contains("event: state\n") {
+                    break event;
+                }
+                assert_eq!(event, ": keepalive\n\n");
+            };
+            assert!(state.contains(
+                "\"id\":\"direct\",\"transport\":\"direct\",\"configured_enabled\":false"
+            ));
+        }
+        let after_state = crate::metrics::management_sample_count();
+        assert!(after_state <= before_state + 1);
+        let after_event = Instant::now();
+        let keepalive = frame(&mut a);
+        let second = after_event.elapsed();
+        assert_eq!(keepalive, ": keepalive\n\n");
+        assert!(second >= Duration::from_secs(14) && second < Duration::from_secs(19));
+        assert_eq!(crate::metrics::management_sample_count(), after_state);
+        let shutdown = Instant::now();
+        notifier.shutdown();
+        server.join().unwrap();
+        let shutdown_elapsed = shutdown.elapsed();
+        assert!(shutdown_elapsed < Duration::from_secs(2));
+        assert_eq!(count.load(Ordering::Acquire), 0);
+        eprintln!("keepalive intervals: {first:?}, {second:?}; samples: initial=1, cached=1, expired=2, after-state={after_state}; shutdown={shutdown_elapsed:?}");
+        drop((a, b, replacement, facade, manager));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn combined_events_revision_during_snapshot_bursts_and_reconnect() {
+        use std::{io::BufRead, net::Shutdown, sync::mpsc, time::Instant};
+        fn frame(reader: &mut std::io::BufReader<TcpStream>) -> String {
+            let mut out = String::new();
+            loop {
+                let mut line = String::new();
+                assert!(reader.read_line(&mut line).unwrap() > 0);
+                out.push_str(&line);
+                if line == "\n" {
+                    return out;
+                }
+            }
+        }
+        fn event_revision(frame: &str) -> u64 {
+            frame
+                .lines()
+                .find_map(|line| {
+                    line.strip_prefix("id: ")
+                        .and_then(|id| id.rsplit_once(':'))
+                        .and_then(|(_, n)| n.parse().ok())
+                })
+                .unwrap()
+        }
+        let manager = manager();
+        let root = manager.root.clone();
+        let facade = crate::combined::CombinedManagementFacade::test_facade(Arc::clone(&manager));
+        let notifier = Arc::clone(&facade.notifier);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        let server_manager = Arc::clone(&manager);
+        let server_facade = facade.clone();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream_combined_events_with_hook(stream, &server_manager, &server_facade, || {
+                ready_tx.send(()).unwrap();
+                resume_rx.recv().unwrap();
+            })
+        });
+        let stream = TcpStream::connect(address).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut reader = std::io::BufReader::new(stream);
+        ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        manager
+            .update_settings("default_worker_direct_enabled=false")
+            .unwrap();
+        assert_eq!(notifier.notify(), Some(1));
+        resume_tx.send(()).unwrap();
+        let sync = frame(&mut reader);
+        assert!(sync.contains("event: sync\n"));
+        assert_eq!(event_revision(&sync), 0);
+        assert!(sync
+            .contains("\"id\":\"direct\",\"transport\":\"direct\",\"configured_enabled\":false"));
+        let state = frame(&mut reader);
+        assert!(state.contains("event: state\n"));
+        let previous = event_revision(&state);
+        assert_eq!(previous, 1);
+        let start = Instant::now();
+        let barrier = Arc::new(std::sync::Barrier::new(5));
+        let threads: Vec<_> = (0..4)
+            .map(|i| {
+                let manager = Arc::clone(&manager);
+                let notifier = Arc::clone(&notifier);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    manager
+                        .update_settings(&format!("default_worker_direct_enabled={}", i % 2 == 0))
+                        .unwrap();
+                    notifier.notify().unwrap();
+                })
+            })
+            .collect();
+        barrier.wait();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        manager
+            .update_settings("default_worker_direct_enabled=true")
+            .unwrap();
+        notifier.notify().unwrap();
+        let final_revision = notifier.revision();
+        let state = frame(&mut reader);
+        assert!(start.elapsed() >= Duration::from_millis(200));
+        assert_eq!(event_revision(&state), final_revision);
+        assert!(final_revision > previous);
+        assert!(state
+            .contains("\"id\":\"direct\",\"transport\":\"direct\",\"configured_enabled\":true"));
+        reader.get_ref().shutdown(Shutdown::Both).unwrap();
+        drop(reader);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !server.is_finished() && Instant::now() < deadline {
+            notifier.notify();
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        assert!(server.is_finished(), "disconnected stream did not exit");
+        let _ = server.join().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_manager = Arc::clone(&manager);
+        let server_facade = facade.clone();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream_combined_events(stream, &server_manager, &server_facade)
+        });
+        let stream = TcpStream::connect(address).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut reader = std::io::BufReader::new(stream);
+        let sync = frame(&mut reader);
+        assert!(sync.contains("event: sync\n"));
+        assert_eq!(event_revision(&sync), notifier.revision());
+        assert!(
+            sync.contains("\"id\":\"direct\",\"transport\":\"direct\",\"configured_enabled\":true")
+        );
+        notifier.shutdown();
+        server.join().unwrap().unwrap();
+        drop(reader);
+        drop(facade);
+        drop(manager);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn combined_events_blocked_socket_timeout_and_shutdown() {
+        use std::{
+            io::BufRead,
+            os::fd::AsRawFd,
+            sync::{atomic::Ordering, mpsc},
+            time::Instant,
+        };
+        unsafe extern "C" {
+            fn setsockopt(
+                fd: i32,
+                level: i32,
+                name: i32,
+                value: *const std::ffi::c_void,
+                len: u32,
+            ) -> i32;
+        }
+        let manager = manager();
+        let root = manager.root.clone();
+        let token = manager.token().to_string();
+        let facade = crate::combined::CombinedManagementFacade::test_facade(Arc::clone(&manager));
+        let count = Arc::clone(&facade.subscriptions);
+        let notifier = Arc::clone(&facade.notifier);
+        let blocked = |manager: Arc<Manager>, facade: crate::combined::CombinedManagementFacade| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let (ready_tx, ready_rx) = mpsc::channel();
+            let (done_tx, done_rx) = mpsc::channel();
+            let (gate_tx, gate_rx) = mpsc::channel();
+            let thread = std::thread::spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                gate_rx.recv().unwrap();
+                let bytes: i32 = 4096;
+                assert_eq!(
+                    unsafe {
+                        setsockopt(
+                            socket.as_raw_fd(),
+                            1,
+                            7,
+                            (&bytes as *const i32).cast(),
+                            std::mem::size_of::<i32>() as u32,
+                        )
+                    },
+                    0
+                );
+                socket.set_nonblocking(true).unwrap();
+                let block = [b'x'; 8192];
+                let mut filled = 0usize;
+                loop {
+                    match socket.write(&block) {
+                        Ok(n) if n > 0 => {
+                            filled += n;
+                            assert!(filled < 8 * 1024 * 1024);
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                        other => panic!("failed to establish backpressure: {other:?}"),
+                    }
+                }
+                socket.set_nonblocking(false).unwrap();
+                ready_tx.send(filled).unwrap();
+                let started = Instant::now();
+                let result = handle_with_facade(socket, manager, true, Some(&facade));
+                done_tx
+                    .send((started.elapsed(), result.err().map(|error| error.kind())))
+                    .unwrap();
+            });
+            (address, gate_tx, ready_rx, done_rx, thread)
+        };
+        let request =
+            |path: &str| format!("GET {path} HTTP/1.1\r\nAuthorization: Bearer {token}\r\n\r\n");
+        let (address, gate, ready, done, thread) = blocked(Arc::clone(&manager), facade.clone());
+        let mut stalled = TcpStream::connect(address).unwrap();
+        let receive_bytes: i32 = 4096;
+        assert_eq!(
+            unsafe {
+                setsockopt(
+                    stalled.as_raw_fd(),
+                    1,
+                    8,
+                    (&receive_bytes as *const i32).cast(),
+                    std::mem::size_of::<i32>() as u32,
+                )
+            },
+            0
+        );
+        stalled
+            .write_all(request("/api/v2/events").as_bytes())
+            .unwrap();
+        gate.send(()).unwrap();
+        let filled = ready.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(filled > 0);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while count.load(Ordering::Acquire) != 1 && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert_eq!(count.load(Ordering::Acquire), 1);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let healthy_address = listener.local_addr().unwrap();
+        let healthy_manager = Arc::clone(&manager);
+        let healthy_facade = facade.clone();
+        let healthy_thread = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            handle_with_facade(stream, healthy_manager, true, Some(&healthy_facade))
+        });
+        let mut healthy = TcpStream::connect(healthy_address).unwrap();
+        healthy
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        healthy
+            .write_all(request("/api/v2/events").as_bytes())
+            .unwrap();
+        let mut healthy = std::io::BufReader::new(healthy);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            assert!(healthy.read_line(&mut line).unwrap() > 0);
+            if line == "\n" {
+                break;
+            }
+        }
+        let published = Instant::now();
+        notifier.notify();
+        assert!(published.elapsed() < Duration::from_secs(1));
+        // Deliberately pause this subscriber's reads while the blocked peer is active.
+        std::thread::sleep(Duration::from_millis(400));
+        loop {
+            line.clear();
+            assert!(healthy.read_line(&mut line).unwrap() > 0);
+            if line == "event: state\n" {
+                break;
+            }
+        }
+        let status_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let status_address = status_listener.local_addr().unwrap();
+        let status_manager = Arc::clone(&manager);
+        let status_facade = facade.clone();
+        let status_thread = std::thread::spawn(move || {
+            let (stream, _) = status_listener.accept().unwrap();
+            handle_with_facade(stream, status_manager, true, Some(&status_facade)).unwrap();
+        });
+        let mut status = TcpStream::connect(status_address).unwrap();
+        status
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        status
+            .write_all(request("/api/v2/status").as_bytes())
+            .unwrap();
+        let mut response = String::new();
+        status.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 200"));
+        status_thread.join().unwrap();
+        let (elapsed, error) = done.recv_timeout(Duration::from_secs(7)).unwrap();
+        assert!(matches!(
+            error,
+            Some(std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)
+        ));
+        assert!(
+            elapsed >= Duration::from_secs(4) && elapsed < Duration::from_secs(7),
+            "write timeout elapsed {elapsed:?}"
+        );
+        thread.join().unwrap();
+        assert_eq!(count.load(Ordering::Acquire), 1);
+        eprintln!("backpressure bytes={filled}, write timeout={elapsed:?}");
+        // A newly authenticated stream uses the released subscription slot.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let replacement_manager = Arc::clone(&manager);
+        let replacement_facade = facade.clone();
+        let (reset_tx, reset_rx) = mpsc::channel();
+        let replacement = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let result =
+                handle_with_facade(stream, replacement_manager, true, Some(&replacement_facade));
+            reset_tx.send(result.is_err()).unwrap();
+        });
+        let mut client = TcpStream::connect(address).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        client
+            .write_all(request("/api/v2/events").as_bytes())
+            .unwrap();
+        let mut buf = [0; 512];
+        let n = client.read(&mut buf).unwrap();
+        assert!(std::str::from_utf8(&buf[..n]).unwrap().contains("200 OK"));
+        assert_eq!(count.load(Ordering::Acquire), 2);
+        #[repr(C)]
+        struct Linger {
+            active: i32,
+            seconds: i32,
+        }
+        let linger = Linger {
+            active: 1,
+            seconds: 0,
+        };
+        assert_eq!(
+            unsafe {
+                setsockopt(
+                    client.as_raw_fd(),
+                    1,
+                    13,
+                    (&linger as *const Linger).cast(),
+                    std::mem::size_of::<Linger>() as u32,
+                )
+            },
+            0
+        );
+        drop(client);
+        notifier.notify();
+        assert!(reset_rx.recv_timeout(Duration::from_secs(3)).unwrap());
+        replacement.join().unwrap();
+        assert_eq!(count.load(Ordering::Acquire), 1);
+        // Shutdown while a second authenticated stream is actually blocked.
+        let (address, gate, ready, done, thread2) = blocked(Arc::clone(&manager), facade.clone());
+        let mut stalled2 = TcpStream::connect(address).unwrap();
+        assert_eq!(
+            unsafe {
+                setsockopt(
+                    stalled2.as_raw_fd(),
+                    1,
+                    8,
+                    (&receive_bytes as *const i32).cast(),
+                    std::mem::size_of::<i32>() as u32,
+                )
+            },
+            0
+        );
+        stalled2
+            .write_all(request("/api/v2/events").as_bytes())
+            .unwrap();
+        gate.send(()).unwrap();
+        assert!(ready.recv_timeout(Duration::from_secs(3)).unwrap() > 0);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while count.load(Ordering::Acquire) != 2 && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert_eq!(count.load(Ordering::Acquire), 2);
+        let start = Instant::now();
+        notifier.shutdown();
+        let (_, error) = done.recv_timeout(Duration::from_secs(7)).unwrap();
+        assert!(matches!(
+            error,
+            Some(std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)
+        ));
+        thread2.join().unwrap();
+        healthy_thread.join().unwrap().unwrap();
+        let shutdown_elapsed = start.elapsed();
+        assert!(shutdown_elapsed < Duration::from_secs(7));
+        assert_eq!(count.load(Ordering::Acquire), 0);
+        eprintln!("blocked shutdown={shutdown_elapsed:?}");
+        drop((healthy, stalled, stalled2, status, facade, manager));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn combined_events_reuses_disconnected_slots_and_resyncs() {
+        use std::{
+            io::BufRead,
+            net::Shutdown,
+            sync::{atomic::Ordering, mpsc},
+            time::Instant,
+        };
+        let manager = manager();
+        let root = manager.root.clone();
+        let token = manager.token().to_string();
+        let facade = crate::combined::CombinedManagementFacade::test_facade(Arc::clone(&manager));
+        let notifier = Arc::clone(&facade.notifier);
+        let count = Arc::clone(&facade.subscriptions);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (done_tx, done_rx) = mpsc::channel();
+        let server_manager = Arc::clone(&manager);
+        let server = std::thread::spawn(move || {
+            let mut workers = Vec::new();
+            for _ in 0..19 {
+                let (stream, _) = listener.accept().unwrap();
+                let manager = Arc::clone(&server_manager);
+                let facade = facade.clone();
+                let done = done_tx.clone();
+                workers.push(std::thread::spawn(move || {
+                    let result = handle_with_facade(stream, manager, true, Some(&facade));
+                    done.send(result.is_err()).unwrap();
+                }));
+            }
+            for worker in workers {
+                worker.join().unwrap();
+            }
+        });
+        let connect = || {
+            let mut stream = TcpStream::connect(address).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            write!(
+                stream,
+                "GET /api/v2/events HTTP/1.1\r\nAuthorization: Bearer {token}\r\n\r\n"
+            )
+            .unwrap();
+            let mut reader = std::io::BufReader::new(stream);
+            let mut response = String::new();
+            loop {
+                let mut line = String::new();
+                assert!(reader.read_line(&mut line).unwrap() > 0);
+                response.push_str(&line);
+                if line == "\n" {
+                    break;
+                }
+            }
+            assert!(response.starts_with("HTTP/1.1 200 OK\r\n"));
+            assert!(response.contains("event: sync\n"));
+            (reader, response)
+        };
+        let mut clients: Vec<_> = (0..16).map(|_| connect().0).collect();
+        assert_eq!(count.load(Ordering::Acquire), 16);
+        for cycle in 0..3 {
+            let client = clients.pop().unwrap();
+            client.get_ref().shutdown(Shutdown::Both).unwrap();
+            drop(client);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                notifier.notify();
+                match done_rx.recv_timeout(Duration::from_millis(350)) {
+                    Ok(failed_write) => {
+                        assert!(failed_write);
+                        break;
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() < deadline => {}
+                    other => panic!("disconnected subscription was not released: {other:?}"),
+                }
+            }
+            assert_eq!(count.load(Ordering::Acquire), 15);
+            let enabled = cycle % 2 != 0;
+            manager
+                .update_settings(&format!("default_worker_direct_enabled={enabled}"))
+                .unwrap();
+            notifier.notify();
+            let revision = notifier.revision();
+            let (client, sync) = connect();
+            assert!(sync.contains(&format!(":{revision}\nevent: sync\n")));
+            assert!(sync.contains("\"mode\":\"combined\""));
+            assert!(sync.contains(&format!(
+                "\"id\":\"direct\",\"transport\":\"direct\",\"configured_enabled\":{enabled}"
+            )));
+            clients.push(client);
+            assert_eq!(count.load(Ordering::Acquire), 16);
+        }
+        notifier.shutdown();
+        server.join().unwrap();
+        assert_eq!(count.load(Ordering::Acquire), 0);
+        drop(clients);
+        drop(manager);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn combined_events_saturation_preserves_status_and_shutdown_cleans_slots() {
+        use std::sync::atomic::Ordering;
+        let manager = manager();
+        let token = manager.token().to_string();
+        let facade = crate::combined::CombinedManagementFacade::test_facade(Arc::clone(&manager));
+        let count = Arc::clone(&facade.subscriptions);
+        let notifier = Arc::clone(&facade.notifier);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut workers = Vec::new();
+            for _ in 0..19 {
+                let (stream, _) = listener.accept().unwrap();
+                let manager = Arc::clone(&manager);
+                let facade = facade.clone();
+                workers.push(std::thread::spawn(move || {
+                    handle_with_facade(stream, manager, true, Some(&facade))
+                }));
+            }
+            for worker in workers {
+                let _ = worker.join();
+            }
+        });
+        let mut clients = Vec::new();
+        for _ in 0..16 {
+            let mut client = TcpStream::connect(address).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            write!(
+                client,
+                "GET /api/v2/events HTTP/1.1\r\nAuthorization: Bearer {token}\r\n\r\n"
+            )
+            .unwrap();
+            let mut buf = [0; 8192];
+            let n = client.read(&mut buf).unwrap();
+            assert!(std::str::from_utf8(&buf[..n]).unwrap().contains("200 OK"));
+            clients.push(client);
+        }
+        assert_eq!(count.load(Ordering::Acquire), 16);
+        for (request, expected) in [
+            (
+                format!("GET /api/v2/events HTTP/1.1\r\nAuthorization: Bearer {token}\r\n\r\n"),
+                "503",
+            ),
+            ("GET /api/v2/events HTTP/1.1\r\n\r\n".to_string(), "401"),
+            (
+                format!("GET /api/v2/status HTTP/1.1\r\nAuthorization: Bearer {token}\r\n\r\n"),
+                "200",
+            ),
+        ] {
+            let mut client = TcpStream::connect(address).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            client.write_all(request.as_bytes()).unwrap();
+            let mut response = String::new();
+            client.read_to_string(&mut response).unwrap();
+            assert!(response.starts_with(&format!("HTTP/1.1 {expected}")));
+        }
+        assert_eq!(count.load(Ordering::Acquire), 16);
+        let start = std::time::Instant::now();
+        notifier.shutdown();
+        server.join().unwrap();
+        assert!(start.elapsed() < Duration::from_secs(6));
+        assert_eq!(count.load(Ordering::Acquire), 0);
+        drop(clients);
+    }
+
+    #[test]
+    fn combined_events_query_token_does_not_authorize() {
+        let manager = manager();
+        let token = manager.token().to_string();
+        let facade = crate::combined::CombinedManagementFacade::test_facade(Arc::clone(&manager));
+        let count = Arc::clone(&facade.subscriptions);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            handle_with_facade(stream, manager, true, Some(&facade)).unwrap();
+        });
+        let mut client = TcpStream::connect(address).unwrap();
+        write!(client, "GET /api/v2/events?token={token} HTTP/1.1\r\n\r\n").unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        server.join().unwrap();
+        assert!(response.starts_with("HTTP/1.1 401"));
+        assert_eq!(count.load(std::sync::atomic::Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn combined_subscription_limit_releases_slots() {
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut slots: Vec<_> = (0..COMBINED_SUBSCRIPTION_LIMIT)
+            .map(|_| CombinedSubscription::acquire(Arc::clone(&count)).unwrap())
+            .collect();
+        assert!(CombinedSubscription::acquire(Arc::clone(&count)).is_none());
+        slots.pop();
+        assert!(CombinedSubscription::acquire(Arc::clone(&count)).is_some());
+        drop(slots);
+        assert_eq!(count.load(std::sync::atomic::Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn combined_events_send_initial_update_and_shutdown() {
+        let manager = manager();
+        let facade = crate::combined::CombinedManagementFacade::test_facade(Arc::clone(&manager));
+        let notifier = Arc::clone(&facade.notifier);
+        let token = manager.token().to_string();
+        let count = Arc::clone(&facade.subscriptions);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            handle_with_facade(stream, manager, true, Some(&facade)).unwrap();
+        });
+        let mut client = TcpStream::connect(addr).unwrap();
+        write!(
+            client,
+            "GET /api/v2/events HTTP/1.1\r\nAuthorization: Bearer {token}\r\n\r\n"
+        )
+        .unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut pending = String::new();
+        let mut buffer = [0; 8192];
+        while !pending.contains("event: sync\n") || !pending.contains("\n\n") {
+            let n = client.read(&mut buffer).unwrap();
+            assert!(n > 0);
+            pending.push_str(std::str::from_utf8(&buffer[..n]).unwrap());
+        }
+        assert!(pending.contains("Cache-Control: no-store"));
+        assert!(pending.contains("event: sync"));
+        assert!(pending.contains("\"mode\":\"combined\""));
+        notifier.notify();
+        while !pending.contains("event: state\n") {
+            let n = client.read(&mut buffer).unwrap();
+            assert!(n > 0);
+            pending.push_str(std::str::from_utf8(&buffer[..n]).unwrap());
+        }
+        notifier.shutdown();
+        server.join().unwrap();
+        assert_eq!(count.load(std::sync::atomic::Ordering::Acquire), 0);
+        assert!(!pending.contains("cert=one"));
+    }
+
+    #[test]
+    fn combined_events_rejects_unauthorized_and_standalone_requests() {
+        let manager = manager();
+        let token = manager.token().to_string();
+        let facade = crate::combined::CombinedManagementFacade::test_facade(Arc::clone(&manager));
+        let count = Arc::clone(&facade.subscriptions);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for i in 0..3 {
+                let (stream, _) = listener.accept().unwrap();
+                handle_with_facade(
+                    stream,
+                    Arc::clone(&manager),
+                    true,
+                    if i == 2 { None } else { Some(&facade) },
+                )
+                .unwrap();
+            }
+        });
+        for (auth, expected) in [
+            ("".to_string(), "401"),
+            ("Authorization: Bearer invalid\r\n".to_string(), "401"),
+            (format!("Authorization: Bearer {token}\r\n"), "404"),
+        ] {
+            let mut client = TcpStream::connect(addr).unwrap();
+            write!(client, "GET /api/v2/events HTTP/1.1\r\n{auth}\r\n").unwrap();
+            let mut response = String::new();
+            client.read_to_string(&mut response).unwrap();
+            assert!(response.starts_with(&format!("HTTP/1.1 {expected}")));
+            assert!(response.contains("Cache-Control: no-store"));
+        }
+        server.join().unwrap();
+        assert_eq!(count.load(std::sync::atomic::Ordering::Acquire), 0);
+    }
 
     #[test]
     fn combined_status_authentication_schema_redaction_and_concurrent_reads() {

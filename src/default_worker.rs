@@ -432,6 +432,19 @@ pub struct DefaultWorkerManager {
     rankings: Mutex<Vec<WorkerRanking>>,
     ranking_path: PathBuf,
     stopping: AtomicBool,
+    revision_observer: Mutex<Option<DefaultRevisionObserver>>,
+}
+
+struct DefaultRevisionObserver {
+    notifier: Arc<crate::revision::RevisionNotifier>,
+    last: Vec<DefaultWorkerSnapshot>,
+}
+
+struct NotifyDefaultChanges<'a>(&'a DefaultWorkerManager);
+impl Drop for NotifyDefaultChanges<'_> {
+    fn drop(&mut self) {
+        self.0.notify_observable_changes();
+    }
 }
 
 struct AtomicFlagReset<'a>(&'a AtomicBool);
@@ -762,6 +775,55 @@ fn validate_xray_bounded(
 
 #[allow(dead_code)]
 impl DefaultWorkerManager {
+    #[cfg(test)]
+    pub(crate) fn has_revision_notifier(
+        &self,
+        notifier: &Arc<crate::revision::RevisionNotifier>,
+    ) -> bool {
+        self.revision_observer
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|observer| Arc::ptr_eq(&observer.notifier, notifier))
+    }
+    pub(crate) fn attach_revision_notifier(
+        &self,
+        notifier: Arc<crate::revision::RevisionNotifier>,
+    ) {
+        let last = self.observable_snapshots();
+        *self.revision_observer.lock().unwrap() = Some(DefaultRevisionObserver { notifier, last });
+    }
+
+    fn observable_snapshots(&self) -> Vec<DefaultWorkerSnapshot> {
+        let mut snapshots = self.worker_snapshots();
+        for snapshot in &mut snapshots {
+            snapshot.status_updated_at = 0;
+            snapshot.last_success = None;
+            snapshot.last_restart_age_seconds = None;
+        }
+        snapshots
+    }
+
+    fn notify_observable_changes(&self) {
+        if self.revision_observer.lock().unwrap().is_none() {
+            return;
+        }
+        let snapshots = self.observable_snapshots();
+        let notifier = {
+            let mut observer = self.revision_observer.lock().unwrap();
+            observer.as_mut().and_then(|observer| {
+                if observer.last == snapshots {
+                    None
+                } else {
+                    observer.last = snapshots;
+                    Some(Arc::clone(&observer.notifier))
+                }
+            })
+        };
+        if let Some(notifier) = notifier {
+            let _ = notifier.notify();
+        }
+    }
     #[allow(dead_code)]
     pub(crate) fn worker_snapshots(&self) -> Vec<DefaultWorkerSnapshot> {
         let health = self.health.lock().unwrap().clone();
@@ -955,6 +1017,7 @@ impl DefaultWorkerManager {
             rankings: Mutex::new(rankings),
             ranking_path,
             stopping: AtomicBool::new(false),
+            revision_observer: Mutex::new(None),
         }
     }
 
@@ -1067,6 +1130,7 @@ impl DefaultWorkerManager {
     }
 
     pub fn start(&self, id: &str) -> io::Result<()> {
+        let _notify = NotifyDefaultChanges(self);
         let i = self
             .workers
             .iter()
@@ -1158,6 +1222,7 @@ impl DefaultWorkerManager {
     }
 
     pub fn stop(&self, id: &str) -> io::Result<()> {
+        let _notify = NotifyDefaultChanges(self);
         let i = self
             .workers
             .iter()
@@ -1187,6 +1252,7 @@ impl DefaultWorkerManager {
     }
 
     pub fn shutdown(&self) -> io::Result<()> {
+        let _notify = NotifyDefaultChanges(self);
         self.pending_restarts.lock().unwrap().fill(None);
         for restart in self.restarts.lock().unwrap().iter_mut() {
             restart.pending_reason = None;
@@ -1242,6 +1308,7 @@ impl DefaultWorkerManager {
     }
 
     fn ensure_worker_adapter(&self, i: usize) -> bool {
+        let _notify = NotifyDefaultChanges(self);
         if self.stopping.load(Ordering::Acquire) || !self.enabled[i] {
             return false;
         }
@@ -1295,6 +1362,7 @@ impl DefaultWorkerManager {
     }
 
     fn monitor_once_with(&self, mut after_worker: impl FnMut()) {
+        let _notify = NotifyDefaultChanges(self);
         self.refresh_network_health();
         let mut probes = Vec::new();
         for i in 0..self.workers.len() {
@@ -1408,7 +1476,24 @@ impl DefaultWorkerManager {
 
     fn apply_network_health_snapshot(&self, observed: NetworkHealthTracker) {
         let mut current = self.network_health.lock().unwrap();
+        let changed = current.state != observed.state
+            || current.last_round != observed.last_round
+            || current.consecutive_failures != observed.consecutive_failures
+            || current.consecutive_successes != observed.consecutive_successes
+            || current.generation != observed.generation;
         *current = observed;
+        drop(current);
+        if changed && self.network_health_source.is_none() {
+            let notifier = self
+                .revision_observer
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|observer| Arc::clone(&observer.notifier));
+            if let Some(notifier) = notifier {
+                let _ = notifier.notify();
+            }
+        }
     }
 
     fn network_snapshot(&self) -> NetworkHealthTracker {
@@ -1453,6 +1538,7 @@ impl DefaultWorkerManager {
         result: Result<u64, ConnectivityState>,
         score_permitted: bool,
     ) {
+        let _notify = NotifyDefaultChanges(self);
         let mut all = self.connectivity.lock().unwrap();
         let previous = &all[i];
         all[i] = match result {
@@ -1840,6 +1926,77 @@ impl Drop for DefaultWorkerManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn independent_network_health_notifies_shared_revision() {
+        let root = std::env::temp_dir().join(format!(
+            "chetor-default-network-revision-{}",
+            std::process::id()
+        ));
+        let manager = DefaultWorkerManager::new(&root, &Settings::default());
+        let notifier = Arc::new(crate::revision::RevisionNotifier::new());
+        manager.attach_revision_notifier(Arc::clone(&notifier));
+        let mut health = manager.network_health.lock().unwrap().clone();
+        health.consecutive_failures += 1;
+        manager.apply_network_health_snapshot(health.clone());
+        let revision = notifier.revision();
+        assert!(revision > 0);
+        health.last_transition_ms += 1;
+        manager.apply_network_health_snapshot(health);
+        assert_eq!(notifier.revision(), revision);
+        notifier.shutdown();
+        manager.shutdown().unwrap();
+    }
+
+    #[test]
+    fn default_revision_tracks_changes_and_ignores_timestamps() {
+        let root =
+            std::env::temp_dir().join(format!("chetor-revision-default-{}", std::process::id()));
+        let manager = DefaultWorkerManager::new(&root, &Settings::default());
+        let notifier = Arc::new(crate::revision::RevisionNotifier::new());
+        manager.attach_revision_notifier(Arc::clone(&notifier));
+        assert_eq!(notifier.revision(), 0);
+        manager.set_health(0, WorkerState::Bootstrapping, 42, None);
+        manager.notify_observable_changes();
+        let first = notifier.revision();
+        assert!(first > 0);
+        manager.set_health(0, WorkerState::Bootstrapping, 42, None);
+        manager.health.lock().unwrap()[0].last_update += 10;
+        manager.notify_observable_changes();
+        assert_eq!(notifier.revision(), first);
+        manager.record_connectivity_result(0, Ok(3000), true);
+        assert!(notifier.revision() > first);
+        let second = notifier.revision();
+        assert_eq!(notifier.notify(), Some(second + 1));
+        notifier.shutdown();
+        manager.shutdown().unwrap();
+        assert_eq!(notifier.revision(), second + 1);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn default_revision_reports_synthetic_process_start_and_stop() {
+        let root =
+            std::env::temp_dir().join(format!("chetor-revision-process-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let executable = mock_tor(&root);
+        let manager =
+            DefaultWorkerManager::with_executable(&root, &Settings::default(), executable);
+        let notifier = Arc::new(crate::revision::RevisionNotifier::new());
+        manager.attach_revision_notifier(Arc::clone(&notifier));
+        manager.start("direct").unwrap();
+        let started = notifier.revision();
+        assert!(started > 0);
+        assert!(manager.worker_snapshots()[0].process_handle_present);
+        manager.stop("direct").unwrap();
+        assert!(notifier.revision() > started);
+        assert!(!manager.worker_snapshots()[0].process_handle_present);
+        notifier.shutdown();
+        manager.shutdown().unwrap();
+        let _ = fs::remove_dir_all(root);
+    }
 
     #[test]
     fn default_snapshots_are_bounded_sanitized_and_read_only() {

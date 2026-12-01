@@ -5,7 +5,7 @@ use std::{
     process::Child,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Mutex,
+        Arc, Mutex,
     },
 };
 
@@ -20,9 +20,61 @@ pub struct CustomWorkerSupervisor {
     slots: usize,
     adapter_timeouts: crate::dns_adapter::AdapterTimeouts,
     stopping: AtomicBool,
+    revision_observer: Mutex<Option<SupervisorRevisionObserver>>,
+}
+
+struct SupervisorRevisionObserver {
+    notifier: Arc<crate::revision::RevisionNotifier>,
+    last: (Vec<bool>, Vec<bool>),
+}
+struct NotifySupervisorChanges<'a>(&'a CustomWorkerSupervisor);
+impl Drop for NotifySupervisorChanges<'_> {
+    fn drop(&mut self) {
+        self.0.notify_observable_changes();
+    }
 }
 
 impl CustomWorkerSupervisor {
+    #[cfg(test)]
+    pub(crate) fn has_revision_notifier(
+        &self,
+        notifier: &Arc<crate::revision::RevisionNotifier>,
+    ) -> bool {
+        self.revision_observer
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|observer| Arc::ptr_eq(&observer.notifier, notifier))
+    }
+    pub(crate) fn attach_revision_notifier(
+        &self,
+        notifier: Arc<crate::revision::RevisionNotifier>,
+    ) {
+        let last = self.snapshot_handles();
+        *self.revision_observer.lock().unwrap() =
+            Some(SupervisorRevisionObserver { notifier, last });
+    }
+
+    fn notify_observable_changes(&self) {
+        if self.revision_observer.lock().unwrap().is_none() {
+            return;
+        }
+        let current = self.snapshot_handles();
+        let notifier = {
+            let mut observer = self.revision_observer.lock().unwrap();
+            observer.as_mut().and_then(|observer| {
+                if observer.last == current {
+                    None
+                } else {
+                    observer.last = current;
+                    Some(Arc::clone(&observer.notifier))
+                }
+            })
+        };
+        if let Some(notifier) = notifier {
+            let _ = notifier.notify();
+        }
+    }
     /// Read handle presence and adapter thread state without polling or reaping children.
     pub(crate) fn snapshot_handles(&self) -> (Vec<bool>, Vec<bool>) {
         let children = self
@@ -73,6 +125,7 @@ impl CustomWorkerSupervisor {
             slots,
             adapter_timeouts,
             stopping: AtomicBool::new(false),
+            revision_observer: Mutex::new(None),
         }
     }
 
@@ -100,6 +153,7 @@ impl CustomWorkerSupervisor {
         adapter_port: Option<u16>,
         bridge: &Bridge,
     ) -> io::Result<bool> {
+        let _notify = NotifySupervisorChanges(self);
         let _start = self.starts.lock().unwrap();
         let index = self.slot(id)?;
         if self.stopping.load(Ordering::SeqCst) {
@@ -167,6 +221,7 @@ impl CustomWorkerSupervisor {
     }
 
     pub fn stop(&self, id: usize) -> io::Result<()> {
+        let _notify = NotifySupervisorChanges(self);
         let _start = self.starts.lock().unwrap();
         let index = self.slot(id)?;
         self.stop_adapter(index);
@@ -179,6 +234,7 @@ impl CustomWorkerSupervisor {
 
     /// Poll, reap exited children, and return their worker IDs.
     pub fn reap_exited(&self, ids: impl IntoIterator<Item = usize>) -> Vec<usize> {
+        let _notify = NotifySupervisorChanges(self);
         let mut exited = Vec::new();
         for id in ids {
             let Ok(index) = self.slot(id) else { continue };
@@ -203,6 +259,7 @@ impl CustomWorkerSupervisor {
 
     /// Check one slot and reap it if its process exited.
     pub fn is_running(&self, id: usize) -> io::Result<bool> {
+        let _notify = NotifySupervisorChanges(self);
         let index = self.slot(id)?;
         let (running, exited_child) = {
             let mut children = self.children.lock().unwrap();
@@ -223,6 +280,7 @@ impl CustomWorkerSupervisor {
 
     /// Observe process liveness without removing its handle; the lifecycle loop can still reap it.
     pub fn process_alive(&self, id: usize) -> io::Result<bool> {
+        let _notify = NotifySupervisorChanges(self);
         let index = self.slot(id)?;
         let mut children = self.children.lock().unwrap();
         let Some(child) = children[index].as_mut() else {
@@ -243,6 +301,7 @@ impl CustomWorkerSupervisor {
         dns_port: u16,
         adapter_port: u16,
     ) -> bool {
+        let _notify = NotifySupervisorChanges(self);
         let Ok(index) = self.slot(id) else {
             return false;
         };
@@ -250,6 +309,7 @@ impl CustomWorkerSupervisor {
     }
 
     pub fn adapter_port(&self, id: usize) -> Option<u16> {
+        let _notify = NotifySupervisorChanges(self);
         let index = self.slot(id).ok()?;
         if !self.process_alive(id).unwrap_or(false) {
             return None;
@@ -324,6 +384,7 @@ impl CustomWorkerSupervisor {
 
     /// Reject future starts, then terminate and reap every owned process group.
     pub fn shutdown(&self) {
+        let _notify = NotifySupervisorChanges(self);
         let _start = self.starts.lock().unwrap();
         self.stopping.store(true, Ordering::SeqCst);
         for index in 0..self.slots {
@@ -400,6 +461,23 @@ mod tests {
         let supervisor = CustomWorkerSupervisor::with_executable(&root, &script, 6);
         let bridge = Bridge::parse("obfs4 relay.example:443 cert=fixture iat-mode=0").unwrap();
         (root, supervisor, bridge)
+    }
+
+    #[test]
+    fn supervisor_revision_tracks_process_changes_and_shutdown() {
+        let (root, supervisor, bridge) = fixture();
+        let notifier = Arc::new(crate::revision::RevisionNotifier::new());
+        supervisor.attach_revision_notifier(Arc::clone(&notifier));
+        assert!(supervisor.start(1, 19060, &bridge).unwrap());
+        let started = notifier.revision();
+        assert!(started > 0);
+        assert!(!supervisor.start(1, 19060, &bridge).unwrap());
+        assert_eq!(notifier.revision(), started);
+        supervisor.stop(1).unwrap();
+        assert!(notifier.revision() > started);
+        notifier.shutdown();
+        supervisor.shutdown();
+        let _ = fs::remove_dir_all(root);
     }
 
     fn mock_tor_socks() -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {

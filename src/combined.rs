@@ -54,6 +54,8 @@ pub(crate) struct CombinedManagementFacade {
     custom: Option<Arc<Manager>>,
     gateway: SharedGatewayStatus,
     listeners: Option<Vec<crate::xray::ConfiguredListener>>,
+    pub(crate) notifier: Arc<crate::revision::RevisionNotifier>,
+    pub(crate) subscriptions: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl CombinedManagementFacade {
@@ -67,12 +69,27 @@ impl CombinedManagementFacade {
             custom: Some(manager),
             gateway: SharedGatewayStatus::default(),
             listeners: None,
+            notifier: Arc::new(crate::revision::RevisionNotifier::new()),
+            subscriptions: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
     }
     #[allow(dead_code)]
     pub(crate) fn snapshot(&self) -> CombinedManagementSnapshot {
-        use crate::serving::WorkerSubsystem;
+        self.snapshot_after_gateway(self.gateway.snapshot())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn snapshot_with_hook(
+        &self,
+        after_gateway: impl FnOnce(),
+    ) -> CombinedManagementSnapshot {
         let gateway = self.gateway.snapshot();
+        after_gateway();
+        self.snapshot_after_gateway(gateway)
+    }
+
+    fn snapshot_after_gateway(&self, gateway: SharedGatewaySnapshot) -> CombinedManagementSnapshot {
+        use crate::serving::WorkerSubsystem;
         let eligibility = |subsystem, id: &str| {
             gateway.eligible_workers.as_ref().map(|workers| {
                 workers
@@ -176,7 +193,7 @@ impl SharedGatewayStatus {
         self.0.lock().unwrap().clone()
     }
 
-    fn publish(&self, controller: &SharedXrayController, state: ReconciliationState) {
+    fn publish(&self, controller: &SharedXrayController, state: ReconciliationState) -> bool {
         let snapshot = SharedGatewaySnapshot {
             observed_at: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -203,7 +220,12 @@ impl SharedGatewayStatus {
                     .collect()
             }),
         };
-        *self.0.lock().unwrap() = snapshot;
+        let mut current = self.0.lock().unwrap();
+        let changed = current.reconciliation != snapshot.reconciliation
+            || current.xray_process != snapshot.xray_process
+            || current.eligible_workers != snapshot.eligible_workers;
+        *current = snapshot;
+        changed
     }
 }
 
@@ -213,6 +235,7 @@ pub struct CombinedService {
     custom: Option<Arc<Manager>>,
     shared_xray: SharedXrayService,
     management: CombinedManagementFacade,
+    notifier: Arc<crate::revision::RevisionNotifier>,
     claimed: bool,
 }
 
@@ -305,11 +328,17 @@ impl CombinedService {
                 )
                 .ok()
             });
+        let notifier = Arc::new(crate::revision::RevisionNotifier::new());
+        default_manager.attach_revision_notifier(Arc::clone(&notifier));
+        if let Some(manager) = &custom {
+            manager.attach_revision_notifier(Arc::clone(&notifier));
+        }
         let shared_xray = SharedXrayService::start(
             Arc::clone(&default_manager),
             custom.as_ref().map(Arc::clone),
             root,
             xray_binary,
+            Arc::clone(&notifier),
         );
 
         let management = CombinedManagementFacade {
@@ -317,6 +346,8 @@ impl CombinedService {
             custom: custom.clone(),
             gateway: shared_xray.status.clone(),
             listeners,
+            notifier: Arc::clone(&notifier),
+            subscriptions: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
 
         Ok(Self {
@@ -324,6 +355,7 @@ impl CombinedService {
             custom,
             shared_xray,
             management,
+            notifier,
             claimed: true,
         })
     }
@@ -351,6 +383,7 @@ impl CombinedService {
         if !self.claimed {
             return Ok(());
         }
+        self.notifier.shutdown();
         self.shared_xray.shutdown();
         if let Some(manager) = &self.custom {
             manager.shutdown();
@@ -381,6 +414,7 @@ impl SharedXrayService {
         custom: Option<Arc<Manager>>,
         root: PathBuf,
         binary: PathBuf,
+        notifier: Arc<crate::revision::RevisionNotifier>,
     ) -> Self {
         let controller = Arc::new(Mutex::new(SharedXrayController::new(
             root.join("config/xray.json"),
@@ -408,8 +442,11 @@ impl SharedXrayService {
                 } else {
                     ReconciliationState::Failed
                 };
-                thread_status.publish(&controller, state);
+                let changed = thread_status.publish(&controller, state);
                 drop(controller);
+                if changed {
+                    let _ = notifier.notify();
+                }
                 match result {
                     Ok(()) => last_error = None,
                     Err(error) => {
@@ -600,6 +637,8 @@ mod tests {
             custom: Some(custom),
             gateway: gateway.clone(),
             listeners: Some(listeners),
+            notifier: Arc::new(crate::revision::RevisionNotifier::new()),
+            subscriptions: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
         let unknown = facade.snapshot();
         assert!(unknown
@@ -709,7 +748,11 @@ mod tests {
         let root = temp_root("empty");
         let settings = disabled_defaults();
         let mut service = CombinedService::start(&root, &settings).unwrap();
+        assert!(service
+            .default_manager()
+            .has_revision_notifier(&service.notifier));
         let custom = service.custom_manager().unwrap();
+        assert!(custom.has_revision_notifier(&service.notifier));
         assert!(custom.is_running());
         assert_eq!(custom.eligible_bridge_count(), 0);
         assert!(!custom.xray_enabled());
@@ -723,7 +766,22 @@ mod tests {
             );
         }
         assert!(CombinedService::start(&root, &settings).is_err());
+        let notifier = Arc::clone(&service.notifier);
+        let revision = notifier.revision();
+        let waiter = thread::spawn(move || {
+            let mut revision = revision;
+            loop {
+                match notifier.wait_after(revision, Duration::from_secs(3)) {
+                    crate::revision::WaitResult::Changed(next) => revision = next,
+                    result => break result,
+                }
+            }
+        });
         service.shutdown().unwrap();
+        assert!(matches!(
+            waiter.join().unwrap(),
+            crate::revision::WaitResult::Shutdown(_)
+        ));
         assert!(root.join("data/default-workers/rankings.tsv").exists());
         assert!(root
             .join("data/network-rankings/unknown/unknown.json")
@@ -771,6 +829,12 @@ mod tests {
             service.default_manager().health("direct").unwrap().state,
             WorkerState::Starting | WorkerState::Failed(_)
         ));
+        assert!(service
+            .default_manager()
+            .has_revision_notifier(&service.notifier));
+        let revision = service.notifier.revision();
+        service.default_manager().stop("direct").unwrap();
+        assert!(service.notifier.revision() > revision);
         service.shutdown().unwrap();
         assert!(root.join("data/default-workers/rankings.tsv").exists());
         drop(service);
@@ -962,7 +1026,8 @@ mod tests {
         let status = SharedGatewayStatus::default();
         assert_eq!(status.snapshot(), SharedGatewaySnapshot::default());
         controller.reconcile(&[]).unwrap();
-        status.publish(&controller, ReconciliationState::Succeeded);
+        assert!(status.publish(&controller, ReconciliationState::Succeeded));
+        assert!(!status.publish(&controller, ReconciliationState::Succeeded));
         let empty = status.snapshot();
         assert_eq!(empty.eligible_workers, Some(vec![]));
         assert_eq!(empty.xray_process, XrayProcessState::Stopped);

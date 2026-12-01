@@ -30,11 +30,40 @@ struct Previous {
 }
 static PREVIOUS: OnceLock<Mutex<Previous>> = OnceLock::new();
 static MANAGEMENT_PREVIOUS: OnceLock<Mutex<Previous>> = OnceLock::new();
+static MANAGEMENT_CACHE: OnceLock<Mutex<Option<(Instant, Metrics)>>> = OnceLock::new();
+#[cfg(test)]
+static MANAGEMENT_SAMPLE_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+pub(crate) fn reset_management_sample_count() {
+    *MANAGEMENT_CACHE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap() = None;
+    MANAGEMENT_SAMPLE_COUNT.store(0, std::sync::atomic::Ordering::SeqCst);
+}
+#[cfg(test)]
+pub(crate) fn management_sample_count() -> usize {
+    MANAGEMENT_SAMPLE_COUNT.load(std::sync::atomic::Ordering::SeqCst)
+}
 pub fn sample() -> Metrics {
     sample_with(&PREVIOUS)
 }
 pub(crate) fn sample_management() -> Metrics {
-    sample_with(&MANAGEMENT_PREVIOUS)
+    let mut cache = MANAGEMENT_CACHE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap();
+    if let Some((at, metrics)) = cache.as_ref() {
+        if at.elapsed() < std::time::Duration::from_secs(5) {
+            return metrics.clone();
+        }
+    }
+    #[cfg(test)]
+    MANAGEMENT_SAMPLE_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let metrics = sample_with(&MANAGEMENT_PREVIOUS);
+    *cache = Some((Instant::now(), metrics.clone()));
+    metrics
 }
 fn sample_with(previous: &'static OnceLock<Mutex<Previous>>) -> Metrics {
     let usage = fs::read_to_string("/sys/fs/cgroup/cpu.stat")

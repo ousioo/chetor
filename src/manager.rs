@@ -86,8 +86,125 @@ pub struct Manager {
     stream_id: String,
     network_health_clock: Instant,
     pending_rotations: Mutex<BTreeMap<usize, &'static str>>,
+    revision_observer: Mutex<Option<CustomRevisionObserver>>,
+}
+
+struct CustomRevisionObserver {
+    notifier: Arc<crate::revision::RevisionNotifier>,
+    last: Vec<CustomWorkerSnapshot>,
+    last_scores: Vec<String>,
+    last_network_health: NetworkHealthTracker,
 }
 impl Manager {
+    #[cfg(test)]
+    pub(crate) fn has_revision_notifier(
+        &self,
+        notifier: &Arc<crate::revision::RevisionNotifier>,
+    ) -> bool {
+        let attached = self
+            .revision_observer
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|observer| Arc::ptr_eq(&observer.notifier, notifier));
+        attached && self.supervisor.has_revision_notifier(notifier)
+    }
+    pub(crate) fn attach_revision_notifier(
+        &self,
+        notifier: Arc<crate::revision::RevisionNotifier>,
+    ) {
+        let last = self.revision_worker_snapshots();
+        let last_scores = self.revision_scores();
+        let last_network_health = self.network_health_snapshot();
+        self.supervisor
+            .attach_revision_notifier(Arc::clone(&notifier));
+        *self.revision_observer.lock().unwrap() = Some(CustomRevisionObserver {
+            notifier,
+            last,
+            last_scores,
+            last_network_health,
+        });
+    }
+
+    fn revision_worker_snapshots(&self) -> Vec<CustomWorkerSnapshot> {
+        let mut workers = self.worker_snapshots();
+        for worker in &mut workers {
+            worker.process_handle_present = false;
+            worker.adapter_ready = None;
+        }
+        workers
+    }
+
+    fn revision_scores(&self) -> Vec<String> {
+        let state = self.inner.lock().unwrap();
+        let mut scores: Vec<_> = state
+            .scores
+            .iter()
+            .map(|(id, score)| {
+                let history: Vec<_> = score
+                    .history
+                    .iter()
+                    .map(|item| (item.kind.as_str(), item.latency_ms, item.tester))
+                    .collect();
+                format!(
+                    "{:?}",
+                    (
+                        (
+                            id,
+                            score.value,
+                            score.successes,
+                            score.connection_failures,
+                            score.bootstrap_failures,
+                            score.completed_tests,
+                            score.tester_tests
+                        ),
+                        (
+                            score.avg_latency_ms,
+                            score.bootstrap_reliability.to_bits(),
+                            score.connectivity_reliability.to_bits(),
+                            score.failure_streak,
+                            score.rejected_at.is_some(),
+                            score.recovery_attempts,
+                            history
+                        )
+                    )
+                )
+            })
+            .collect();
+        scores.sort();
+        scores
+    }
+
+    fn notify_worker_changes(&self) {
+        if self.revision_observer.lock().unwrap().is_none() {
+            return;
+        }
+        let snapshots = self.revision_worker_snapshots();
+        let scores = self.revision_scores();
+        let mut network_health = self.network_health_snapshot();
+        network_health.last_transition_ms = 0;
+        let notifier = {
+            let mut observer = self.revision_observer.lock().unwrap();
+            observer.as_mut().and_then(|observer| {
+                let mut previous_health = observer.last_network_health.clone();
+                previous_health.last_transition_ms = 0;
+                if observer.last == snapshots
+                    && observer.last_scores == scores
+                    && previous_health == network_health
+                {
+                    None
+                } else {
+                    observer.last = snapshots;
+                    observer.last_scores = scores;
+                    observer.last_network_health = network_health;
+                    Some(Arc::clone(&observer.notifier))
+                }
+            })
+        };
+        if let Some(notifier) = notifier {
+            let _ = notifier.notify();
+        }
+    }
     pub(crate) fn configured_default_power(&self) -> [bool; 5] {
         let state = self.inner.lock().unwrap();
         let settings = &state.settings;
@@ -117,6 +234,11 @@ impl Manager {
                     "idle" => "idle",
                     "rotating" => "rotating",
                     "stopped" => "stopped",
+                    "testing" => "testing",
+                    "tester-queued" => "tester-queued",
+                    "tester-complete" => "tester-complete",
+                    "starting" => "starting",
+                    "suspect" => "suspect",
                     _ => "unknown",
                 };
                 let connectivity = match reliability {
@@ -277,6 +399,7 @@ impl Manager {
             stream_id: format!("{}-{started}", std::process::id()),
             network_health_clock: Instant::now(),
             pending_rotations: Mutex::new(BTreeMap::new()),
+            revision_observer: Mutex::new(None),
         })
     }
     pub fn token(&self) -> &str {
@@ -298,6 +421,8 @@ impl Manager {
         let mut revision = self.updates.lock().unwrap();
         *revision = revision.saturating_add(1);
         self.updates_changed.notify_all();
+        drop(revision);
+        self.notify_worker_changes();
     }
     pub fn wait_for_update(&self, after: u64, timeout: Duration) -> u64 {
         let revision = self.updates.lock().unwrap();
@@ -975,13 +1100,16 @@ impl Manager {
                 drop(state);
                 self.publish_update();
             }
-            let alive_assigned = {
+            let assigned = {
                 let state = self.inner.lock().unwrap();
                 (1..=self.serving_workers)
                     .filter(|id| state.workers[id - 1].bridge_id.is_some())
-                    .filter(|id| self.supervisor.process_alive(*id).unwrap_or(false))
                     .collect::<Vec<_>>()
             };
+            let alive_assigned = assigned
+                .into_iter()
+                .filter(|id| self.supervisor.process_alive(*id).unwrap_or(false))
+                .collect::<Vec<_>>();
             let probes = alive_assigned
                 .into_iter()
                 .map(|id| {
@@ -1160,9 +1288,15 @@ impl Manager {
             .elapsed()
             .as_millis()
             .min(u128::from(u64::MAX)) as u64;
+        self.publish_network_round(round, now_ms);
+    }
+
+    fn publish_network_round(&self, round: network_health::ProbeRound, now_ms: u64) {
         let mut state = self.inner.lock().unwrap();
+        let before = state.network_health.clone();
         let previous = state.network_health.state;
-        if state.network_health.observe(round, now_ms) {
+        let transition = state.network_health.observe(round, now_ms);
+        if transition {
             let current = state.network_health.state;
             state.events.push(format!(
                 "independent network health: {} -> {} ({}/{} probe endpoints reachable)",
@@ -1171,7 +1305,14 @@ impl Manager {
                 round.succeeded,
                 round.total()
             ));
-            drop(state);
+        }
+        let changed = before.state != state.network_health.state
+            || before.last_round != state.network_health.last_round
+            || before.consecutive_failures != state.network_health.consecutive_failures
+            || before.consecutive_successes != state.network_health.consecutive_successes
+            || before.generation != state.network_health.generation;
+        drop(state);
+        if changed {
             self.publish_update();
         }
     }
@@ -2264,6 +2405,99 @@ fn now() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn network_health_revision_tracks_counters_and_transitions() {
+        let root =
+            std::env::temp_dir().join(format!("chetor-network-revision-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let manager = Manager::load(root.clone()).unwrap();
+        let notifier = Arc::new(crate::revision::RevisionNotifier::new());
+        manager.attach_revision_notifier(Arc::clone(&notifier));
+        manager.publish_network_round(network_health::ProbeRound::default(), 0);
+        assert_eq!(notifier.revision(), 0);
+        let round = network_health::ProbeRound {
+            succeeded: 2,
+            failed: 0,
+        };
+        manager.publish_network_round(round, 1);
+        let first = notifier.revision();
+        assert!(first > 0);
+        manager.publish_network_round(round, 2);
+        assert!(notifier.revision() > first);
+        manager.publish_network_round(round, 3);
+        assert_eq!(
+            manager.network_health_snapshot().state,
+            NetworkHealthState::Available
+        );
+        let before = notifier.revision();
+        manager
+            .inner
+            .lock()
+            .unwrap()
+            .network_health
+            .last_transition_ms += 1;
+        manager.notify_worker_changes();
+        assert_eq!(notifier.revision(), before);
+        notifier.shutdown();
+        manager.publish_network_round(
+            network_health::ProbeRound {
+                succeeded: 0,
+                failed: 2,
+            },
+            4,
+        );
+        manager.shutdown();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn custom_revision_tracks_published_worker_changes() {
+        let root =
+            std::env::temp_dir().join(format!("chetor-custom-revision-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let manager = Manager::load(root.clone()).unwrap();
+        let notifier = Arc::new(crate::revision::RevisionNotifier::new());
+        manager.attach_revision_notifier(Arc::clone(&notifier));
+        manager.publish_update();
+        assert_eq!(notifier.revision(), 0);
+        manager.inner.lock().unwrap().workers[0].bootstrap = 45;
+        manager.publish_update();
+        let first = notifier.revision();
+        assert!(first > 0);
+        manager.inner.lock().unwrap().workers[0].last_progress_epoch += 1;
+        manager.publish_update();
+        assert_eq!(notifier.revision(), first);
+        manager.inner.lock().unwrap().workers[4].bootstrap = 12;
+        manager.publish_update();
+        let tester = notifier.revision();
+        assert!(tester > first);
+        {
+            let mut state = manager.inner.lock().unwrap();
+            state.scores.entry("synthetic".into()).or_default().record(
+                MeasurementKind::Acceptable,
+                Some(2300),
+                10,
+                true,
+            );
+        }
+        manager.publish_update();
+        let measured = notifier.revision();
+        assert!(measured > tester);
+        manager
+            .inner
+            .lock()
+            .unwrap()
+            .scores
+            .get_mut("synthetic")
+            .unwrap()
+            .last_test_epoch += 1;
+        manager.publish_update();
+        assert_eq!(notifier.revision(), measured);
+        notifier.shutdown();
+        manager.shutdown();
+        let _ = fs::remove_dir_all(root);
+    }
 
     fn mark_network_available(tracker: &mut NetworkHealthTracker) {
         let success = network_health::ProbeRound {

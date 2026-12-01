@@ -9,6 +9,7 @@ mod manager;
 mod metrics;
 mod network_health;
 mod network_identity;
+mod revision;
 mod scoring;
 mod serving;
 mod worker;
