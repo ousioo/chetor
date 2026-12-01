@@ -23,6 +23,24 @@ pub struct CustomWorkerSupervisor {
 }
 
 impl CustomWorkerSupervisor {
+    /// Read handle presence and adapter thread state without polling or reaping children.
+    pub(crate) fn snapshot_handles(&self) -> (Vec<bool>, Vec<bool>) {
+        let children = self
+            .children
+            .lock()
+            .unwrap()
+            .iter()
+            .map(Option::is_some)
+            .collect();
+        let adapters = self
+            .adapters
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|adapter| adapter.as_ref().is_some_and(|adapter| adapter.is_running()))
+            .collect();
+        (children, adapters)
+    }
     pub fn with_timeouts(
         root: impl Into<PathBuf>,
         slots: usize,

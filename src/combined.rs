@@ -16,16 +16,203 @@ use std::{
         Arc, Mutex,
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 static COMBINED_SERVICE_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Snapshots are collected independently and are not globally atomic.
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
+pub(crate) struct CombinedManagementSnapshot {
+    pub gateway: SharedGatewaySnapshot,
+    pub default_workers: Vec<DefaultManagedWorker>,
+    pub custom_workers: Option<Vec<CustomManagedWorker>>,
+    pub direct_network_health: crate::network_health::NetworkHealthTracker,
+    pub resources: crate::metrics::Metrics,
+    /// Validated metadata captured at facade creation; reachability is not measured.
+    pub configured_listeners: Option<Vec<crate::xray::ConfiguredListener>>,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
+pub(crate) struct DefaultManagedWorker {
+    pub worker: crate::default_worker::DefaultWorkerSnapshot,
+    pub reconciled_eligibility: Option<bool>,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
+pub(crate) struct CustomManagedWorker {
+    pub worker: crate::manager::CustomWorkerSnapshot,
+    pub reconciled_eligibility: Option<bool>,
+}
+
+#[derive(Clone)]
+pub(crate) struct CombinedManagementFacade {
+    defaults: Arc<DefaultWorkerManager>,
+    custom: Option<Arc<Manager>>,
+    gateway: SharedGatewayStatus,
+    listeners: Option<Vec<crate::xray::ConfiguredListener>>,
+}
+
+impl CombinedManagementFacade {
+    #[cfg(test)]
+    pub(crate) fn test_facade(manager: Arc<Manager>) -> Self {
+        Self {
+            defaults: Arc::new(DefaultWorkerManager::new(
+                &manager.root,
+                &Settings::default(),
+            )),
+            custom: Some(manager),
+            gateway: SharedGatewayStatus::default(),
+            listeners: None,
+        }
+    }
+    #[allow(dead_code)]
+    pub(crate) fn snapshot(&self) -> CombinedManagementSnapshot {
+        use crate::serving::WorkerSubsystem;
+        let gateway = self.gateway.snapshot();
+        let eligibility = |subsystem, id: &str| {
+            gateway.eligible_workers.as_ref().map(|workers| {
+                workers
+                    .iter()
+                    .any(|worker| worker.subsystem == subsystem && worker.id == id)
+            })
+        };
+        let configured = self
+            .custom
+            .as_ref()
+            .map(|manager| manager.configured_default_power());
+        let default_workers = self
+            .defaults
+            .worker_snapshots()
+            .into_iter()
+            .enumerate()
+            .map(|(i, mut worker)| {
+                worker.configured_enabled = configured
+                    .as_ref()
+                    .and_then(|values| values.get(i).copied());
+                let reconciled_eligibility = eligibility(WorkerSubsystem::Default, worker.id);
+                DefaultManagedWorker {
+                    worker,
+                    reconciled_eligibility,
+                }
+            })
+            .collect();
+        let custom_workers = self.custom.as_ref().map(|manager| {
+            manager
+                .worker_snapshots()
+                .into_iter()
+                .map(|worker| {
+                    let reconciled_eligibility = if worker.role == "tester" {
+                        Some(false)
+                    } else {
+                        eligibility(WorkerSubsystem::Custom, &worker.id.to_string())
+                    };
+                    CustomManagedWorker {
+                        worker,
+                        reconciled_eligibility,
+                    }
+                })
+                .collect()
+        });
+        let direct_network_health = match &self.custom {
+            Some(manager) => manager.network_health_snapshot(),
+            None => self.defaults.network_health_snapshot(),
+        };
+        let resources = crate::metrics::sample_management();
+        CombinedManagementSnapshot {
+            gateway,
+            default_workers,
+            custom_workers,
+            direct_network_health,
+            resources,
+            configured_listeners: self.listeners.clone(),
+        }
+    }
+}
+
+/// A point-in-time report produced by the existing reconciliation loop.
+/// A successful selection is unknown until reconciliation has succeeded.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SharedGatewaySnapshot {
+    pub observed_at: Option<u64>,
+    pub reconciliation: ReconciliationState,
+    pub xray_process: XrayProcessState,
+    pub eligible_workers: Option<Vec<GatewayWorkerIdentity>>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ReconciliationState {
+    #[default]
+    Unknown,
+    Succeeded,
+    Failed,
+    Stopped,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum XrayProcessState {
+    #[default]
+    Unknown,
+    Stopped,
+    /// A process handle exists; liveness and listener reachability are not asserted.
+    HandlePresent,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct GatewayWorkerIdentity {
+    pub subsystem: crate::serving::WorkerSubsystem,
+    pub id: String,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct SharedGatewayStatus(Arc<Mutex<SharedGatewaySnapshot>>);
+
+impl SharedGatewayStatus {
+    #[allow(dead_code)]
+    pub(crate) fn snapshot(&self) -> SharedGatewaySnapshot {
+        self.0.lock().unwrap().clone()
+    }
+
+    fn publish(&self, controller: &SharedXrayController, state: ReconciliationState) {
+        let snapshot = SharedGatewaySnapshot {
+            observed_at: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .ok()
+                .map(|d| d.as_secs()),
+            reconciliation: state,
+            xray_process: if controller.child.is_some() {
+                XrayProcessState::HandlePresent
+            } else {
+                XrayProcessState::Stopped
+            },
+            eligible_workers: (if state == ReconciliationState::Succeeded {
+                controller.selection.as_ref()
+            } else {
+                None
+            })
+            .map(|workers| {
+                workers
+                    .iter()
+                    .map(|worker| GatewayWorkerIdentity {
+                        subsystem: worker.subsystem,
+                        id: worker.id.clone(),
+                    })
+                    .collect()
+            }),
+        };
+        *self.0.lock().unwrap() = snapshot;
+    }
+}
 
 /// Owns both worker subsystems while keeping their state and process supervisors separate.
 pub struct CombinedService {
     defaults: DefaultWorkerService,
     custom: Option<Arc<Manager>>,
     shared_xray: SharedXrayService,
+    management: CombinedManagementFacade,
     claimed: bool,
 }
 
@@ -109,23 +296,50 @@ impl CombinedService {
         }
         let default_manager = defaults.manager_arc();
         let xray_binary = default_manager.xray_executable().to_path_buf();
+        let listeners = std::fs::read_to_string(root.join("config/xray.json"))
+            .ok()
+            .and_then(|text| {
+                crate::xray::configured_listeners(
+                    &text,
+                    crate::xray::InboundValidationPolicy::from_deployment_environment(),
+                )
+                .ok()
+            });
         let shared_xray = SharedXrayService::start(
-            default_manager,
+            Arc::clone(&default_manager),
             custom.as_ref().map(Arc::clone),
             root,
             xray_binary,
         );
 
+        let management = CombinedManagementFacade {
+            defaults: default_manager,
+            custom: custom.clone(),
+            gateway: shared_xray.status.clone(),
+            listeners,
+        };
+
         Ok(Self {
             defaults,
             custom,
             shared_xray,
+            management,
             claimed: true,
         })
     }
 
+    #[allow(dead_code)]
+    pub(crate) fn management_facade(&self) -> CombinedManagementFacade {
+        self.management.clone()
+    }
+
     pub fn custom_manager(&self) -> Option<Arc<Manager>> {
         self.custom.as_ref().map(Arc::clone)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn gateway_status(&self) -> SharedGatewayStatus {
+        self.shared_xray.status.clone()
     }
 
     #[cfg(test)]
@@ -158,6 +372,7 @@ struct SharedXrayService {
     running: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     controller: Arc<Mutex<SharedXrayController>>,
+    status: SharedGatewayStatus,
 }
 
 impl SharedXrayService {
@@ -176,6 +391,8 @@ impl SharedXrayService {
         let running = Arc::new(AtomicBool::new(true));
         let thread_running = Arc::clone(&running);
         let thread_controller = Arc::clone(&controller);
+        let status = SharedGatewayStatus::default();
+        let thread_status = status.clone();
         let monitor = thread::spawn(move || {
             let mut last_error = None;
             while thread_running.load(Ordering::SeqCst) {
@@ -184,7 +401,16 @@ impl SharedXrayService {
                     workers.extend(custom.eligible_shared_custom_workers());
                 }
                 workers.sort();
-                match thread_controller.lock().unwrap().reconcile(&workers) {
+                let mut controller = thread_controller.lock().unwrap();
+                let result = controller.reconcile(&workers);
+                let state = if result.is_ok() {
+                    ReconciliationState::Succeeded
+                } else {
+                    ReconciliationState::Failed
+                };
+                thread_status.publish(&controller, state);
+                drop(controller);
+                match result {
                     Ok(()) => last_error = None,
                     Err(error) => {
                         let message = error.to_string();
@@ -206,6 +432,7 @@ impl SharedXrayService {
             running,
             thread: Some(monitor),
             controller,
+            status,
         }
     }
 
@@ -214,7 +441,10 @@ impl SharedXrayService {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
-        self.controller.lock().unwrap().shutdown();
+        let mut controller = self.controller.lock().unwrap();
+        controller.shutdown();
+        self.status
+            .publish(&controller, ReconciliationState::Stopped);
     }
 }
 
@@ -351,6 +581,106 @@ fn validate_xray_bounded(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn combined_management_snapshot_uses_cached_membership_and_sanitized_listeners() {
+        use crate::serving::WorkerSubsystem;
+        let root = temp_root("management-snapshot");
+        let custom = Arc::new(Manager::load_without_xray(root.clone()).unwrap());
+        let defaults = Arc::new(DefaultWorkerManager::new(&root, &Settings::default()));
+        let gateway = SharedGatewayStatus::default();
+        let config = r#"{"inbounds":[{"tag":"private-secret","listen":"127.0.0.1","port":21080,"protocol":"http","settings":{"users":[{"user":"secret-user","pass":"secret-password"}]}}],"outbounds":[{"tag":"blocked","protocol":"blackhole"}],"routing":{"rules":[]}}"#;
+        let listeners = crate::xray::configured_listeners(
+            config,
+            crate::xray::InboundValidationPolicy::default(),
+        )
+        .unwrap();
+        let facade = CombinedManagementFacade {
+            defaults,
+            custom: Some(custom),
+            gateway: gateway.clone(),
+            listeners: Some(listeners),
+        };
+        let unknown = facade.snapshot();
+        assert!(unknown
+            .default_workers
+            .iter()
+            .all(|w| w.reconciled_eligibility.is_none()));
+        let custom = unknown.custom_workers.as_ref().unwrap();
+        assert_eq!(custom[0].reconciled_eligibility, None);
+        assert_eq!(custom[4].reconciled_eligibility, Some(false));
+        assert_eq!(
+            unknown.default_workers[0].worker.configured_enabled,
+            Some(true)
+        );
+        assert!(!format!("{unknown:?}").contains("secret"));
+        assert_eq!(
+            unknown.resources.cpu_percent.is_some(),
+            unknown.resources.cpu_scope.is_some()
+        );
+        assert_eq!(
+            unknown.resources.memory_bytes.is_some(),
+            unknown.resources.memory_scope.is_some()
+        );
+        *gateway.0.lock().unwrap() = SharedGatewaySnapshot {
+            eligible_workers: Some(vec![
+                GatewayWorkerIdentity {
+                    subsystem: WorkerSubsystem::Default,
+                    id: "direct".into(),
+                },
+                GatewayWorkerIdentity {
+                    subsystem: WorkerSubsystem::Custom,
+                    id: "1".into(),
+                },
+                GatewayWorkerIdentity {
+                    subsystem: WorkerSubsystem::Custom,
+                    id: "5".into(),
+                },
+            ]),
+            ..Default::default()
+        };
+        let known = facade.snapshot();
+        assert_eq!(known.default_workers[0].reconciled_eligibility, Some(true));
+        assert_eq!(known.default_workers[1].reconciled_eligibility, Some(false));
+        assert_eq!(
+            known.custom_workers.as_ref().unwrap()[0].reconciled_eligibility,
+            Some(true)
+        );
+        assert_eq!(
+            known.custom_workers.as_ref().unwrap()[4].reconciled_eligibility,
+            Some(false)
+        );
+        gateway.0.lock().unwrap().eligible_workers = Some(vec![]);
+        assert!(facade
+            .snapshot()
+            .default_workers
+            .iter()
+            .all(|w| w.reconciled_eligibility == Some(false)));
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let facade = facade.clone();
+                thread::spawn(move || {
+                    for _ in 0..50 {
+                        assert_eq!(facade.snapshot().default_workers.len(), 5);
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let no_custom = CombinedManagementFacade {
+            custom: None,
+            ..facade
+        };
+        assert_eq!(
+            no_custom.snapshot().default_workers[0]
+                .worker
+                .configured_enabled,
+            None
+        );
+        let _ = fs::remove_dir_all(root);
+    }
     use crate::default_worker::{ConnectionMode, WorkerState, DEFAULT_SERVICE_TEST_LOCK};
     use crate::serving::WorkerSubsystem;
     use std::fs;
@@ -612,6 +942,59 @@ mod tests {
         assert!(controller.child.is_none());
         assert!(!marker.exists());
         controller.shutdown();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gateway_snapshot_tracks_selection_without_read_side_effects() {
+        let root = temp_root("gateway-snapshot");
+        let template = root.join("config/xray.json");
+        fs::write(&template, r#"{"inbounds":[{"tag":"proxy","listen":"127.0.0.1","port":21080,"protocol":"http","settings":{"users":[{"user":"secret-user","pass":"secret-password"}]}}],"outbounds":[{"tag":"blocked","protocol":"blackhole"}],"routing":{"rules":[{"inboundTag":["proxy"],"outboundTag":"blocked"}]}}"#).unwrap();
+        let (binary, marker) = write_mock_xray(&root, false);
+        let output = root.join("data/combined-workers/xray.json");
+        let mut controller = SharedXrayController::new(
+            template,
+            output.clone(),
+            binary,
+            crate::xray::InboundValidationPolicy::default(),
+        );
+        let status = SharedGatewayStatus::default();
+        assert_eq!(status.snapshot(), SharedGatewaySnapshot::default());
+        controller.reconcile(&[]).unwrap();
+        status.publish(&controller, ReconciliationState::Succeeded);
+        let empty = status.snapshot();
+        assert_eq!(empty.eligible_workers, Some(vec![]));
+        assert_eq!(empty.xray_process, XrayProcessState::Stopped);
+        assert!(empty.observed_at.is_some());
+        let worker = EligibleServingWorker {
+            subsystem: WorkerSubsystem::Default,
+            id: "direct".into(),
+            socks_port: 20000,
+        };
+        controller.reconcile(&[worker]).unwrap();
+        status.publish(&controller, ReconciliationState::Succeeded);
+        let current = status.snapshot();
+        assert_eq!(
+            current.eligible_workers.unwrap(),
+            vec![GatewayWorkerIdentity {
+                subsystem: WorkerSubsystem::Default,
+                id: "direct".into()
+            }]
+        );
+        assert_eq!(current.xray_process, XrayProcessState::HandlePresent);
+        wait_for_launches(&marker, 1);
+        let before = fs::read(&output).unwrap();
+        for _ in 0..20 {
+            let _ = status.snapshot();
+        }
+        assert_eq!(fs::read(&output).unwrap(), before);
+        assert_eq!(fs::read_to_string(&marker).unwrap().lines().count(), 1);
+        status.publish(&controller, ReconciliationState::Failed);
+        assert_eq!(status.snapshot().eligible_workers, None);
+        controller.shutdown();
+        status.publish(&controller, ReconciliationState::Stopped);
+        assert_eq!(status.snapshot().xray_process, XrayProcessState::Stopped);
         let _ = fs::remove_dir_all(root);
     }
 }

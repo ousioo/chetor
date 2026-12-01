@@ -7,6 +7,21 @@ use std::{
 pub struct Metrics {
     pub cpu_percent: Option<f64>,
     pub memory_bytes: Option<u64>,
+    pub cpu_scope: Option<MeasurementScope>,
+    pub memory_scope: Option<MeasurementScope>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MeasurementScope {
+    Cgroup,
+    Process,
+}
+impl MeasurementScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cgroup => "cgroup",
+            Self::Process => "process",
+        }
+    }
 }
 #[derive(Default)]
 struct Previous {
@@ -14,7 +29,14 @@ struct Previous {
     at: Option<Instant>,
 }
 static PREVIOUS: OnceLock<Mutex<Previous>> = OnceLock::new();
+static MANAGEMENT_PREVIOUS: OnceLock<Mutex<Previous>> = OnceLock::new();
 pub fn sample() -> Metrics {
+    sample_with(&PREVIOUS)
+}
+pub(crate) fn sample_management() -> Metrics {
+    sample_with(&MANAGEMENT_PREVIOUS)
+}
+fn sample_with(previous: &'static OnceLock<Mutex<Previous>>) -> Metrics {
     let usage = fs::read_to_string("/sys/fs/cgroup/cpu.stat")
         .ok()
         .and_then(|t| {
@@ -27,22 +49,22 @@ pub fn sample() -> Metrics {
                 }
             })
         });
-    let memory = fs::read_to_string("/sys/fs/cgroup/memory.current")
+    let cgroup_memory = fs::read_to_string("/sys/fs/cgroup/memory.current")
         .ok()
-        .and_then(|s| s.trim().parse().ok())
-        .or_else(|| {
-            fs::read_to_string("/proc/self/smaps_rollup")
-                .ok()
-                .and_then(|t| {
-                    t.lines().find_map(|l| {
-                        l.strip_prefix("Rss:")
-                            .and_then(|v| v.split_whitespace().next()?.parse::<u64>().ok())
-                            .map(|kb| kb * 1024)
-                    })
+        .and_then(|s| s.trim().parse().ok());
+    let memory = cgroup_memory.or_else(|| {
+        fs::read_to_string("/proc/self/smaps_rollup")
+            .ok()
+            .and_then(|t| {
+                t.lines().find_map(|l| {
+                    l.strip_prefix("Rss:")
+                        .and_then(|v| v.split_whitespace().next()?.parse::<u64>().ok())
+                        .map(|kb| kb * 1024)
                 })
-        });
+            })
+    });
     let cpu = usage.and_then(|current| {
-        let lock = PREVIOUS.get_or_init(|| Mutex::new(Previous::default()));
+        let lock = previous.get_or_init(|| Mutex::new(Previous::default()));
         let mut prev = lock.lock().ok()?;
         let now = Instant::now();
         let result = prev.usage_usec.zip(prev.at).and_then(|(old, at)| {
@@ -60,6 +82,14 @@ pub fn sample() -> Metrics {
     Metrics {
         cpu_percent: cpu,
         memory_bytes: memory,
+        cpu_scope: cpu.map(|_| MeasurementScope::Cgroup),
+        memory_scope: memory.map(|_| {
+            if cgroup_memory.is_some() {
+                MeasurementScope::Cgroup
+            } else {
+                MeasurementScope::Process
+            }
+        }),
     }
 }
 #[cfg(test)]
@@ -70,5 +100,7 @@ mod tests {
         let m = sample();
         assert!(m.cpu_percent.is_none_or(|v| (0.0..=1000.0).contains(&v)));
         assert!(m.memory_bytes.is_none_or(|v| v > 0));
+        assert_eq!(m.cpu_percent.is_some(), m.cpu_scope.is_some());
+        assert_eq!(m.memory_bytes.is_some(), m.memory_scope.is_some());
     }
 }

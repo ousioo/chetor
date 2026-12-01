@@ -138,7 +138,8 @@ fn serve_combined(root: PathBuf) {
     {
         let server = service.custom_manager().map(|manager| {
             let addr = env::var("CHETOR_LISTEN").unwrap_or_else(|_| "127.0.0.1:28780".into());
-            std::thread::spawn(move || api::serve(manager, &addr))
+            let facade = service.management_facade();
+            std::thread::spawn(move || api::serve_with_facade(manager, &addr, Some(facade)))
         });
         while !SHUTDOWN_REQUESTED.load(Ordering::SeqCst)
             && server.as_ref().is_none_or(|server| !server.is_finished())
@@ -160,7 +161,9 @@ fn serve_combined(root: PathBuf) {
     {
         if let Some(manager) = service.custom_manager() {
             let addr = env::var("CHETOR_LISTEN").unwrap_or_else(|_| "127.0.0.1:28780".into());
-            if let Err(error) = api::serve(manager, &addr) {
+            if let Err(error) =
+                api::serve_with_facade(manager, &addr, Some(service.management_facade()))
+            {
                 eprintln!("management server failed: {error}");
             }
         } else {

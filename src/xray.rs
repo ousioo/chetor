@@ -1123,6 +1123,67 @@ struct InboundAddress {
     ports: (u16, u16),
 }
 
+/// Allowlisted listener metadata. Authentication material and arbitrary tags are omitted.
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ConfiguredListener {
+    pub protocol: &'static str,
+    pub listen: IpAddr,
+    pub port_start: u16,
+    pub port_end: u16,
+    pub internal: bool,
+}
+
+pub(crate) fn configured_listeners(
+    text: &str,
+    policy: InboundValidationPolicy,
+) -> io::Result<Vec<ConfiguredListener>> {
+    validate_shared_proxy_inbounds(text, policy)?;
+    let objects = array_object_slices(direct_array_property_slice(text, "inbounds")?)?;
+    if objects.len() > 128 {
+        return Err(invalid_xray("too many listeners"));
+    }
+    let mut fallback_destinations = Vec::new();
+    for inbound in &objects {
+        if let Ok(settings) = direct_object_property_slice(inbound, "settings") {
+            if direct_property_value(settings, "fallbacks")?.is_some() {
+                for fallback in
+                    array_object_slices(direct_array_property_slice(settings, "fallbacks")?)?
+                {
+                    let raw = raw_property(fallback, "dest")
+                        .ok_or_else(|| invalid_xray("missing fallback destination"))?;
+                    fallback_destinations.push(parse_loopback_destination(raw)?);
+                }
+            }
+        }
+    }
+    objects
+        .into_iter()
+        .map(|inbound| {
+            let protocol = match direct_string_property(inbound, "protocol")? {
+                Some("vless") => "vless",
+                Some("http") => "http",
+                Some("socks") => "socks",
+                Some("mixed") => "mixed",
+                Some("dokodemo-door") => "dokodemo-door",
+                _ => return Err(invalid_xray("unsupported listener")),
+            };
+            let address = parse_inbound_address(inbound, policy)?;
+            let internal = protocol == "dokodemo-door"
+                || fallback_destinations.iter().any(|(ip, port)| {
+                    *ip == address.ip && (address.ports.0..=address.ports.1).contains(port)
+                });
+            Ok(ConfiguredListener {
+                protocol,
+                listen: address.ip,
+                port_start: address.ports.0,
+                port_end: address.ports.1,
+                internal,
+            })
+        })
+        .collect()
+}
+
 fn validate_shared_proxy_inbounds(
     text: &str,
     policy: InboundValidationPolicy,

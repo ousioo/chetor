@@ -37,6 +37,14 @@ fn cli_request_bytes(method: &str, path: &str, body: &str, token: &str) -> Strin
 }
 
 pub fn serve(m: Arc<Manager>, addr: &str) -> std::io::Result<()> {
+    serve_with_facade(m, addr, None)
+}
+
+pub(crate) fn serve_with_facade(
+    m: Arc<Manager>,
+    addr: &str,
+    facade: Option<crate::combined::CombinedManagementFacade>,
+) -> std::io::Result<()> {
     let l = TcpListener::bind(addr)?;
     let authentication_required = authentication_required(
         &std::env::var("CHETOR_MANAGEMENT_AUTH_REQUIRED").unwrap_or_default(),
@@ -59,8 +67,9 @@ pub fn serve(m: Arc<Manager>, addr: &str) -> std::io::Result<()> {
     for c in l.incoming() {
         if let Ok(s) = c {
             let x = Arc::clone(&m);
+            let facade = facade.clone();
             thread::spawn(move || {
-                let _ = handle_with_options(s, x, authentication_required);
+                let _ = handle_with_facade(s, x, authentication_required, facade.as_ref());
             });
         }
     }
@@ -82,10 +91,11 @@ fn development_bind_allowed(addr: &str, container_opt_in: &str) -> bool {
         .is_ok_and(|socket| socket.ip().is_loopback())
         || (container_opt_in.eq_ignore_ascii_case("true") && addr == "0.0.0.0:28780")
 }
-fn handle_with_options(
+fn handle_with_facade(
     mut stream: TcpStream,
     m: Arc<Manager>,
     authentication_required: bool,
+    facade: Option<&crate::combined::CombinedManagementFacade>,
 ) -> std::io::Result<()> {
     stream.set_read_timeout(Some(std::time::Duration::from_secs(10)))?;
     let mut data = vec![0; 65536];
@@ -157,9 +167,109 @@ fn handle_with_options(
         }
         return stream_events(stream, &m);
     }
+    if method == "GET" && path == "/api/v2/status" {
+        let (status, body) = combined_status(head, &m, authentication_required, facade);
+        return respond(&mut stream, status, "application/json", &body);
+    }
     let (status, ctype, out) =
         route_with_options(method, path, head, body, &m, authentication_required);
     respond(&mut stream, status, ctype, &out)
+}
+
+fn combined_status(
+    head: &str,
+    manager: &Manager,
+    auth: bool,
+    facade: Option<&crate::combined::CombinedManagementFacade>,
+) -> (u16, String) {
+    if !stream_authorized(head, manager, auth) {
+        return (401, "{\"error\":\"unauthorized\"}".into());
+    }
+    match facade {
+        Some(facade) => (200, combined_snapshot_json(&facade.snapshot())),
+        None => (404, "{\"error\":\"combined status unavailable\"}".into()),
+    }
+}
+
+fn json_string(value: &str) -> String {
+    let mut out = String::from("\"");
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if c <= '\u{1f}' => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+fn optional<T: std::fmt::Display>(value: Option<T>) -> String {
+    value
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "null".into())
+}
+fn optional_string(value: Option<&str>) -> String {
+    value.map(json_string).unwrap_or_else(|| "null".into())
+}
+fn combined_snapshot_json(s: &crate::combined::CombinedManagementSnapshot) -> String {
+    use crate::{
+        combined::{ReconciliationState, XrayProcessState},
+        default_worker::ConnectivityState,
+        network_health::NetworkHealthState,
+        serving::WorkerSubsystem,
+    };
+    let reconcile = match s.gateway.reconciliation {
+        ReconciliationState::Unknown => "unknown",
+        ReconciliationState::Succeeded => "succeeded",
+        ReconciliationState::Failed => "failed",
+        ReconciliationState::Stopped => "stopped",
+    };
+    let process = match s.gateway.xray_process {
+        XrayProcessState::Unknown => "unknown",
+        XrayProcessState::Stopped => "stopped",
+        XrayProcessState::HandlePresent => "handle_present",
+    };
+    let pool = s
+        .gateway
+        .eligible_workers
+        .as_ref()
+        .map(|workers| {
+            format!(
+                "[{}]",
+                workers
+                    .iter()
+                    .map(|w| format!(
+                        "{{\"subsystem\":{},\"id\":{}}}",
+                        json_string(match w.subsystem {
+                            WorkerSubsystem::Default => "default",
+                            WorkerSubsystem::Custom => "custom",
+                        }),
+                        json_string(&w.id)
+                    ))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            )
+        })
+        .unwrap_or_else(|| "null".into());
+    let listeners = s.configured_listeners.as_ref().map(|listeners| format!("[{}]", listeners.iter().map(|l| format!("{{\"protocol\":{},\"listen\":{},\"port_start\":{},\"port_end\":{},\"internal\":{},\"reachability\":\"unknown\"}}", json_string(l.protocol), json_string(&l.listen.to_string()), l.port_start, l.port_end, l.internal)).collect::<Vec<_>>().join(","))).unwrap_or_else(|| "null".into());
+    let defaults = s.default_workers.iter().map(|entry| {
+        let w = &entry.worker;
+        let connectivity = match w.connectivity { ConnectivityState::Untested => "untested", ConnectivityState::Connected => "connected", ConnectivityState::Timeout => "timeout", ConnectivityState::ConnectionFailure => "connection_failure" };
+        let history = w.measurements.iter().map(|m| format!("{{\"success\":{},\"latency_ms\":{}}}", m.success, optional(m.latency_ms))).collect::<Vec<_>>().join(",");
+        format!("{{\"id\":{},\"transport\":{},\"configured_enabled\":{},\"effective_enabled\":{},\"state\":{},\"process_handle_present\":{},\"bootstrap_percent\":{},\"status_updated_at\":{},\"connectivity\":{},\"latency_ms\":{},\"last_success\":{},\"consecutive_failures\":{},\"ranking_score\":{},\"measurements\":[{}],\"adapter_ready\":{},\"restart_count\":{},\"last_restart_age_seconds\":{},\"restart_reason\":{},\"restart_pending\":{},\"restart_failures\":{},\"reconciled_eligibility\":{}}}",json_string(w.id),json_string(w.transport.id()),optional(w.configured_enabled),w.effective_enabled,json_string(w.state),w.process_handle_present,w.bootstrap_percent,w.status_updated_at,json_string(connectivity),optional(w.latency_ms),optional(w.last_success),w.consecutive_failures,optional(w.ranking_score),history,w.adapter_ready,w.restart_count,optional(w.last_restart_age_seconds),optional_string(w.restart_reason),w.restart_pending,w.restart_failures,optional(entry.reconciled_eligibility))
+    }).collect::<Vec<_>>().join(",");
+    let custom = s.custom_workers.as_ref().map(|workers| format!("[{}]", workers.iter().map(|entry| { let w=&entry.worker; format!("{{\"id\":{},\"role\":{},\"bridge_id\":{},\"process_handle_present\":{},\"bootstrap_percent\":{},\"connectivity\":{},\"latency_ms\":{},\"consecutive_failures\":{},\"reliability\":{},\"adapter_ready\":{},\"reconciled_eligibility\":{}}}",w.id,json_string(w.role),optional_string(w.bridge_id.as_deref()),w.process_handle_present,w.bootstrap_percent,json_string(w.connectivity),optional(w.latency_ms),w.consecutive_failures,json_string(w.reliability),optional(w.adapter_ready),optional(entry.reconciled_eligibility)) }).collect::<Vec<_>>().join(","))).unwrap_or_else(|| "null".into());
+    let network = &s.direct_network_health;
+    let state = match network.state {
+        NetworkHealthState::Available => "available",
+        NetworkHealthState::Degraded => "degraded",
+        NetworkHealthState::Unavailable => "unavailable",
+        NetworkHealthState::Unknown => "unknown",
+        NetworkHealthState::Recovering => "recovering",
+    };
+    let metrics = &s.resources;
+    format!("{{\"mode\":\"combined\",\"snapshot_atomic\":false,\"gateway\":{{\"observed_at\":{},\"reconciliation\":{},\"xray_process\":{},\"eligible_workers\":{},\"configured_listeners\":{}}},\"default_workers\":[{}],\"custom_workers\":{},\"direct_network_health\":{{\"scope\":\"direct_probe_destinations\",\"state\":{},\"consecutive_failures\":{},\"consecutive_successes\":{},\"generation\":{},\"last_transition_monotonic_ms\":{},\"probe_successes\":{},\"probe_failures\":{}}},\"resources\":{{\"cpu_percent\":{},\"cpu_scope\":{},\"memory_bytes\":{},\"memory_scope\":{}}}}}",optional(s.gateway.observed_at),json_string(reconcile),json_string(process),pool,listeners,defaults,custom,json_string(state),network.consecutive_failures,network.consecutive_successes,network.generation,optional((network.generation > 0).then_some(network.last_transition_ms)),network.last_round.succeeded,network.last_round.failed,optional(metrics.cpu_percent.filter(|v| v.is_finite())),optional_string(metrics.cpu_scope.map(|s| s.as_str())),optional(metrics.memory_bytes),optional_string(metrics.memory_scope.map(|s| s.as_str())))
 }
 fn stream_authorized(head: &str, m: &Manager, authentication_required: bool) -> bool {
     !authentication_required || authorization_token(head).is_some_and(|token| token == m.token())
@@ -455,6 +565,98 @@ fn respond(s: &mut TcpStream, status: u16, ctype: &str, body: &str) -> std::io::
 mod tests {
     use super::*;
     use std::{fs, time::Duration};
+
+    #[test]
+    fn combined_status_authentication_schema_redaction_and_concurrent_reads() {
+        let manager = manager();
+        let facade = crate::combined::CombinedManagementFacade::test_facade(Arc::clone(&manager));
+        let auth = format!(
+            "GET /api/v2/status HTTP/1.1\r\nAuthorization: Bearer {}\r\n\r\n",
+            manager.token()
+        );
+        assert_eq!(combined_status("", &manager, true, Some(&facade)).0, 401);
+        assert_eq!(
+            combined_status(
+                "GET /api/v2/status HTTP/1.1\r\nAuthorization: Bearer invalid\r\n",
+                &manager,
+                true,
+                Some(&facade)
+            )
+            .0,
+            401
+        );
+        assert_eq!(combined_status(&auth, &manager, true, None).0, 404);
+        let (code, json) = combined_status(&auth, &manager, true, Some(&facade));
+        assert_eq!(code, 200);
+        assert!(json.contains("\"eligible_workers\":null"));
+        assert!(json.contains("\"reconciled_eligibility\":false"));
+        assert!(json.contains("\"configured_listeners\":null"));
+        assert!(json.contains("\"cpu_scope\":"));
+        assert!(json.contains("\"memory_scope\":"));
+        assert!(!json.contains(manager.token()));
+        assert!(!json.contains("cert=one"));
+        assert!(!json.contains("one.example"));
+        let threads: Vec<_> = (0..4)
+            .map(|_| {
+                let manager = Arc::clone(&manager);
+                let facade = facade.clone();
+                let auth = auth.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..50 {
+                        assert_eq!(combined_status(&auth, &manager, true, Some(&facade)).0, 200);
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        assert!(route("GET", "/api/status", &auth, "", &manager)
+            .1
+            .contains("application/json"));
+    }
+
+    #[test]
+    fn combined_status_http_has_json_and_no_store() {
+        let manager = manager();
+        let facade = crate::combined::CombinedManagementFacade::test_facade(Arc::clone(&manager));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let token = manager.token().to_string();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            handle_with_facade(stream, manager, true, Some(&facade)).unwrap();
+        });
+        let mut client = TcpStream::connect(address).unwrap();
+        write!(
+            client,
+            "GET /api/v2/status HTTP/1.1\r\nAuthorization: Bearer {token}\r\n\r\n"
+        )
+        .unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        server.join().unwrap();
+        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(response.contains("Content-Type: application/json\r\n"));
+        assert!(response.contains("Cache-Control: no-store\r\n"));
+        assert!(response.contains("\"mode\":\"combined\""));
+    }
+
+    #[test]
+    fn combined_json_distinguishes_empty_pool_and_escapes_control_characters() {
+        let manager = manager();
+        let facade = crate::combined::CombinedManagementFacade::test_facade(manager);
+        let mut snapshot = facade.snapshot();
+        snapshot.gateway.eligible_workers = Some(Vec::new());
+        snapshot.gateway.reconciliation = crate::combined::ReconciliationState::Succeeded;
+        let json = combined_snapshot_json(&snapshot);
+        assert!(json.contains("\"eligible_workers\":[]"));
+        assert!(json.contains("\"reconciliation\":\"succeeded\""));
+        assert_eq!(
+            json_string("a\n\"\\\u{0001}"),
+            "\"a\\u000a\\\"\\\\\\u0001\""
+        );
+    }
 
     fn manager() -> Arc<Manager> {
         let root = std::env::temp_dir().join(format!(

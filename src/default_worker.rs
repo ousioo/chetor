@@ -336,6 +336,43 @@ pub struct Measurement {
 pub struct WorkerRanking {
     pub history: VecDeque<Measurement>,
 }
+
+/// Each field is copied independently; snapshots do not imply an atomic cross-lock view.
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DefaultWorkerSnapshot {
+    pub id: &'static str,
+    pub transport: ConnectionMode,
+    /// Current persisted configuration is not owned by this manager.
+    pub configured_enabled: Option<bool>,
+    pub effective_enabled: bool,
+    pub state: &'static str,
+    /// A handle is not proof of process liveness.
+    pub process_handle_present: bool,
+    pub bootstrap_percent: u8,
+    pub status_updated_at: u64,
+    pub connectivity: ConnectivityState,
+    pub latency_ms: Option<u64>,
+    pub last_success: Option<u64>,
+    pub consecutive_failures: u32,
+    pub ranking_score: Option<u32>,
+    pub measurements: Vec<Measurement>,
+    pub adapter_ready: bool,
+    pub restart_count: u64,
+    pub last_restart_age_seconds: Option<u64>,
+    pub restart_reason: Option<&'static str>,
+    pub restart_pending: bool,
+    pub restart_failures: u32,
+}
+
+fn safe_restart_reason(reason: Option<&str>) -> Option<&'static str> {
+    match reason {
+        Some("unexpected process exit") => Some("unexpected process exit"),
+        Some("bootstrap failure") => Some("bootstrap failure"),
+        Some(_) => Some("other"),
+        None => None,
+    }
+}
 impl WorkerRanking {
     pub fn score(&self) -> Option<u32> {
         if self.history.is_empty() {
@@ -725,6 +762,66 @@ fn validate_xray_bounded(
 
 #[allow(dead_code)]
 impl DefaultWorkerManager {
+    #[allow(dead_code)]
+    pub(crate) fn worker_snapshots(&self) -> Vec<DefaultWorkerSnapshot> {
+        let health = self.health.lock().unwrap().clone();
+        let connectivity = self.connectivity.lock().unwrap().clone();
+        let rankings = self.rankings.lock().unwrap().clone();
+        let restarts = self.restarts.lock().unwrap().clone();
+        let handles: Vec<bool> = self
+            .children
+            .lock()
+            .unwrap()
+            .iter()
+            .map(Option::is_some)
+            .collect();
+        let adapters: Vec<bool> = self
+            .adapters
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|a| a.as_ref().is_some_and(|a| a.is_running()))
+            .collect();
+        self.workers
+            .iter()
+            .enumerate()
+            .map(|(i, worker)| {
+                let state = match &health[i].state {
+                    WorkerState::Disabled => "disabled",
+                    WorkerState::Unavailable(_) => "unavailable",
+                    WorkerState::Stopped => "stopped",
+                    WorkerState::Starting => "starting",
+                    WorkerState::Bootstrapping => "bootstrapping",
+                    WorkerState::Bootstrapped => "bootstrapped",
+                    WorkerState::Failed(_) => "failed",
+                };
+                DefaultWorkerSnapshot {
+                    id: worker.id,
+                    transport: worker.mode,
+                    configured_enabled: None,
+                    effective_enabled: self.enabled[i],
+                    state,
+                    process_handle_present: handles[i],
+                    bootstrap_percent: health[i].bootstrap,
+                    status_updated_at: health[i].last_update,
+                    connectivity: connectivity[i].state.clone(),
+                    latency_ms: connectivity[i].latency_ms,
+                    last_success: connectivity[i].last_success,
+                    consecutive_failures: connectivity[i].consecutive_failures,
+                    ranking_score: rankings[i].score(),
+                    measurements: rankings[i].history.iter().copied().collect(),
+                    adapter_ready: adapters[i],
+                    restart_count: restarts[i].count,
+                    last_restart_age_seconds: restarts[i]
+                        .last_restart
+                        .map(|at| at.elapsed().as_secs()),
+                    restart_reason: safe_restart_reason(restarts[i].reason.as_deref()),
+                    restart_pending: restarts[i].pending_reason.is_some(),
+                    restart_failures: restarts[i].failures,
+                }
+            })
+            .collect()
+    }
     pub fn new(root: impl Into<PathBuf>, settings: &Settings) -> Self {
         Self::with_executable(root, settings, "tor")
     }
@@ -1743,6 +1840,53 @@ impl Drop for DefaultWorkerManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_snapshots_are_bounded_sanitized_and_read_only() {
+        let settings = Settings {
+            default_worker_direct_enabled: false,
+            ..Settings::default()
+        };
+        let root =
+            std::env::temp_dir().join(format!("chetor-snapshot-default-{}", std::process::id()));
+        let manager = Arc::new(DefaultWorkerManager::new(&root, &settings));
+        {
+            let mut rankings = manager.rankings.lock().unwrap();
+            for _ in 0..100 {
+                rankings[1].record(Measurement {
+                    success: true,
+                    latency_ms: Some(3500),
+                });
+            }
+        }
+        manager.health.lock().unwrap()[2].state = WorkerState::Failed("secret bridge text".into());
+        manager.restarts.lock().unwrap()[2].reason = Some("secret credential".into());
+        let snapshot = manager.worker_snapshots();
+        assert_eq!(snapshot.len(), 5);
+        assert_eq!(snapshot[0].state, "disabled");
+        assert_eq!(snapshot[3].state, "unavailable");
+        assert_eq!(snapshot[1].measurements.len(), RANKING_HISTORY_LIMIT);
+        assert_eq!(snapshot[0].latency_ms, None);
+        assert_eq!(snapshot[2].restart_reason, Some("other"));
+        assert!(!format!("{snapshot:?}").contains("secret"));
+        assert!(snapshot
+            .iter()
+            .all(|w| !w.process_handle_present && !w.adapter_ready));
+        let threads: Vec<_> = (0..4)
+            .map(|_| {
+                let manager = Arc::clone(&manager);
+                std::thread::spawn(move || {
+                    for _ in 0..100 {
+                        assert_eq!(manager.worker_snapshots().len(), 5);
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        assert!(!root.exists());
+    }
 
     #[test]
     fn five_default_workers_are_stable_enabled_and_collision_free() {

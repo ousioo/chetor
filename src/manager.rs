@@ -28,6 +28,23 @@ pub struct ImportCounts {
     pub rejected: usize,
     pub invalid: usize,
 }
+
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct CustomWorkerSnapshot {
+    pub id: usize,
+    pub role: &'static str,
+    pub bridge_id: Option<String>,
+    pub process_handle_present: bool,
+    pub bootstrap_percent: u8,
+    pub connectivity: &'static str,
+    pub latency_ms: Option<u64>,
+    pub consecutive_failures: u32,
+    pub reliability: &'static str,
+    pub adapter_ready: Option<bool>,
+    /// Testers are never eligible; serving eligibility belongs to the gateway snapshot.
+    pub serving_eligibility: Option<bool>,
+}
 struct Inner {
     bridges: Vec<Bridge>,
     scores: HashMap<String, Score>,
@@ -71,6 +88,73 @@ pub struct Manager {
     pending_rotations: Mutex<BTreeMap<usize, &'static str>>,
 }
 impl Manager {
+    pub(crate) fn configured_default_power(&self) -> [bool; 5] {
+        let state = self.inner.lock().unwrap();
+        let settings = &state.settings;
+        [
+            settings.default_worker_direct_enabled,
+            settings.default_worker_obfs4_enabled,
+            settings.default_worker_snowflake_enabled,
+            settings.default_worker_snowflake_amp_enabled,
+            settings.default_worker_meek_enabled,
+        ]
+    }
+    #[allow(dead_code)]
+    pub(crate) fn worker_snapshots(&self) -> Vec<CustomWorkerSnapshot> {
+        let workers = self.inner.lock().unwrap().workers.clone();
+        let (handles, adapters) = self.supervisor.snapshot_handles();
+        workers
+            .iter()
+            .enumerate()
+            .map(|(i, worker)| {
+                let reliability = match worker.reliability_state.as_str() {
+                    "healthy" => "healthy",
+                    "acceptable" => "acceptable",
+                    "slow" => "slow",
+                    "disconnected" => "disconnected",
+                    "bootstrapping" => "bootstrapping",
+                    "bootstrap-failed" => "bootstrap-failed",
+                    "idle" => "idle",
+                    "rotating" => "rotating",
+                    "stopped" => "stopped",
+                    _ => "unknown",
+                };
+                let connectivity = match reliability {
+                    "healthy" | "acceptable" | "slow" => "connected",
+                    "disconnected" => "disconnected",
+                    _ => "unknown",
+                };
+                CustomWorkerSnapshot {
+                    id: worker.id,
+                    role: if worker.is_tester {
+                        "tester"
+                    } else {
+                        "serving"
+                    },
+                    bridge_id: worker
+                        .bridge_id
+                        .as_deref()
+                        .filter(|id| {
+                            id.split_once(':').is_some_and(|(transport, hash)| {
+                                matches!(transport, "obfs4" | "webtunnel")
+                                    && hash.len() == 16
+                                    && hash.bytes().all(|b| b.is_ascii_hexdigit())
+                            })
+                        })
+                        .map(str::to_owned),
+                    process_handle_present: handles.get(i).copied().unwrap_or(false),
+                    bootstrap_percent: worker.bootstrap,
+                    connectivity,
+                    latency_ms: worker.latency_ms,
+                    consecutive_failures: worker.connection_failures,
+                    reliability,
+                    adapter_ready: (!worker.is_tester)
+                        .then(|| adapters.get(i).copied().unwrap_or(false)),
+                    serving_eligibility: if worker.is_tester { Some(false) } else { None },
+                }
+            })
+            .collect()
+    }
     pub fn load(root: PathBuf) -> io::Result<Self> {
         Self::load_with_xray(root, true)
     }
@@ -2189,6 +2273,49 @@ mod tests {
         for tick in 1..=network_health::RECOVERY_THRESHOLD {
             tracker.observe(success, tick as u64);
         }
+    }
+
+    #[test]
+    fn custom_snapshots_are_sanitized_read_only_and_concurrent() {
+        let root =
+            std::env::temp_dir().join(format!("chetor-snapshot-custom-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let manager = Arc::new(Manager::load(root.clone()).unwrap());
+        {
+            let mut state = manager.inner.lock().unwrap();
+            state.workers[0].bridge_id = Some("obfs4:0123456789abcdef".into());
+            state.workers[1].bridge_id = Some("secret bridge line".into());
+            state.workers[1].reliability_state = "secret error".into();
+        }
+        let snapshot = manager.worker_snapshots();
+        assert_eq!(snapshot.len(), 6);
+        assert_eq!(snapshot[0].role, "serving");
+        assert_eq!(
+            snapshot[0].bridge_id.as_deref(),
+            Some("obfs4:0123456789abcdef")
+        );
+        assert_eq!(snapshot[1].bridge_id, None);
+        assert_eq!(snapshot[2].bridge_id, None);
+        assert_eq!(snapshot[2].latency_ms, None);
+        assert_eq!(snapshot[4].role, "tester");
+        assert_eq!(snapshot[4].serving_eligibility, Some(false));
+        assert_eq!(snapshot[4].adapter_ready, None);
+        assert!(!format!("{snapshot:?}").contains("secret"));
+        assert!(snapshot.iter().all(|worker| !worker.process_handle_present));
+        let threads: Vec<_> = (0..4)
+            .map(|_| {
+                let manager = Arc::clone(&manager);
+                std::thread::spawn(move || {
+                    for _ in 0..100 {
+                        assert_eq!(manager.worker_snapshots().len(), 6);
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
