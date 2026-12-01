@@ -471,6 +471,16 @@ impl SharedXrayService {
                 let changed = thread_status.publish(&controller, state);
                 drop(controller);
                 if changed {
+                    notifier.diagnostics.record(
+                        "gateway",
+                        None,
+                        "reconciliation",
+                        if result.is_ok() {
+                            "succeeded"
+                        } else {
+                            "failed"
+                        },
+                    );
                     let _ = notifier.notify();
                 }
                 match result {

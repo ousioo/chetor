@@ -194,6 +194,10 @@ fn handle_with_facade(
         };
         return stream_combined_events(stream, &m, facade);
     }
+    if method == "GET" && path == "/api/v2/diagnostics" {
+        let (status, body) = combined_diagnostics(head, &m, authentication_required, facade);
+        return respond(&mut stream, status, "application/json", &body);
+    }
     if path == "/api/v2/settings" && (method == "GET" || method == "POST") {
         let (status, body) =
             combined_settings(method, head, body, &m, authentication_required, facade);
@@ -308,6 +312,39 @@ fn stream_combined_events_inner(
             }
         }
     }
+}
+
+fn combined_diagnostics(
+    head: &str,
+    manager: &Manager,
+    auth: bool,
+    facade: Option<&crate::combined::CombinedManagementFacade>,
+) -> (u16, String) {
+    if !stream_authorized(head, manager, auth) {
+        return (401, "{\"error\":\"unauthorized\"}".into());
+    }
+    let Some(facade) = facade else {
+        return (
+            404,
+            "{\"error\":\"combined diagnostics unavailable\"}".into(),
+        );
+    };
+    let events = facade.notifier.diagnostics.snapshot();
+    let events = events
+        .iter()
+        .map(|event| {
+            format!(
+                "{{\"timestamp\":{},\"source\":{},\"worker\":{},\"category\":{},\"detail\":{}}}",
+                optional(event.timestamp),
+                json_string(event.source),
+                optional_string(event.worker.as_deref()),
+                json_string(event.category),
+                json_string(event.detail)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    (200, format!("{{\"events\":[{events}]}}"))
 }
 
 fn combined_settings(
@@ -1762,6 +1799,33 @@ mod tests {
         server.join().unwrap();
         assert!(response.starts_with("HTTP/1.1 401"));
         assert_eq!(count.load(std::sync::atomic::Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn combined_diagnostics_authentication_and_redaction() {
+        let manager = manager();
+        let facade = crate::combined::CombinedManagementFacade::test_facade(Arc::clone(&manager));
+        let head = format!(
+            "GET / HTTP/1.1\r\nAuthorization: Bearer {}\r\n",
+            manager.token()
+        );
+        facade.notifier.diagnostics.record(
+            "dns_adapter",
+            Some("private.bridge.example".into()),
+            "failure",
+            "dns_timeout",
+        );
+        assert_eq!(
+            combined_diagnostics("", &manager, true, Some(&facade)).0,
+            401
+        );
+        assert_eq!(combined_diagnostics(&head, &manager, true, None).0, 404);
+        let (status, body) = combined_diagnostics(&head, &manager, true, Some(&facade));
+        assert_eq!(status, 200);
+        assert!(body.contains("dns_timeout"));
+        assert!(body.contains("\"worker\":null"));
+        assert!(!body.contains("private.bridge.example"));
+        assert!(!body.contains(manager.token()));
     }
 
     #[test]

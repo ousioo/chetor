@@ -1,5 +1,5 @@
 //! Shared change notification without retaining an event queue.
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,6 +21,7 @@ struct State {
 pub(crate) struct RevisionNotifier {
     state: Mutex<State>,
     changed: Condvar,
+    pub(crate) diagnostics: Arc<crate::diagnostics::Diagnostics>,
 }
 
 #[allow(dead_code)]

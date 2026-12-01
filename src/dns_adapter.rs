@@ -7,7 +7,7 @@ use std::net::{
     IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket,
 };
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -33,6 +33,7 @@ pub(crate) fn active_daemon_connections_for_test() -> usize {
 pub struct AdapterConfig {
     /// Stable internal worker ID; never a destination or secret.
     pub worker_id: String,
+    pub(crate) diagnostics: Arc<Mutex<Option<Arc<crate::diagnostics::Diagnostics>>>>,
     /// Must be an IPv4 or IPv6 loopback address.
     pub bind: SocketAddr,
     /// This worker's loopback-only Tor DNSPort.
@@ -107,6 +108,14 @@ fn record_failure(
     } else {
         "unknown"
     };
+    if let Some(history) = config.diagnostics.lock().unwrap().as_ref() {
+        history.record(
+            "dns_adapter",
+            Some(safe_id.to_string()),
+            "failure",
+            category.as_str(),
+        );
+    }
     eprintln!(
         "dns-adapter failure worker={safe_id} stage={stage} category={} elapsed_ms={}",
         category.as_str(),
@@ -1455,6 +1464,7 @@ mod tests {
     fn config(bind: SocketAddr, dns: SocketAddr, socks: SocketAddr) -> AdapterConfig {
         AdapterConfig {
             worker_id: "fixture-worker".into(),
+            diagnostics: Arc::new(Mutex::new(None)),
             bind,
             tor_dns: dns,
             tor_socks: socks,
@@ -1464,6 +1474,25 @@ mod tests {
             connect_timeout: Duration::from_millis(200),
             handshake_timeout: Duration::from_millis(500),
         }
+    }
+
+    #[test]
+    fn diagnostics_record_typed_failure_without_error_details() {
+        let address = "127.0.0.1:12345".parse().unwrap();
+        let mut fixture = config(address, address, address);
+        fixture.worker_id = "direct".into();
+        let history = Arc::new(crate::diagnostics::Diagnostics::default());
+        *fixture.diagnostics.lock().unwrap() = Some(Arc::clone(&history));
+        record_failure(
+            &fixture,
+            "dns",
+            AdapterFailureCategory::DnsTimeout,
+            Duration::from_secs(2),
+        );
+        let events = history.snapshot();
+        assert_eq!(events[0].detail, "dns_timeout");
+        assert_eq!(events[0].worker.as_deref(), Some("direct"));
+        assert!(!format!("{:?}", events).contains("12345"));
     }
 
     fn response(query: &[u8], answer: IpAddr) -> Vec<u8> {

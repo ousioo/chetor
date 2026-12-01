@@ -195,6 +195,34 @@ impl Manager {
                 {
                     None
                 } else {
+                    if observer.last_network_health.state != network_health.state {
+                        observer.notifier.diagnostics.record(
+                            "network_health",
+                            None,
+                            "transition",
+                            network_health_name(network_health.state),
+                        );
+                    }
+                    for (before, after) in observer.last.iter().zip(&snapshots) {
+                        if before.connectivity == "disconnected"
+                            && after.connectivity == "connected"
+                        {
+                            observer.notifier.diagnostics.record(
+                                "custom_worker",
+                                Some(format!("custom-{}", after.id)),
+                                "recovery",
+                                "connected",
+                            );
+                        }
+                        if before.connectivity != after.connectivity {
+                            observer.notifier.diagnostics.record(
+                                "custom_worker",
+                                Some(format!("custom-{}", after.id)),
+                                "connectivity",
+                                after.connectivity,
+                            );
+                        }
+                    }
                     observer.last = snapshots;
                     observer.last_scores = scores;
                     observer.last_network_health = network_health;
@@ -2437,6 +2465,11 @@ mod tests {
             manager.network_health_snapshot().state,
             NetworkHealthState::Available
         );
+        assert!(notifier
+            .diagnostics
+            .snapshot()
+            .iter()
+            .any(|event| event.source == "network_health" && event.detail == "available"));
         let before = notifier.revision();
         manager
             .inner

@@ -434,6 +434,7 @@ pub struct DefaultWorkerManager {
     rankings: Mutex<Vec<WorkerRanking>>,
     ranking_path: PathBuf,
     stopping: AtomicBool,
+    diagnostics: Arc<Mutex<Option<Arc<crate::diagnostics::Diagnostics>>>>,
     revision_observer: Mutex<Option<DefaultRevisionObserver>>,
 }
 
@@ -837,6 +838,7 @@ impl DefaultWorkerManager {
         &self,
         notifier: Arc<crate::revision::RevisionNotifier>,
     ) {
+        *self.diagnostics.lock().unwrap() = Some(Arc::clone(&notifier.diagnostics));
         let last = self.observable_snapshots();
         *self.revision_observer.lock().unwrap() = Some(DefaultRevisionObserver { notifier, last });
     }
@@ -862,6 +864,36 @@ impl DefaultWorkerManager {
                 if observer.last == snapshots {
                     None
                 } else {
+                    for (before, after) in observer.last.iter().zip(&snapshots) {
+                        if before.state != after.state {
+                            observer.notifier.diagnostics.record(
+                                "default_worker",
+                                Some(after.id.into()),
+                                "lifecycle",
+                                after.state,
+                            );
+                        }
+                        if before.adapter_ready != after.adapter_ready {
+                            observer.notifier.diagnostics.record(
+                                "default_worker",
+                                Some(after.id.into()),
+                                "adapter",
+                                if after.adapter_ready {
+                                    "ready"
+                                } else {
+                                    "unavailable"
+                                },
+                            );
+                        }
+                        if before.restart_count != after.restart_count {
+                            observer.notifier.diagnostics.record(
+                                "default_worker",
+                                Some(after.id.into()),
+                                "recovery",
+                                "restart_attempted",
+                            );
+                        }
+                    }
                     observer.last = snapshots;
                     Some(Arc::clone(&observer.notifier))
                 }
@@ -1076,6 +1108,7 @@ impl DefaultWorkerManager {
             rankings: Mutex::new(rankings),
             ranking_path,
             stopping: AtomicBool::new(false),
+            diagnostics: Arc::new(Mutex::new(None)),
             revision_observer: Mutex::new(None),
         }
     }
@@ -1415,6 +1448,7 @@ impl DefaultWorkerManager {
         let worker = &self.workers[i];
         let config = crate::dns_adapter::AdapterConfig {
             worker_id: self.workers[i].mode.id().to_string(),
+            diagnostics: Arc::clone(&self.diagnostics),
             bind: (
                 [127, 0, 0, 1],
                 crate::serving::DEFAULT_ADAPTER_PORT_BASE + i as u16,
@@ -1561,7 +1595,9 @@ impl DefaultWorkerManager {
 
     fn apply_network_health_snapshot(&self, observed: NetworkHealthTracker) {
         let mut current = self.network_health.lock().unwrap();
-        let changed = current.state != observed.state
+        let transition = current.state != observed.state;
+        let state = observed.state;
+        let changed = transition
             || current.last_round != observed.last_round
             || current.consecutive_failures != observed.consecutive_failures
             || current.consecutive_successes != observed.consecutive_successes
@@ -1576,6 +1612,18 @@ impl DefaultWorkerManager {
                 .as_ref()
                 .map(|observer| Arc::clone(&observer.notifier));
             if let Some(notifier) = notifier {
+                if transition {
+                    let detail = match state {
+                        NetworkHealthState::Available => "available",
+                        NetworkHealthState::Degraded => "degraded",
+                        NetworkHealthState::Unavailable => "unavailable",
+                        NetworkHealthState::Unknown => "unknown",
+                        NetworkHealthState::Recovering => "recovering",
+                    };
+                    notifier
+                        .diagnostics
+                        .record("network_health", None, "transition", detail);
+                }
                 let _ = notifier.notify();
             }
         }
@@ -2050,6 +2098,11 @@ mod tests {
         assert_eq!(notifier.revision(), 0);
         manager.set_health(0, WorkerState::Bootstrapping, 42, None);
         manager.notify_observable_changes();
+        assert!(notifier
+            .diagnostics
+            .snapshot()
+            .iter()
+            .any(|event| event.category == "lifecycle" && event.detail == "bootstrapping"));
         let first = notifier.revision();
         assert!(first > 0);
         manager.set_health(0, WorkerState::Bootstrapping, 42, None);

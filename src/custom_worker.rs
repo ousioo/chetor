@@ -20,6 +20,7 @@ pub struct CustomWorkerSupervisor {
     slots: usize,
     adapter_timeouts: crate::dns_adapter::AdapterTimeouts,
     stopping: AtomicBool,
+    diagnostics: Arc<Mutex<Option<Arc<crate::diagnostics::Diagnostics>>>>,
     revision_observer: Mutex<Option<SupervisorRevisionObserver>>,
 }
 
@@ -50,6 +51,7 @@ impl CustomWorkerSupervisor {
         &self,
         notifier: Arc<crate::revision::RevisionNotifier>,
     ) {
+        *self.diagnostics.lock().unwrap() = Some(Arc::clone(&notifier.diagnostics));
         let last = self.snapshot_handles();
         *self.revision_observer.lock().unwrap() =
             Some(SupervisorRevisionObserver { notifier, last });
@@ -66,6 +68,32 @@ impl CustomWorkerSupervisor {
                 if observer.last == current {
                     None
                 } else {
+                    for (i, (&before, &after)) in observer.last.0.iter().zip(&current.0).enumerate()
+                    {
+                        if before != after {
+                            observer.notifier.diagnostics.record(
+                                "custom_worker",
+                                Some(format!("custom-{}", i + 1)),
+                                "lifecycle",
+                                if after {
+                                    "handle_present"
+                                } else {
+                                    "handle_absent"
+                                },
+                            );
+                        }
+                    }
+                    for (i, (&before, &after)) in observer.last.1.iter().zip(&current.1).enumerate()
+                    {
+                        if before != after {
+                            observer.notifier.diagnostics.record(
+                                "custom_worker",
+                                Some(format!("custom-{}", i + 1)),
+                                "adapter",
+                                if after { "ready" } else { "unavailable" },
+                            );
+                        }
+                    }
                     observer.last = current;
                     Some(Arc::clone(&observer.notifier))
                 }
@@ -125,6 +153,7 @@ impl CustomWorkerSupervisor {
             slots,
             adapter_timeouts,
             stopping: AtomicBool::new(false),
+            diagnostics: Arc::new(Mutex::new(None)),
             revision_observer: Mutex::new(None),
         }
     }
@@ -346,6 +375,7 @@ impl CustomWorkerSupervisor {
         adapters[index].take();
         let config = crate::dns_adapter::AdapterConfig {
             worker_id: format!("custom-{worker}", worker = index + 1),
+            diagnostics: Arc::clone(&self.diagnostics),
             bind: ([127, 0, 0, 1], adapter_port).into(),
             tor_dns: ([127, 0, 0, 1], dns_port).into(),
             tor_socks: ([127, 0, 0, 1], socks_port).into(),

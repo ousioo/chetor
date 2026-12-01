@@ -4,6 +4,7 @@ mod combined;
 mod config;
 mod custom_worker;
 mod default_worker;
+mod diagnostics;
 mod dns_adapter;
 mod manager;
 mod metrics;
