@@ -1,20 +1,32 @@
-FROM docker.io/library/debian:13-slim
+FROM docker.io/library/rust:1-trixie AS tor-bundle
+WORKDIR /downloads
+RUN command -v curl && command -v tar && command -v sha256sum
+RUN curl --fail --location --retry 2 -o tor-expert.tar.gz https://archive.torproject.org/tor-package-archive/torbrowser/16.0/tor-expert-bundle-linux-x86_64-16.0.tar.gz \
+    && echo 'cc950ebe9acb80188325c3a2cd8817def7dd7237d6fdcd861bb87b234a0cb2fd  tor-expert.tar.gz' | sha256sum -c - \
+    && tar -xzf tor-expert.tar.gz \
+    && test -x /downloads/tor/tor/tor \
+    && LD_LIBRARY_PATH=/downloads/tor/tor /downloads/tor/tor/tor --version | grep -F 'Tor 0.4.9.15'
 
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends tor ca-certificates curl musl \
-    && rm -rf /var/lib/apt/lists/*
+FROM docker.io/library/debian:trixie-slim AS runtime
 
 COPY chetor /usr/local/bin/chetor
 COPY lyrebird /usr/bin/lyrebird
 COPY xray /usr/local/bin/xray
+COPY --from=tor-bundle /downloads/tor /opt/tor
+COPY --from=tor-bundle /downloads/tor/tor/tor /usr/bin/tor
+COPY --from=tor-bundle /downloads/docs /usr/share/doc/tor-expert-bundle
+COPY --from=tor-bundle /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 
-RUN chmod 755 /usr/local/bin/chetor /usr/bin/lyrebird /usr/local/bin/xray \
+RUN chmod 755 /usr/local/bin/chetor /usr/bin/tor /usr/bin/lyrebird /usr/local/bin/xray \
+    && LD_LIBRARY_PATH=/opt/tor/tor ldd /usr/bin/tor /usr/bin/lyrebird /usr/local/bin/xray /usr/local/bin/chetor 2>&1 | tee /tmp/runtime-libraries \
+    && ! grep -F 'not found' /tmp/runtime-libraries \
     && mkdir -p /workspace/config /workspace/data/default-workers \
     && chown -R 1000:1000 /workspace
 
 WORKDIR /workspace
 USER 1000:1000
 ENV CHETOR_HOME=/workspace
+ENV LD_LIBRARY_PATH=/opt/tor/tor
 EXPOSE 21443 21446
 ENTRYPOINT ["/usr/local/bin/chetor"]
 CMD ["serve-default-workers"]
