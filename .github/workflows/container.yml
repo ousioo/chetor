@@ -26,6 +26,8 @@ jobs:
 
       - name: Resolve current stable upstream dependencies
         id: deps
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: python3 scripts/resolve-upstream-dependencies.py "$RUNNER_TEMP/chetor-dependencies"
 
       - name: Verify Tor Expert Bundle signature

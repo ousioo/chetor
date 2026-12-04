@@ -2,6 +2,7 @@
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 import sys
+from unittest.mock import patch
 
 sys.dont_write_bytecode = True
 root = Path(__file__).resolve().parents[1]
@@ -30,4 +31,23 @@ except RuntimeError:
     pass
 else:
     raise AssertionError("ambiguous Xray checksum entries were accepted")
+
+class Response:
+    def __enter__(self):
+        return self
+    def __exit__(self, *args):
+        return False
+    def read(self):
+        return b"{}"
+
+requests = []
+def open_fixture(request, timeout):
+    requests.append(request)
+    return Response()
+
+with patch.dict("os.environ", {"GITHUB_TOKEN": "fixture-token"}), patch.object(resolver, "urlopen", open_fixture):
+    resolver.get("https://api.github.com/repos/XTLS/Xray-core/releases/latest")
+    resolver.get("https://dist.torproject.org/tor/")
+assert requests[0].get_header("Authorization") == "Bearer fixture-token"
+assert requests[1].get_header("Authorization") is None
 print("upstream checksum parser fixture checks passed")

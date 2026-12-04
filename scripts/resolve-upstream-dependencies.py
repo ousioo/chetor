@@ -36,7 +36,11 @@ class Links(HTMLParser):
 
 
 def get(url: str, accept: str = "*/*") -> bytes:
-    request = Request(url, headers={"User-Agent": "CHETOR dependency resolver", "Accept": accept})
+    headers = {"User-Agent": "CHETOR dependency resolver", "Accept": accept}
+    token = os.environ.get("GITHUB_TOKEN", "")
+    if url.startswith("https://api.github.com/") and token:
+        headers["Authorization"] = f"Bearer {token}"
+    request = Request(url, headers=headers)
     with urlopen(request, timeout=60) as response:
         return response.read()
 
