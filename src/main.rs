@@ -4,6 +4,7 @@ mod combined;
 mod config;
 mod custom_worker;
 mod default_worker;
+mod destination_compatibility;
 mod diagnostics;
 mod dns_adapter;
 mod manager;
@@ -13,6 +14,8 @@ mod network_identity;
 mod revision;
 mod scoring;
 mod serving;
+mod vless;
+mod web_auth;
 mod worker;
 mod xray;
 
@@ -42,6 +45,31 @@ fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let root = PathBuf::from(env::var("CHETOR_HOME").unwrap_or_else(|_| ".".into()));
     match args.first().map(String::as_str) {
+        Some("set-web-credentials") => {
+            use std::io::{BufRead, Read};
+            let Some(username) = args.get(1) else {
+                eprintln!("usage: chetor set-web-credentials USERNAME (password on stdin)");
+                std::process::exit(2)
+            };
+            let mut password = String::new();
+            if std::io::stdin()
+                .lock()
+                .take(1026)
+                .read_line(&mut password)
+                .is_err()
+            {
+                eprintln!("password input failed");
+                std::process::exit(1);
+            }
+            while password.ends_with(['\n', '\r']) {
+                password.pop();
+            }
+            if let Err(error) = web_auth::set_credentials(&root, username, &password) {
+                eprintln!("credential setup failed: {error}");
+                std::process::exit(1);
+            }
+            println!("Web credentials updated; previous sessions will expire.");
+        }
         Some("status") | Some("workers") | Some("bridges") => cli("GET", "/api/status", "", &root),
         Some("refresh") => {
             let body = args.get(1).cloned().unwrap_or_default();

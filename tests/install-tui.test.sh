@@ -1,0 +1,140 @@
+#!/usr/bin/env bash
+set -euo pipefail
+repo=$(cd -- "$(dirname -- "$0")/.." && pwd)
+fixture=$(mktemp -d)
+trap 'rm -rf -- "$fixture"' EXIT
+mkdir -p "$fixture/home" "$fixture/context"
+touch "$fixture/context/Containerfile"
+export HOME="$fixture/home" CHETOR_ENABLE_UNVERIFIED_INSTALL=1 CHETOR_TUI_FORCE_PLAIN=1
+# shellcheck source=../install.sh
+source "$repo/install.sh"
+
+TUI_CALLS=$fixture/calls
+: > "$TUI_CALLS"
+installer_detect_runtime() { INSTALLER_DETECTED_RUNTIME=podman-rootless; INSTALLER_DETECTED_PRIVILEGE=rootless; }
+installer_test_connectivity() {
+    printf 'connect <%s> <%s>\n' "$1" "$2" >> "$TUI_CALLS"
+    if [[ ${FAIL_TUI_CONNECTIVITY:-0} == 1 ]]; then INSTALLER_CONNECTIVITY_ERROR='Connection timed out using the selected route.'; return 28; fi
+    return 0
+}
+installer_acquire() { printf 'acquire <%s> <%s> <%s> <%s> <%s>\n' "$1" "$2" "$3" "$4" "$5" >> "$TUI_CALLS"; }
+installer_install() {
+    [[ $# == 8 && $6 == 'wizard-secret-123' && $7 == now && $8 == chetor ]] || return 1
+    printf 'install <%s> <%s> <%s> <%s> <%s> <%s> <%s>\n' "$1" "$2" "$3" "$4" "$5" "$7" "$8" >> "$TUI_CALLS"
+}
+installer_install_preflight() {
+    printf 'preflight <%s> <%s> <%s> <%s>\n' "$1" "$2" "$3" "$4" >> "$TUI_CALLS"
+    if [[ ${FAIL_TUI_PREFLIGHT:-0} == 1 ]]; then INSTALLER_PREFLIGHT_ERROR='Management port 28780 is already in use.'; return 4; fi
+}
+installer_update() { printf 'update <%s> <%s> <%s>\n' "$1" "$2" "$3" >> "$TUI_CALLS"; [[ ${FAIL_TUI_UPDATE:-0} == 0 ]]; }
+installer_rollback() { printf 'rollback <%s> <%s> <%s>\n' "$1" "$2" "$3" >> "$TUI_CALLS"; }
+installer_doctor() { printf 'fixture diagnostics\n'; printf 'doctor\n' >> "$TUI_CALLS"; }
+installer_uninstall() { printf 'uninstall <%s> <%s> <%s> <%s>\n' "$1" "$2" "$3" "$4" >> "$TUI_CALLS"; }
+
+cat > "$fixture/input" <<EOF
+1
+1
+wizard-secret-123
+wizard-secret-123
+1
+yes
+2
+localhost/chetor:updated
+chetor-main
+yes
+3
+chetor-main
+$fixture/storage-existing
+yes
+4
+5
+chetor-main
+$fixture/storage-existing
+
+yes
+6
+EOF
+main --wizard < "$fixture/input" > "$fixture/output" 2>&1
+grep -q '1/3 Connectivity' "$fixture/output"
+grep -q '2/3 Administrator' "$fixture/output"
+grep -q '3/3 Review and install' "$fixture/output"
+grep -q '127.0.0.1:28780' "$fixture/output"
+grep -q '^connect <direct> <https://github.com/>$' "$TUI_CALLS"
+grep -q '^acquire <build> <podman-rootless> <direct>' "$TUI_CALLS"
+grep -q '^preflight <podman-rootless> <chetor> <.*/.local/share/chetor> <28780>$' "$TUI_CALLS"
+grep -q '^install <localhost/chetor:' "$TUI_CALLS"
+grep -q '^update <localhost/chetor:updated> <podman-rootless> <chetor-main>$' "$TUI_CALLS"
+grep -q '^rollback <podman-rootless> <chetor-main>' "$TUI_CALLS"
+grep -q '^doctor$' "$TUI_CALLS"
+grep -q '^uninstall <podman-rootless> <chetor-main>' "$TUI_CALLS"
+! grep -F 'wizard-secret-123' "$fixture/output" >/dev/null
+
+
+: > "$TUI_CALLS"
+digest=$(printf '%064d' 0)
+touch "$fixture/offline.tar"
+printf '1\n3\n%s/offline.tar\n%s\nlocalhost/chetor:offline\nwizard-secret-123\nwizard-secret-123\n1\nyes\n6\n' \
+    "$fixture" "$digest" > "$fixture/offline-input"
+main --wizard < "$fixture/offline-input" > "$fixture/offline-output" 2>&1
+grep -q '^acquire <archive> <podman-rootless> <offline>' "$TUI_CALLS"
+! grep -q '^connect ' "$TUI_CALLS"
+
+: > "$TUI_CALLS"
+export FAIL_TUI_CONNECTIVITY=1
+printf '1\n2\n\n\n1\nq\n6\n' > "$fixture/proxy-fail-input"
+main --wizard < "$fixture/proxy-fail-input" > "$fixture/proxy-fail-output" 2>&1
+unset FAIL_TUI_CONNECTIVITY
+grep -q 'Connection timed out' "$fixture/proxy-fail-output"
+grep -q 'The selected route remains required' "$fixture/proxy-fail-output"
+grep -q '^connect <http://127.0.0.1:10808>' "$TUI_CALLS"
+! grep -q '^acquire ' "$TUI_CALLS"
+! grep -q '^install ' "$TUI_CALLS"
+
+: > "$TUI_CALLS"
+export FAIL_TUI_PREFLIGHT=1
+printf '1\n1\nwizard-secret-123\nwizard-secret-123\n1\n3\n6\n' > "$fixture/preflight-fail-input"
+main --wizard < "$fixture/preflight-fail-input" > "$fixture/preflight-fail-output" 2>&1
+unset FAIL_TUI_PREFLIGHT
+grep -q 'Management port 28780 is already in use' "$fixture/preflight-fail-output"
+grep -q '^preflight <podman-rootless> <chetor>' "$TUI_CALLS"
+! grep -q '^acquire ' "$TUI_CALLS"
+! grep -q '^install ' "$TUI_CALLS"
+
+: > "$TUI_CALLS"
+printf '1\n2\nftp://bad\n10808\n1\nb\n6\n' > "$fixture/proxy-invalid-input"
+main --wizard < "$fixture/proxy-invalid-input" > "$fixture/proxy-invalid-output" 2>&1
+grep -q 'Enter a valid address and port' "$fixture/proxy-invalid-output"
+! grep -q '^connect ' "$TUI_CALLS"
+
+: > "$TUI_CALLS"
+printf '1\n1\nwizard-secret-123\nwizard-secret-123\n1\n3\n6\n' > "$fixture/gated-input"
+if CHETOR_ENABLE_UNVERIFIED_INSTALL=0 main --wizard < "$fixture/gated-input" > "$fixture/gated-output" 2>&1; then :; else [[ $? == 4 ]]; fi
+grep -q 'Installation unavailable' "$fixture/gated-output"
+! grep -q '^acquire ' "$TUI_CALLS"
+! grep -q '^install ' "$TUI_CALLS"
+
+printf '1\nb\n6\n' | main --wizard > "$fixture/back-output" 2>&1
+printf 'q\n' | main --wizard >/dev/null 2>&1
+
+TUI_INTERACTIVE=no
+expected_logo=('  ██████████  ' '████          ' '██    ██████  ' '██  ██  ██    ' '██    ██████  ' '████          ' '  ██████████  ')
+for row in 0 1 2 3 4 5 6; do
+    tui_logo_row "$row"
+    [[ $TUI_LOGO_ROW == "${expected_logo[row]}" ]]
+done
+
+printf '\033[B\n' > "$fixture/keys"
+exec 3<"$fixture/keys"
+TUI_INTERACTIVE=yes CHETOR_TUI_KEY_FD=3 COLUMNS=18 TERM=dumb
+tui_choose 'Keyboard fixture' 'First' 'Second' > "$fixture/keys-output"
+[[ $TUI_SELECTED == 1 && $TUI_CHOICE == Second ]]
+exec 3<&-
+TUI_INTERACTIVE=yes TERM=xterm tui_color 141
+[[ $TUI_COLOR_CODE == $'\033[38;5;141m' ]]
+
+installer_valid_cpus 2
+! installer_valid_cpus 0
+installer_valid_memory 128m
+! installer_valid_memory 64m
+python3 "$repo/tests/install-tui-pty.test.py"
+printf 'installer TUI fixture checks passed\n'

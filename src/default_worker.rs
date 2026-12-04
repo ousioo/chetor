@@ -338,7 +338,6 @@ pub struct WorkerRanking {
 }
 
 /// Each field is copied independently; snapshots do not imply an atomic cross-lock view.
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DefaultWorkerSnapshot {
     pub id: &'static str,
@@ -778,7 +777,6 @@ fn validate_xray_bounded(
 
 #[allow(dead_code)]
 impl DefaultWorkerManager {
-    #[allow(dead_code)]
     pub(crate) fn update_configuration(&self, body: &str) -> Result<Settings, String> {
         crate::config::update_shared(&self.root.join("config/chetor.toml"), body)
     }
@@ -903,7 +901,6 @@ impl DefaultWorkerManager {
             let _ = notifier.notify();
         }
     }
-    #[allow(dead_code)]
     pub(crate) fn worker_snapshots(&self) -> Vec<DefaultWorkerSnapshot> {
         let health = self.health.lock().unwrap().clone();
         let connectivity = self.connectivity.lock().unwrap().clone();

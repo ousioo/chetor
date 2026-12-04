@@ -1,3 +1,4 @@
+use crate::destination_compatibility::DestinationResult;
 use std::collections::VecDeque;
 
 pub const INITIAL_SCORE: u8 = 60;
@@ -10,6 +11,7 @@ pub enum MeasurementKind {
     Slow,
     ConnectionFailure,
     BootstrapFailure,
+    CircuitFailure,
     RecoveryFailed,
 }
 impl MeasurementKind {
@@ -20,6 +22,7 @@ impl MeasurementKind {
             Self::Slow => -3,
             Self::ConnectionFailure => -8,
             Self::BootstrapFailure => -12,
+            Self::CircuitFailure => -12,
             Self::RecoveryFailed => -10,
         }
     }
@@ -30,6 +33,7 @@ impl MeasurementKind {
             Self::Slow => "slow",
             Self::ConnectionFailure => "connection_failure",
             Self::BootstrapFailure => "bootstrap_failure",
+            Self::CircuitFailure => "circuit_failure",
             Self::RecoveryFailed => "recovery_failed",
         }
     }
@@ -40,6 +44,7 @@ impl MeasurementKind {
             "slow" => Self::Slow,
             "connection_failure" => Self::ConnectionFailure,
             "bootstrap_failure" => Self::BootstrapFailure,
+            "circuit_failure" => Self::CircuitFailure,
             "recovery_failed" => Self::RecoveryFailed,
             _ => return None,
         })
@@ -63,6 +68,7 @@ pub struct Score {
     pub successes: u64,
     pub connection_failures: u64,
     pub bootstrap_failures: u64,
+    pub circuit_failures: u64,
     pub completed_tests: u64,
     pub tester_tests: u64,
     pub avg_latency_ms: Option<u64>,
@@ -80,6 +86,7 @@ pub struct Score {
     pub recovery_attempts: u32,
     pub next_recovery_epoch: u64,
     pub history: VecDeque<Measurement>,
+    pub destination_compatibility: Vec<DestinationResult>,
 }
 impl Default for Score {
     fn default() -> Self {
@@ -88,6 +95,7 @@ impl Default for Score {
             successes: 0,
             connection_failures: 0,
             bootstrap_failures: 0,
+            circuit_failures: 0,
             completed_tests: 0,
             tester_tests: 0,
             avg_latency_ms: None,
@@ -105,6 +113,7 @@ impl Default for Score {
             recovery_attempts: 0,
             next_recovery_epoch: 0,
             history: VecDeque::new(),
+            destination_compatibility: Vec::new(),
         }
     }
 }
@@ -125,6 +134,9 @@ impl Score {
             match kind {
                 MeasurementKind::BootstrapFailure => {
                     self.bootstrap_failures = self.bootstrap_failures.saturating_add(1)
+                }
+                MeasurementKind::CircuitFailure => {
+                    self.circuit_failures = self.circuit_failures.saturating_add(1)
                 }
                 _ => self.connection_failures = self.connection_failures.saturating_add(1),
             }

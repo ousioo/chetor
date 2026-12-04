@@ -17,14 +17,12 @@ struct State {
 
 /// The mutex protects both the revision and shutdown flag, including the wait predicate.
 #[derive(Default)]
-#[allow(dead_code)] // Integration belongs to the next milestone.
 pub(crate) struct RevisionNotifier {
     state: Mutex<State>,
     changed: Condvar,
     pub(crate) diagnostics: Arc<crate::diagnostics::Diagnostics>,
 }
 
-#[allow(dead_code)]
 impl RevisionNotifier {
     pub(crate) fn new() -> Self {
         Self::default()

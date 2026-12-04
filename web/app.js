@@ -1,617 +1,86 @@
-'use strict';
 
-const I18N = {
-  en: {
-    overview: 'Overview', bridges: 'Bridges', logs: 'Logs', settings: 'Settings', serving: 'Serving', tester: 'Tester',
-    workerPool: 'Tor workers', bridgeInventory: 'Bridge inventory', healthyWorkers: 'Healthy serving workers', retestAll: 'Retest all bridges',
-    activeTests: 'Active tests', queuedTests: 'Queued tests', eligibleBridges: 'Eligible bridges', xray: 'Xray', resources: 'Resources',
-    cpu: 'CPU', memory: 'Memory', uptime: 'Uptime', unavailable: 'Unavailable', noStatus: 'Waiting for authenticated status.',
-    refreshStatus: 'Refresh status', refreshConnections: 'Refresh connections', refreshWorker: 'Refresh worker', rotate: 'Rotate bridge',
-    pauseTesters: 'Pause testers', resumeTesters: 'Resume testers', testCandidate: 'Test candidate', testerPool: 'Independent testers',
-    bridge: 'Bridge', transport: 'Transport', endpoint: 'Endpoint', score: 'Score', rank: 'Rank', latency: 'Latency', reliability: 'Reliability',
-    tested: 'Completed tests', lastTest: 'Last tested', result: 'Result', assigned: 'Assigned', select: 'Select', actions: 'Actions',
-    search: 'Search bridge ID or endpoint', allTransports: 'All transports', allRanks: 'All ranks', sort: 'Sort by',
-    addBridges: 'Add bridge candidates', importHint: 'Paste one or more obfs4 or WebTunnel lines. Credentials stay hidden in the interface and logs.',
-    bridgeLines: 'Bridge lines', addAndTest: 'Add bridges', testSelected: 'Test selected', removeSelected: 'Remove selected', removeCandidate: 'Remove',
-    clearSelection: 'Clear selection', selected: 'selected', rejected: 'Quarantined bridges', recoveryHint: 'Restore with the complete bridge line. Input is cleared after submission.',
-    bridgeLine: 'Complete bridge line', recover: 'Recover bridge', noBridges: 'No bridges match these filters.', noRejected: 'No quarantined bridges.',
-    recentEvents: 'Recent manager events', logInfo: 'Only recent manager events are available in current status data.',
-    missingLogs: 'Per-process logs, event severity and timestamps are not supplied by the current API.', stage: 'Stage', reasonManualRefresh: 'Manual refresh', reasonRefreshAll: 'Pool refresh', reasonRotate: 'Manual rotation', reasonQuarantine: 'Bridge quarantined', reasonReliability: 'Reliability threshold', reasonBootstrap: 'Repeated bootstrap failures', reasonConnectivity: 'Connectivity failures', reasonFailures: 'Connection failure threshold', reasonRecovery: 'Slow recovery failed',
-    severity: 'Severity', allSeverity: 'All available', unclassified: 'Unclassified', source: 'Source', allSources: 'All sources', time: 'Time',
-    timestampUnavailable: 'Timestamp unavailable', sourceManager: 'Manager', message: 'Event', export: 'Export redacted log',
-    settingsTitle: 'Application settings', settingsHint: 'Only settings supported by the current manager API are shown.',
-    healthCheck: 'Health-check interval (seconds)', failureThreshold: 'Connection failure threshold', slowLatency: 'Slow latency threshold (ms)',
-    excellentLatency: 'Excellent latency threshold (ms)', slowChecks: 'Slow checks before recovery', recoveryChecks: 'Good checks to recover',
-    bootstrapTimeout: 'Bootstrap timeout (seconds)', testerInterval: 'Tester interval (seconds)', cooldown: 'Bridge cooldown (seconds)',
-    minTests: 'Minimum tests before quarantine', quarantineScore: 'Quarantine below score', autoRemove: 'Automatically quarantine low-ranked bridges',
-    automaticRotation: 'Rotate unhealthy workers automatically', selectionStrategy: 'Xray selection strategy', save: 'Save settings',
-    saveSuccess: 'Settings saved.', invalidSettings: 'Settings invalid. Review highlighted values.', loading: 'Loading live state…',
-    live: 'Live', reconnecting: 'Reconnecting', disconnected: 'Disconnected', stale: 'Stale', logout: 'Log out', signIn: 'Sign in',
-    loginTitle: 'CHETOR sign in', loginPrompt: 'Enter the management token to view and manage this pool.', token: 'Management token',
-    invalidToken: 'Invalid management token. Try again.', sessionExpired: 'Session expired. Sign in again.', requestFailed: 'Request failed.',
-    noToken: 'Select one or more bridges first.', importCounts: 'Added {added}; duplicates {duplicate}; rejected {rejected}; invalid {invalid}.',
-    testsQueued: '{count} bridge tests queued.', connectionsQueued: 'Connection refresh queued.', refreshQueued: 'Worker refresh queued.',
-    rotateQueued: 'Bridge rotation queued.', testerUpdated: 'Tester control updated.', removed: '{count} bridge(s) removed.',
-    nothingSelected: 'No bridges selected.', failed: 'Failed', rotating: 'Rotating', recovering: 'Recovering', healthy: 'Healthy', acceptable: 'Acceptable', excellent: 'Excellent', slow: 'Slow', disconnectedStatus: 'Disconnected', bootstrapping: 'Bootstrapping', testing: 'Testing', queued: 'Queued', running: 'Running', paused: 'Paused', complete: 'Complete', statusUnavailable: 'Status unavailable', noEvents: 'No manager events in the current snapshot.',
-    bootstrap: 'Bootstrap', failures: 'Failures', recovery: 'Recovery', rotation: 'Rotations', lastCheck: 'Last check', diagnostics: 'Diagnostics',
-    transportMode: 'Transport mode', webTunnelHost: 'WebTunnel host', hiddenCredentials: 'Bridge credentials hidden',
-    exportNotice: 'Export contains redacted manager event text only. No bridge configuration or credentials.',
-    statusRefreshed: 'Status refreshed.', importPlaceholder: 'Paste bridge lines here', xraySelected: 'Observed outbound', healthyPool: 'Healthy pool',
-    setupRequired: 'Setup required', poolReady: 'Ready to initialize', setupDetail: '{count} eligible bridges available; {required} required. Tor workers and Xray remain stopped until initialized.', initializePool: 'Initialize worker pool', confirmEmptyInventory: 'Remove the final eligible bridge? This returns CHETOR to setup-required state.',
-    bridgeHistory: 'Latency history', latencyUnavailable: 'No completed latency measurements', nothingSelected: 'No bridges selected.', authenticated: 'Authenticated', skipContent: 'Skip to content', primaryNavigation: 'Primary navigation', openNavigation: 'Open navigation', liveFooter: 'Live status from CHETOR · bridge credentials are never shown.', weighted: 'weighted', selectVisible: 'Select visible bridges', connection: 'connection', testerTests: 'tester tests', bootstrapReliability: 'bootstrap', connectivityReliability: 'connectivity'
-  },
-  fa: {
-    overview: 'نمای کلی', bridges: 'پل‌ها', logs: 'گزارش‌ها', settings: 'تنظیمات', serving: 'سرویس‌دهنده', tester: 'آزمایشگر',
-    workerPool: 'کارگرهای Tor', bridgeInventory: 'موجودی پل‌ها', healthyWorkers: 'کارگر سرویس‌دهنده سالم', retestAll: 'آزمایش دوباره همه پل‌ها', activeTests: 'آزمایش فعال',
-    queuedTests: 'آزمایش در صف', eligibleBridges: 'پل واجد شرایط', xray: 'Xray', resources: 'منابع', cpu: 'پردازنده', memory: 'حافظه', uptime: 'مدت فعالیت',
-    unavailable: 'در دسترس نیست', noStatus: 'در انتظار وضعیت احراز هویت‌شده.', refreshStatus: 'به‌روزرسانی وضعیت', refreshConnections: 'نوسازی اتصال‌ها',
-    refreshWorker: 'نوسازی کارگر', rotate: 'چرخش پل', pauseTesters: 'توقف آزمایشگرها', resumeTesters: 'ادامه آزمایشگرها',
-    testCandidate: 'آزمایش نامزد', testerPool: 'آزمایشگرهای مستقل', bridge: 'پل', transport: 'انتقال', endpoint: 'نشانی', score: 'امتیاز', rank: 'رتبه',
-    latency: 'تأخیر', reliability: 'پایایی', tested: 'آزمایش تکمیل‌شده', lastTest: 'آخرین آزمایش', result: 'نتیجه', assigned: 'اختصاص‌یافته',
-    select: 'انتخاب', actions: 'عملیات', search: 'جست‌وجوی شناسه یا نشانی پل', allTransports: 'همه انتقال‌ها', allRanks: 'همه رتبه‌ها', sort: 'مرتب‌سازی',
-    addBridges: 'افزودن نامزد پل', importHint: 'یک یا چند خط obfs4 یا WebTunnel وارد کنید. اطلاعات محرمانه در رابط و گزارش‌ها پنهان می‌مانند.',
-    bridgeLines: 'خطوط پل', addAndTest: 'افزودن پل‌ها', testSelected: 'آزمایش انتخاب‌شده‌ها', removeSelected: 'حذف انتخاب‌شده‌ها', removeCandidate: 'حذف',
-    clearSelection: 'پاک‌کردن انتخاب', selected: 'انتخاب‌شده', rejected: 'پل‌های قرنطینه‌شده',
-    recoveryHint: 'بازیابی با خط کامل پل انجام می‌شود. ورودی پس از ارسال پاک می‌شود.', bridgeLine: 'خط کامل پل', recover: 'بازیابی پل',
-    noBridges: 'پلی با این فیلترها پیدا نشد.', noRejected: 'پل قرنطینه‌شده‌ای نیست.', recentEvents: 'رویدادهای اخیر مدیر',
-    logInfo: 'فقط رویدادهای اخیر مدیر در داده وضعیت فعلی موجودند.', missingLogs: 'گزارش فرایندها، شدت رویداد و زمان در API فعلی ارائه نمی‌شود.', stage: 'مرحله', reasonManualRefresh: 'نوسازی دستی', reasonRefreshAll: 'نوسازی مجموعه', reasonRotate: 'چرخش دستی', reasonQuarantine: 'قرنطینه پل', reasonReliability: 'آستانه پایایی', reasonBootstrap: 'خطاهای تکراری راه‌اندازی', reasonConnectivity: 'خطاهای اتصال', reasonFailures: 'آستانه خطای اتصال', reasonRecovery: 'بازیابی تأخیر ناموفق',
-    severity: 'شدت', allSeverity: 'همه موارد موجود', unclassified: 'دسته‌بندی‌نشده', source: 'منبع', allSources: 'همه منابع', time: 'زمان',
-    timestampUnavailable: 'زمان در دسترس نیست', sourceManager: 'مدیر', message: 'رویداد', export: 'خروجی پالایش‌شده',
-    settingsTitle: 'تنظیمات برنامه', settingsHint: 'فقط تنظیمات پشتیبانی‌شده توسط API فعلی مدیر نمایش داده می‌شوند.',
-    healthCheck: 'فاصله بررسی سلامت (ثانیه)', failureThreshold: 'آستانه خطای اتصال', slowLatency: 'آستانه تأخیر بالا (میلی‌ثانیه)',
-    excellentLatency: 'آستانه تأخیر عالی (میلی‌ثانیه)', slowChecks: 'بررسی کند پیش از بازیابی', recoveryChecks: 'بررسی سالم برای بازیابی',
-    bootstrapTimeout: 'مهلت راه‌اندازی (ثانیه)', testerInterval: 'فاصله آزمایش (ثانیه)', cooldown: 'زمان انتظار پل (ثانیه)',
-    minTests: 'حداقل آزمایش پیش از قرنطینه', quarantineScore: 'قرنطینه زیر امتیاز', autoRemove: 'قرنطینه خودکار پل‌های کم‌رتبه',
-    automaticRotation: 'چرخش خودکار کارگر ناسالم', selectionStrategy: 'راهبرد انتخاب Xray', save: 'ذخیره تنظیمات',
-    saveSuccess: 'تنظیمات ذخیره شد.', invalidSettings: 'تنظیمات نامعتبر است. مقادیر مشخص‌شده را بررسی کنید.', loading: 'در حال دریافت وضعیت زنده…',
-    live: 'زنده', reconnecting: 'اتصال دوباره', disconnected: 'قطع', stale: 'قدیمی', logout: 'خروج', signIn: 'ورود',
-    loginTitle: 'ورود به CHETOR', loginPrompt: 'برای مشاهده و مدیریت مجموعه، رمز مدیریت را وارد کنید.', token: 'رمز مدیریت',
-    invalidToken: 'رمز مدیریت نامعتبر است. دوباره تلاش کنید.', sessionExpired: 'نشست پایان یافت. دوباره وارد شوید.', requestFailed: 'درخواست ناموفق بود.',
-    noToken: 'ابتدا یک یا چند پل انتخاب کنید.', importCounts: 'افزوده: {added}؛ تکراری: {duplicate}؛ ردشده: {rejected}؛ نامعتبر: {invalid}.',
-    testsQueued: '{count} آزمایش پل در صف قرار گرفت.', connectionsQueued: 'نوسازی اتصال در صف قرار گرفت.', refreshQueued: 'نوسازی کارگر در صف قرار گرفت.',
-    rotateQueued: 'چرخش پل در صف قرار گرفت.', testerUpdated: 'کنترل آزمایشگر به‌روز شد.', removed: '{count} پل حذف شد.',
-    nothingSelected: 'پل انتخاب نشده است.', failed: 'ناموفق', rotating: 'در حال چرخش', recovering: 'در حال بازیابی', healthy: 'سالم', acceptable: 'قابل‌قبول', excellent: 'عالی', slow: 'کند', disconnectedStatus: 'قطع', bootstrapping: 'در حال راه‌اندازی', testing: 'در حال آزمایش', queued: 'در صف', running: 'در حال اجرا', paused: 'متوقف', complete: 'تکمیل‌شده', statusUnavailable: 'وضعیت در دسترس نیست', noEvents: 'رویداد مدیریتی در وضعیت فعلی نیست.',
-    bootstrap: 'راه‌اندازی', failures: 'خطاها', recovery: 'بازیابی', rotation: 'چرخش‌ها', lastCheck: 'آخرین بررسی', diagnostics: 'جزئیات',
-    transportMode: 'حالت انتقال', webTunnelHost: 'میزبان WebTunnel', hiddenCredentials: 'اطلاعات محرمانه پل پنهان است',
-    exportNotice: 'خروجی فقط متن رویداد مدیر را پس از پالایش دارد. پیکربندی و اطلاعات محرمانه پل حذف‌اند.',
-    statusRefreshed: 'وضعیت به‌روز شد.', importPlaceholder: 'خطوط پل را وارد کنید', xraySelected: 'مسیر خروجی مشاهده‌شده', healthyPool: 'مجموعه سالم',
-    setupRequired: 'نیازمند راه‌اندازی', poolReady: 'آماده راه‌اندازی', setupDetail: '{count} پل واجد شرایط موجود است؛ {required} مورد لازم است. کارگرهای Tor و Xray تا زمان راه‌اندازی متوقف می‌مانند.', initializePool: 'راه‌اندازی مجموعه کارگرها', confirmEmptyInventory: 'آخرین پل واجد شرایط حذف شود؟ CHETOR به وضعیت نیازمند راه‌اندازی بازمی‌گردد.',
-    bridgeHistory: 'تاریخچه تأخیر', latencyUnavailable: 'اندازه‌گیری تأخیر تکمیل‌شده‌ای نیست', authenticated: 'احراز هویت‌شده', skipContent: 'رفتن به محتوا', primaryNavigation: 'پیمایش اصلی', openNavigation: 'باز کردن ناوبری', liveFooter: 'وضعیت زنده CHETOR · اطلاعات محرمانه پل نمایش داده نمی‌شود.', weighted: 'وزن‌دار', selectVisible: 'انتخاب پل‌های نمایان', connection: 'اتصال', testerTests: 'آزمایش مستقل', bootstrapReliability: 'راه‌اندازی', connectivityReliability: 'اتصال'
-  }
-};
+const en={overview:'Overview',workers:'Workers',bridges:'Bridges',connections:'Connections',diagnostics:'Diagnostics',settings:'Settings',gatewayAvailable:'Gateway available',theme:'Theme',prototype:'· LOCAL DESIGN PROTOTYPE',fictional:'Fictional data · no network connection',workspace:'GATEWAY WORKSPACE',overviewTitle:'Your gateway, at a glance.',overviewDesc:'Worker availability and recent activity across the shared gateway.',updated:'Updated just now',gateway:'Gateway',available:'Available',shared:'Shared proxy ready',eligible:'Eligible workers',eligibility:'Eligibility',pool:'Default and custom pool',network:'Network health',networkDetail:'Direct probe assessment',memory:'Memory',memoryDetail:'Current process usage',defaultWorkers:'Default workers',defaultDesc:'Independent Tor connection modes',customWorkers:'Custom workers',customDesc:'Serving and testing slots',viewAll:'View all →',worker:'Worker',state:'State',latency:'Latency',power:'Power',connected:'Connected',starting:'Bootstrapping',unavailable:'Unavailable',disabled:'Disabled',eligibleLabel:'Eligible',notEligible:'Not eligible',testing:'Testing',serving:'Serving',recent:'Recent activity',connectionsTitle:'Proxy connections',listeners:'Client-facing listeners',view:'View →',workerTitle:'Worker workspace',workerDesc:'Manage default connections and inspect custom worker assignments.',inventory:'Bridge inventory',inventoryDesc:'Search and inspect fictional bridge measurements.',search:'Search bridges',all:'All transports',allStates:'All states',healthy:'Healthy',quarantined:'Quarantined',bridge:'Bridge',transport:'Transport',rank:'Rank',lastTest:'Last tested',details:'Details',noResults:'No bridges match these filters.',reliability:'Reliability',history:'Latency history',lastResult:'Last result',test:'Test bridge',testQueued:'Demo test queued',proxyDesc:'Listener details and gateway availability.',protocol:'Protocol',listener:'Listener',authentication:'Authentication',configured:'Configured',events:'Operational events',diagDesc:'Sanitized worker, network and gateway activity.',networkHealth:'Network health',adapter:'DNS adapter',xray:'Shared Xray',ready:'Ready',running:'Running',settingsDesc:'Adjust demonstration values. Changes stay in this page only.',workerConfig:'Worker configuration',servingCount:'Serving worker count',testerCount:'Tester worker count',failureThreshold:'Consecutive failure threshold',deadlines:'Connectivity deadlines',dnsQuery:'DNS query timeout (seconds)',dnsTotal:'Total DNS resolution (seconds)',probeTimeout:'Worker probe timeout (seconds)',policy:'Quarantine policy',retest:'Retest interval (seconds)',save:'Save changes',saved:'Demo settings saved locally for this session.',ampNote:'Parameters unavailable',offline:'Disconnected',demo:'Demo only',activity1:'Snowflake recovered connectivity',activity2:'Bridge test completed',activity3:'Shared gateway route updated',activity4:'Direct worker bootstrapping',mins2:'2 min ago',mins8:'8 min ago',mins12:'12 min ago',mins18:'18 min ago',assigned:'Assigned bridge',bootstrap:'Bootstrap',networkProfile:'Network profile',recentLatency:'Recent latency',samples:'Last 6 checks',filterStatus:'Filter by state',filterTransport:'Filter by transport',actions:'Actions',on:'On',off:'Off',noMeasurements:'No measurements yet',success:'Success',failure:'Failure',configuration:'Configuration',credentials:'Credentials',notShown:'Stored externally · not shown',restart:'Changes apply after restart',diagnosticNote:'Diagnostic content is sanitized.',disabledNotice:'Disabled workers are excluded from the serving pool.'};
+const fa={overview:'نمای کلی',workers:'کارگرها',bridges:'پل‌ها',connections:'اتصال‌ها',diagnostics:'عیب‌یابی',settings:'تنظیمات',gatewayAvailable:'درگاه در دسترس',theme:'پوسته',prototype:'· نمونه طراحی محلی',fictional:'داده ساختگی · بدون اتصال شبکه',workspace:'فضای مدیریت درگاه',overviewTitle:'نمای کلی درگاه',overviewDesc:'وضعیت کارگرها و رویدادهای اخیر درگاه مشترک.',updated:'همین حالا به‌روزرسانی شد',gateway:'درگاه',available:'در دسترس',shared:'پروکسی مشترک آماده است',eligible:'کارگرهای واجد شرایط',eligibility:'شرایط سرویس',pool:'مجموعه پیش‌فرض و سفارشی',network:'سلامت شبکه',networkDetail:'ارزیابی اتصال مستقیم',memory:'حافظه',memoryDetail:'مصرف فعلی فرایند',defaultWorkers:'کارگرهای پیش‌فرض',defaultDesc:'روش‌های مستقل اتصال Tor',customWorkers:'کارگرهای سفارشی',customDesc:'جایگاه‌های سرویس و آزمایش',viewAll:'مشاهده همه ←',worker:'کارگر',state:'وضعیت',latency:'تأخیر',power:'روشن',connected:'متصل',starting:'در حال راه‌اندازی',unavailable:'در دسترس نیست',disabled:'خاموش',eligibleLabel:'واجد شرایط',notEligible:'فاقد شرایط',testing:'آزمایش',serving:'سرویس',recent:'رویدادهای اخیر',connectionsTitle:'اتصال‌های پروکسی',listeners:'درگاه‌های اتصال کاربران',view:'مشاهده ←',workerTitle:'مدیریت کارگرها',workerDesc:'مدیریت اتصال‌های پیش‌فرض و تخصیص کارگرهای سفارشی.',inventory:'موجودی پل‌ها',inventoryDesc:'جست‌وجو و بررسی اندازه‌گیری‌های ساختگی.',search:'جست‌وجوی پل',all:'همه انتقال‌ها',allStates:'همه وضعیت‌ها',healthy:'سالم',quarantined:'قرنطینه',bridge:'پل',transport:'انتقال',rank:'رتبه',lastTest:'آخرین آزمایش',details:'جزئیات',noResults:'پلی با این فیلترها یافت نشد.',reliability:'پایداری',history:'تاریخچه تأخیر',lastResult:'آخرین نتیجه',test:'آزمایش پل',testQueued:'آزمایش نمایشی در صف قرار گرفت',proxyDesc:'جزئیات درگاه‌ها و دسترس‌پذیری.',protocol:'پروتکل',listener:'درگاه',authentication:'احراز هویت',configured:'تنظیم شده',events:'رویدادهای عملیاتی',diagDesc:'رویدادهای پالایش‌شده کارگر، شبکه و درگاه.',networkHealth:'سلامت شبکه',adapter:'مبدل DNS',xray:'Xray مشترک',ready:'آماده',running:'در حال اجرا',settingsDesc:'مقادیر نمایشی فقط در این صفحه ذخیره می‌شوند.',workerConfig:'تنظیمات کارگر',servingCount:'تعداد کارگر سرویس',testerCount:'تعداد کارگر آزمایش',failureThreshold:'آستانه خطاهای پیاپی',deadlines:'مهلت اتصال',dnsQuery:'مهلت پرس‌وجوی DNS (ثانیه)',dnsTotal:'مهلت کل DNS (ثانیه)',probeTimeout:'مهلت آزمایش کارگر (ثانیه)',policy:'سیاست قرنطینه',retest:'فاصله آزمایش مجدد (ثانیه)',save:'ذخیره تغییرات',saved:'تنظیمات نمایشی برای این نشست ذخیره شد.',ampNote:'پارامترها در دسترس نیست',offline:'قطع',demo:'نمایشی',activity1:'اتصال Snowflake بازیابی شد',activity2:'آزمایش پل تکمیل شد',activity3:'مسیر درگاه مشترک تغییر کرد',activity4:'کارگر Direct در حال راه‌اندازی',mins2:'۲ دقیقه پیش',mins8:'۸ دقیقه پیش',mins12:'۱۲ دقیقه پیش',mins18:'۱۸ دقیقه پیش',assigned:'پل تخصیص‌یافته',bootstrap:'راه‌اندازی',networkProfile:'نمایه شبکه',recentLatency:'تأخیر اخیر',samples:'۶ بررسی اخیر',filterStatus:'فیلتر وضعیت',filterTransport:'فیلتر انتقال',actions:'عملیات',on:'روشن',off:'خاموش',noMeasurements:'اندازه‌گیری موجود نیست',success:'موفق',failure:'ناموفق',configuration:'پیکربندی',credentials:'اطلاعات ورود',notShown:'نگهداری خارج از صفحه · پنهان',restart:'تغییرات پس از راه‌اندازی مجدد اعمال می‌شود',diagnosticNote:'محتوای عیب‌یابی پالایش شده است.',disabledNotice:'کارگرهای خاموش در مجموعه سرویس قرار نمی‌گیرند.'};
 
-const ICONS = {
-  overview: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/></svg>',
-  bridges: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 18V7m16 11V7M4 8h16M4 16h16M8 8v8m8-8v8M4 7l2-3 2 3m8 0 2-3 2 3"/></svg>',
-  events: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4.5h14v15H5zM8 8h8M8 12h8M8 16h5"/></svg>',
-  settings: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19 13.5a7 7 0 0 0 0-3l2-1.5-2-3.5-2.4 1a8 8 0 0 0-2.6-1.5L13.5 2h-4L9 5a8 8 0 0 0-2.6 1.5L4 5.5 2 9l2 1.5a7 7 0 0 0 0 3L2 15l2 3.5 2.4-1A8 8 0 0 0 9 19l.5 3h4l.5-3a8 8 0 0 0 2.6-1.5l2.4 1 2-3.5z"/></svg>',
-  menu: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>',
-  search: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.8" cy="10.8" r="6.8"/><path d="m16 16 4.5 4.5"/></svg>',
-  refresh: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5M6 9a7 7 0 0 1 12-2l2 2M4 15l2 2a7 7 0 0 0 12-2"/></svg>',
-  plus: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>',
-  download: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 20h16"/></svg>',
-  arrow: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14m-6-6 6 6-6 6"/></svg>',
-  chevron: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 10 5 5 5-5"/></svg>'
-};
-const $ = (selector, root = document) => root.querySelector(selector);
-const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
-const html = value => String(value ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const t = key => I18N[state.language][key] || I18N.en[key] || key;
-const num = value => new Intl.NumberFormat(state.language === 'fa' ? 'fa-IR' : 'en-US').format(value);
-const fmtEpoch = value => value ? new Intl.DateTimeFormat(state.language === 'fa' ? 'fa-IR' : 'en-US', { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(value * 1000)) : t('unavailable');
-const fmtBytes = value => Number.isFinite(value) ? `${num((value / 1048576).toFixed(1))} MiB` : t('unavailable');
-const safeId = value => html(value).replace(/[^a-zA-Z0-9_-]/g, '_');
-
-const state = {
-  language: 'en', view: 'overview', token: '', authless: window.ChetorAuthenticationRequired === false, data: null, streamId: '', revision: -1,
-  selected: new Set(), rows: new Map(), expandedWorkers: new Set(), expandedBridges: new Set(), filter: { query: '', transport: 'all', rank: 'all', sort: 'rank' },
-  logFilter: { query: '', source: 'all' }, dirtySettings: false, streamController: null,
-  startedAt: 0, lastHeartbeat: 0, connection: 'Disconnected'
-};
-
-function setConnection(status) {
-  state.connection = status;
-  const el = $('#connection-state');
-  if (!el) return;
-  el.dataset.state = status.toLowerCase();
-  $('#connection-label').textContent = t(status.toLowerCase());
-}
-function message(text, error = false) {
-  const el = $('#action-message');
-  el.textContent = text;
-  el.dataset.tone = error ? 'error' : 'success';
-}
-function toast(text, error = false) {
-  const el = document.createElement('div'); el.className = `toast${error ? ' error' : ''}`; el.textContent = text;
-  $('#toast-region').append(el); setTimeout(() => el.remove(), 3500);
-}
-function button(label, action, kind = '') {
-  return `<button type="button" class="button ${kind}" data-action="${html(action)}">${html(label)}</button>`;
-}
-function heading(title, description, actions = '') {
-  return `<div class="page-heading"><div><p class="eyebrow">CHETOR / ${html(pageTitle(state.view))}</p><h1 tabindex="-1">${html(t(title))}</h1><p>${html(t(description))}</p></div><div class="heading-actions">${actions}</div></div>`;
-}
-function rotationReason(value) { const keys = { 'manual-refresh':'reasonManualRefresh', 'manual-refresh-all':'reasonRefreshAll', 'manual-rotate':'reasonRotate', 'bridge-quarantined':'reasonQuarantine', 'reliability-failure':'reasonReliability', 'repeated-bootstrap-failure':'reasonBootstrap', 'recovery-connectivity-failed':'reasonConnectivity', 'connection-failure-threshold':'reasonFailures', 'failed-slow-recovery':'reasonRecovery' }; return value && keys[value] ? t(keys[value]) : value || t('unavailable'); }
-function transportLabel(value) { return String(value).toLowerCase() === 'webtunnel' ? 'WebTunnel' : String(value || t('unavailable')); }
-function workerForBridge(data, id) { return (data.workers || []).find(worker => worker.bridge_key === id); }
-function bridgeForWorker(data, worker) { return (data.bridges || []).find(bridge => bridge.id === worker.bridge_key); }
-function safeLogText(value) { const redacted = ChetorUiUtils.redactLogText(value); return state.token ? redacted.split(state.token).join('[redacted]') : redacted; }
-function normalizedStatus(status) { return String(status || '').trim().toLowerCase().replace(/_/g, '-'); }
-function statusClass(status) {
-  const value = normalizedStatus(status);
-  if (['healthy','acceptable','excellent','running','connected','complete','tester-complete'].includes(value)) return 'status-good';
-  if (value === 'disconnected' || /failed|failure|error|unavailable|timeout/.test(value)) return 'status-bad';
-  return 'status-warn';
-}
-function statusText(status) {
-  const value = normalizedStatus(status);
-  if (value === 'healthy') return t('healthy');
-  if (value === 'acceptable') return t('acceptable');
-  if (value === 'excellent') return t('excellent');
-  if (value === 'slow') return t('slow');
-  if (value === 'disconnected') return t('disconnectedStatus');
-  if (value.includes('failed') || value.includes('failure') || value.includes('timeout')) return t('failed');
-  if (value === 'unavailable') return t('unavailable');
-  if (value === 'rotating') return t('rotating');
-  if (value === 'recovering' || value === 'recovery-failed') return value.includes('failed') ? t('failed') : t('recovering');
-  if (value === 'bootstrapping' || value.startsWith('bootstrap')) return t('bootstrapping');
-  if (value.includes('testing')) return t('testing');
-  if (value.includes('queued')) return t('queued');
-  if (value === 'running') return t('running');
-  if (value === 'paused') return t('paused');
-  if (value.includes('complete')) return t('complete');
-  return status || t('unavailable');
-}
-function statusBadge(status) {
-  const klass = statusClass(status);
-  const sign = klass === 'status-good' ? '✓' : klass === 'status-warn' ? '!' : '×';
-  return `<span class="status-text ${klass}"><span class="status-mark" aria-hidden="true">${sign}</span>${html(statusText(status))}</span>`;
-}
-function pageTitle(view) {
-  const key = { overview: 'overview', bridges: 'bridgeInventory', logs: 'logs', settings: 'settingsTitle' }[view];
-  return t(key);
-}
-function navigate(view) {
-  if (!['overview', 'bridges', 'logs', 'settings'].includes(view)) return;
-  state.view = view;
-  $$('.nav-item').forEach(item => {
-    const active = item.dataset.view === view; item.classList.toggle('active', active);
-    if (active) item.setAttribute('aria-current', 'page'); else item.removeAttribute('aria-current');
-  });
-  $('#current-location').textContent = pageTitle(view);
-  document.title = `${pageTitle(view)} · CHETOR`;
-  closeDrawer();
-  renderPage();
-  $('#view-root h1')?.focus({ preventScroll: true });
-  history.replaceState(null, '', `#${view}`);
-}
-function metric(label, value, detail = '') {
-  return `<div class="metric"><div class="metric-label">${html(t(label))}</div><div class="metric-value">${html(value)}<small>${html(detail)}</small></div></div>`;
-}
-function liveEmpty() {
-  return `<div class="empty-state">${html(state.data ? t('statusUnavailable') : t('noStatus'))}</div>`;
-}
-function workerCard(worker, data) {
-  const tester = worker.id >= 5;
-  const bridge = bridgeForWorker(data, worker);
-  const actionButtons = tester
-    ? `${worker.bridge_key ? button(t('testCandidate'), `test-one:${worker.bridge_key}`, 'small') : ''}${button(data.tester_paused ? t('resumeTesters') : t('pauseTesters'), 'tester-toggle', 'small subtle')}`
-    : `${button(t('refreshWorker'), `refresh:${worker.id}`, 'small')}${button(t('rotate'), `rotate:${worker.id}`, 'small subtle')}`;
-  return `<article class="worker-compact ${tester ? 'testing' : ''}"><div class="worker-compact-top"><span class="worker-number">${num(worker.id)}</span><div class="worker-meta"><strong>Tor ${num(worker.id)} <small>${html(t(tester ? 'tester' : 'serving'))}</small></strong><small>${statusBadge(worker.status)}</small></div><span class="worker-socks" dir="ltr">SOCKS ${num(worker.port)}</span></div><div class="worker-compact-bridge" dir="ltr"><span>${html(worker.bridge_id || t('unavailable'))}</span><small>${bridge ? `${html(bridge.endpoint_host)}:${num(bridge.endpoint_port)}` : ''}</small></div><div class="worker-compact-progress"><span>${html(t('bootstrap'))}</span><strong>${num(worker.bootstrap || 0)}%</strong><div class="progress-track" role="progressbar" aria-label="Tor ${num(worker.id)} bootstrap" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Number(worker.bootstrap) || 0}"><span style="width:${Math.max(0, Math.min(100, Number(worker.bootstrap) || 0))}%"></span></div></div><div class="worker-compact-bottom"><span>${worker.latency_ms == null ? html(t('unavailable')) : `${num(worker.latency_ms)} ms`} <small>${html(t('latency'))}</small></span><span>${html(statusText(worker.reliability_state || t('unavailable')))} <small>${html(t('reliability'))}</small></span><div class="worker-compact-actions">${actionButtons}</div></div><details class="worker-diagnostics" data-worker-details="${worker.id}" ${state.expandedWorkers.has(worker.id) ? 'open' : ''}><summary data-worker-summary="${worker.id}">${html(t('diagnostics'))}</summary><div>${html(t('failures'))}: ${num(worker.failures)} (${num(worker.connection_failures)} ${html(t('connection'))})<br>${html(t('recovery'))}: ${num(worker.recovery_checks)}/${num(worker.recovery_required)} · ${num(worker.slow_checks)} slow<br>${html(t('rotation'))}: ${num(worker.rotations)} · ${fmtEpoch(worker.last_rotation)}<br>${html(t('stage'))}: ${html(worker.stage || t('unavailable'))}<br>${html(t('lastCheck'))}: ${fmtEpoch(worker.last_check)}<br>${html(rotationReason(worker.rotation_reason))}</div></details></article>`;
-}
-function renderOverview() {
-  const data = state.data;
-  if (!data) return `${heading('overview','overview')} ${liveEmpty()}`;
-  const workers = [...(data.workers || [])].sort((a,b) => a.id - b.id);
-  const actions = `${button(t('refreshStatus'), 'refresh-status', 'small')}${button(t('refreshConnections'), 'refresh-all', 'small primary')}`;
-  const ready = data.pool_state === 'ready';
-  const running = data.pool_state === 'running';
-  const setup = !running ? `<section class="surface setup-notice" role="status"><h2>${html(t(ready ? 'poolReady' : 'setupRequired'))}</h2><p>${html(t('setupDetail').replace('{count}', num(data.eligible_bridge_count ?? data.bridge_count ?? 0)).replace('{required}', num(data.pool_required ?? 4)))}</p><button class="button small" data-action="view:bridges">${html(t('addBridges'))}</button>${ready ? ` <button class="button primary small" data-action="initialize-pool">${html(t('initializePool'))}</button>` : ''}</section>` : '';
-  const workerCards = running ? (workers.length ? workers.map(worker => workerCard(worker, data)).join('') : liveEmpty()) : `<div class="empty-state">${html(t('setupRequired'))}</div>`;
-  return `${heading('overview','workerPool',actions)}${setup}<div class="metric-strip">${metric('healthyWorkers', `${num(data.healthy_workers ?? 0)} / 4`)}${metric('activeTests', `${num(data.active_tests ?? 0)} / 2`)}${metric('queuedTests', num(data.tester_queue ?? 0))}${metric('eligibleBridges', num(data.eligible_bridge_count ?? data.bridge_count ?? 0))}</div><div class="overview-grid overview-compact-grid"><section class="surface worker-pool-surface"><div class="surface-head"><div><h2>${html(t('workerPool'))}</h2><small>4 ${html(t('serving'))} · 2 ${html(t('tester'))}</small></div></div><div class="worker-card-grid">${workerCards}</div></section><div class="overview-column"><section class="surface"><div class="surface-head"><h2>${html(t('xray'))}</h2>${statusBadge(data.xray_running ? 'Running' : 'Unavailable')}</div><div class="surface-body"><div class="service-row"><div class="service-copy"><strong>${html(t('xraySelected'))}</strong><small>${html(data.xray_selected || t('unavailable'))}</small></div></div><div class="service-row"><div class="service-copy"><strong>${html(t('resources'))}</strong><small>${html(t('cpu'))}: ${data.metrics?.cpu_percent == null ? html(t('unavailable')) : `${num(data.metrics.cpu_percent)}%`} · ${html(t('memory'))}: ${fmtBytes(data.metrics?.memory_bytes)}</small></div></div><div class="service-row"><div class="service-copy"><strong>${html(t('uptime'))}</strong><small>${num(data.uptime_seconds ?? 0)} s</small></div></div></div></section><section class="surface"><div class="surface-head"><h2>${html(t('testerPool'))}</h2>${statusBadge(data.tester_paused ? 'Paused' : 'Running')}</div><div class="surface-body"><p>${num(data.tester_queue ?? 0)} ${html(t('queuedTests').toLowerCase())} · ${num(data.active_tests ?? 0)} ${html(t('activeTests').toLowerCase())}</p>${running ? `${button(data.tester_paused ? t('resumeTesters') : t('pauseTesters'), 'tester-toggle', 'small')} ${button(t('retestAll'), 'test-all', 'small subtle')}` : html(t('setupRequired'))}</div></section><section class="surface"><div class="surface-head"><h2>${html(t('recentEvents'))}</h2><button class="button small subtle" data-action="view:logs">${html(t('logs'))}</button></div><div class="surface-body event-list">${(data.events || []).slice(0, 5).map(event => `<div class="event-item"><span class="event-glyph good" aria-hidden="true">i</span><div class="event-copy"><strong>${html(safeLogText(event))}</strong><small>${html(t('sourceManager'))} · ${html(t('timestampUnavailable'))}</small></div></div>`).join('') || `<p class="muted">${html(t('noEvents'))}</p>`}</div></section></div></div>`;
-}
-function bridgeMatches(bridge) {
-  const query = state.filter.query;
-  return (!query || `${bridge.short_id} ${bridge.endpoint_host} ${bridge.webtunnel_host || ''} ${bridge.type}`.toLowerCase().includes(query.toLowerCase()))
-    && (state.filter.transport === 'all' || bridge.type === state.filter.transport)
-    && (state.filter.rank === 'all' || bridge.rank === state.filter.rank);
-}
-function renderBridgesPage() {
-  const data = state.data;
-  const bridges = data?.bridges || [];
-  const ranks = ['S', 'A', 'B', 'C', 'F'];
-  return `${heading('bridgeInventory','bridgeInventory')}<details class="surface bridge-import"><summary>${html(t('addBridges'))}</summary><div class="bridge-import-body"><p>${html(t('importHint'))}</p><label for="bridge-input">${html(t('bridgeLines'))}</label><textarea id="bridge-input" autocomplete="off" spellcheck="false" placeholder="${html(t('importPlaceholder'))}"></textarea><button class="button primary small" data-action="add-bridges">${html(t('addAndTest'))}</button><span id="import-result" role="status"></span></div></details><div class="toolbar"><label class="search-field">${ICONS.search}<input id="bridge-search" type="search" value="${html(state.filter.query)}" placeholder="${html(t('search'))}" aria-label="${html(t('search'))}"></label><select id="transport-filter" class="control" aria-label="${html(t('transport'))}"><option value="all">${html(t('allTransports'))}</option><option value="obfs4">obfs4</option><option value="webtunnel">WebTunnel</option></select><select id="rank-filter" class="control" aria-label="${html(t('rank'))}"><option value="all">${html(t('allRanks'))}</option>${ranks.map(rank => `<option value="${rank}">${rank}</option>`).join('')}</select><select id="bridge-sort" class="control" aria-label="${html(t('sort'))}"><option value="rank">${html(t('rank'))} / ${html(t('score'))}</option><option value="latency">${html(t('latency'))}</option><option value="reliability">${html(t('reliability'))}</option><option value="last_test">${html(t('lastTest'))}</option></select></div><section class="table-shell" role="region" tabindex="0" aria-label="${html(t('bridgeInventory'))}"><table class="data-table"><thead><tr><th class="select-cell"><input id="select-visible" class="bridge-check" type="checkbox" aria-label="${html(t('selectVisible'))}"></th><th>${html(t('bridge'))}</th><th>${html(t('endpoint'))}</th><th>${html(t('transport'))}</th><th>${html(t('rank'))} / ${html(t('score'))}</th><th>${html(t('latency'))}</th><th>${html(t('tested'))}</th><th>${html(t('reliability'))}</th><th>${html(t('lastTest'))}</th><th>${html(t('assigned'))}</th><th>${html(t('actions'))}</th></tr></thead><tbody id="bridge-rows"></tbody></table><div class="selected-toolbar"><strong id="selected-count">0 ${html(t('selected'))}</strong><div class="bulk-actions">${button(t('clearSelection'),'clear-selection','small subtle')}${button(t('testSelected'),'test-selected','small')}${button(t('removeSelected'),'remove-selected','small danger')}</div></div></section><details class="surface recovery-panel"><summary>${html(t('rejected'))} · ${num(data?.rejected_bridges?.length || 0)}</summary><p>${html(t('recoveryHint'))}</p><ul class="rejected-list">${(data?.rejected_bridges || []).map(item => `<li><strong>${html(item.id)}</strong> · ${num(item.score)}/100 · ${html(item.reason || t('unavailable'))} · ${fmtEpoch(item.rejected_at)}</li>`).join('') || `<li>${html(t('noRejected'))}</li>`}</ul><label for="recover-input">${html(t('bridgeLine'))}</label><input id="recover-input" type="password" autocomplete="off"><button class="button small" data-action="recover-bridge">${html(t('recover'))}</button></details><p class="toolbar-note">${num(bridges.length)} ${html(t('eligibleBridges').toLowerCase())} · ${html(t('hiddenCredentials'))}</p>`;
-}
-function renderLogsPage() {
-  const events = state.data?.events || [];
-  return `${heading('logs','recentEvents',button(t('export'),'export-log','small'))}<p class="log-notice">${html(t('logInfo'))} ${html(t('missingLogs'))}</p><div class="toolbar"><label class="search-field">${ICONS.search}<input id="log-search" type="search" value="${html(state.logFilter.query)}" placeholder="${html(t('message'))}" aria-label="${html(t('message'))}"></label><select id="log-source" class="control" aria-label="${html(t('source'))}"><option value="all">${html(t('allSources'))}</option><option value="manager">${html(t('sourceManager'))}</option></select><select class="control" disabled aria-label="${html(t('severity'))}"><option>${html(t('unclassified'))} · ${html(t('unavailable'))}</option></select><span class="muted">${html(t('timestampUnavailable'))}</span></div><section class="table-shell" role="region" tabindex="0" aria-label="${html(t('logs'))}"><table class="data-table events-table"><thead><tr><th>${html(t('time'))}</th><th>${html(t('severity'))}</th><th>${html(t('source'))}</th><th>${html(t('message'))}</th></tr></thead><tbody id="log-rows"></tbody></table></section><p class="toolbar-note">${html(t('exportNotice'))}</p>`;
-}
-const SETTING_FIELDS = [
-  ['health_check_seconds','healthCheck',5,3600], ['failure_threshold','failureThreshold',1,20],
-  ['slow_latency_ms','slowLatency',100,60000], ['excellent_latency_ms','excellentLatency',100,60000],
-  ['slow_checks_threshold','slowChecks',1,10], ['recovery_success_checks','recoveryChecks',1,10],
-  ['bootstrap_timeout_seconds','bootstrapTimeout',30,3600], ['tester_interval_seconds','testerInterval',5,86400],
-  ['bridge_cooldown_seconds','cooldown',0,86400], ['auto_remove_min_tests','minTests',3,100],
-  ['auto_remove_below_score','quarantineScore',0,100]
-];
-function renderSettingsPage() {
-  const data = state.data;
-  const settings = data?.settings || {};
-  const controls = SETTING_FIELDS.map(([key,label,min,max]) => `<div class="form-row"><label for="setting-${key}">${html(t(label))}</label><input id="setting-${key}" name="${key}" type="number" min="${min}" max="${max}" step="1" value="${settings[key] ?? ''}" required></div>`).join('');
-  return `${heading('settings','settingsHint')}<section class="surface settings-page"><form id="settings-form"><div class="settings-grid">${controls}<label class="toggle-row"><span>${html(t('autoRemove'))}</span><input name="auto_remove_low_score" type="checkbox" ${settings.auto_remove_low_score ? 'checked' : ''}></label><label class="toggle-row"><span>${html(t('automaticRotation'))}</span><input name="automatic_rotation" type="checkbox" ${settings.automatic_rotation ? 'checked' : ''}></label><div class="form-row"><label for="setting-selection_strategy">${html(t('selectionStrategy'))}</label><select id="setting-selection_strategy" name="selection_strategy"><option value="leastPing" ${settings.selection_strategy === 'leastPing' ? 'selected' : ''}>leastPing</option><option value="leastLoad" ${settings.selection_strategy === 'leastLoad' ? 'selected' : ''}>leastLoad</option></select></div></div><div class="action-row"><button class="button primary" type="submit">${html(t('save'))}</button><span id="settings-feedback" role="status" aria-live="polite"></span></div></form></section>`;
-}
-function renderPage() {
-  const root = $('#view-root');
-  if (state.view === 'overview') root.innerHTML = renderOverview();
-  else if (state.view === 'bridges') root.innerHTML = renderBridgesPage();
-  else if (state.view === 'logs') root.innerHTML = renderLogsPage();
-  else root.innerHTML = renderSettingsPage();
-  if (state.view === 'bridges') bindBridgeControls();
-  if (state.view === 'logs') bindLogControls();
-  if (state.view === 'settings') bindSettingsForm();
-  if (state.data) updateVisibleData();
-}
-function renderBridgeTable() {
-  const body = $('#bridge-rows');
-  if (!body || !state.data) return;
-  const items = ChetorUiUtils.filterBridges(state.data.bridges || [], state.filter);
-  ChetorBridgeSelection.reconcile(state.selected, (state.data.bridges || []).map(item => item.id));
-  const ids = new Set(items.map(item => item.id));
-  for (const [id, entry] of state.rows) if (!ids.has(id)) { entry.row.remove(); if (!(state.data.bridges || []).some(item => item.id === id)) state.rows.delete(id); }
-  if (!items.length) {
-    for (const entry of state.rows.values()) entry.row.remove();
-    let empty = body.querySelector('[data-empty]');
-    if (!empty) { empty = document.createElement('tr'); empty.dataset.empty = 'true'; empty.innerHTML = `<td colspan="11" class="empty-state">${html(t('noBridges'))}</td>`; body.append(empty); }
-    updateSelectionCount(); return;
-  }
-  body.querySelector('[data-empty]')?.remove();
-  for (const bridge of items) {
-    const fingerprint = JSON.stringify(bridge);
-    let entry = state.rows.get(bridge.id);
-    if (!entry) { const row = document.createElement('tr'); row.className = 'bridge-row'; row.dataset.bridgeRow = bridge.id; entry = { row, fingerprint: '' }; state.rows.set(bridge.id, entry); }
-    if (entry.fingerprint !== fingerprint) {
-      if (entry.row.contains(document.activeElement) && entry.fingerprint) entry.pending = bridge;
-      else { entry.row.innerHTML = bridgeRowHtml(bridge); entry.fingerprint = fingerprint; }
+Object.assign(en,{gatewayAvailable:'Gateway status',overviewDesc:'Worker availability and recent activity across the shared gateway.',inventoryDesc:'Search and inspect bridge measurements.',settingsDesc:'Configured and effective values.',updated:'Status snapshot',saved:'Settings saved.',notShown:'Credentials are not shown',restart:'Restart required for some changes',offline:'Disconnected',demo:'Unavailable',unknown:'Unknown',loading:'Loading',stale:'Stale',noEvents:'No diagnostic events',noWorkers:'No workers available',standalone:'Standalone mode',requestFailed:'Request failed',authPrompt:'Management token',signIn:'Sign in',refresh:'Refresh',import:'Import bridges',remove:'Remove',testAll:'Test all',pauseTester:'Pause / resume testers',healthy:'Healthy',quarantined:'Quarantined',recover:'Release quarantine',initialize:'Initialize workers',confirmRecovery:'Paste the original bridge line to release quarantine',confirmFinal:'Remove the final eligible bridge? This may leave no custom workers.',testSelected:'Test selected',rotate:'Rotate',refreshWorker:'Refresh'});
+Object.assign(fa,{gatewayAvailable:'وضعیت درگاه',inventoryDesc:'جست‌وجو و بررسی اندازه‌گیری پل‌ها.',settingsDesc:'مقادیر پیکربندی و مؤثر.',updated:'آخرین وضعیت',saved:'تنظیمات ذخیره شد.',notShown:'اطلاعات ورود نمایش داده نمی‌شود',restart:'برخی تغییرات نیاز به راه‌اندازی مجدد دارند',offline:'قطع',demo:'در دسترس نیست',unknown:'نامشخص',loading:'در حال بارگذاری',stale:'قدیمی',noEvents:'رویدادی موجود نیست',noWorkers:'کارگری موجود نیست',standalone:'حالت مستقل',requestFailed:'درخواست ناموفق',authPrompt:'کلید مدیریت',signIn:'ورود',refresh:'به‌روزرسانی',import:'افزودن پل‌ها',remove:'حذف',testAll:'آزمایش همه',pauseTester:'توقف / ادامه آزمایشگر',recover:'آزادسازی قرنطینه',initialize:'راه‌اندازی کارگرها',confirmRecovery:'برای آزادسازی قرنطینه، خط اصلی پل را وارد کنید',confirmFinal:'آخرین پل واجد شرایط حذف شود؟',testSelected:'آزمایش انتخاب‌شده',rotate:'تعویض',refreshWorker:'نوسازی'});
+Object.assign(en,{username:'Username',password:'Password',loginFailed:'Invalid username or password',sessionExpired:'Session expired. Please sign in again.',secureRequired:'Use HTTPS or a localhost SSH tunnel to sign in',skipContent:'Skip to content',logout:'Sign out',process:'Process',cgroup:'Container group',reconciliation:'Reconciliation',handle_present:'Process handle present',succeeded:'Succeeded',failed:'Failed',stopped:'Stopped',bootstrapping:'Bootstrapping',untested:'Untested',timeout:'Timed out',connection_failure:'Connection failed',testingState:'Connectivity',degraded:'Degraded',recovering:'Recovering',network_health:'Network health',default_worker:'Default worker',custom_worker:'Custom worker',dns_adapter:'DNS adapter',gateway:'Gateway',lifecycle:'Lifecycle',adapter:'Adapter',recovery:'Recovery',connectivity:'Connectivity',transition:'Transition',failure:'Failure',ready:'Ready',restart_attempted:'Restart attempted',handle_absent:'Process handle absent',dns_timeout:'DNS timeout',invalid_dns_response:'Invalid DNS response',prohibited_address:'Prohibited address',empty_dns_response:'Empty DNS response',upstream_socks_failure:'Upstream SOCKS failure',worker_unavailable:'Worker unavailable',cancellation:'Cancelled',yes:'Enabled',no:'Disabled',available:'Available'});
+Object.assign(fa,{username:'نام کاربری',password:'گذرواژه',loginFailed:'نام کاربری یا گذرواژه نادرست است',sessionExpired:'نشست پایان یافته است. دوباره وارد شوید.',secureRequired:'برای ورود از HTTPS یا تونل SSH محلی استفاده کنید',skipContent:'رفتن به محتوا',logout:'خروج',process:'فرایند',cgroup:'گروه کانتینر',reconciliation:'همگام‌سازی مسیر',handle_present:'دستگیرهٔ فرایند موجود است',succeeded:'موفق',failed:'ناموفق',stopped:'متوقف',bootstrapping:'در حال راه‌اندازی',untested:'آزمایش‌نشده',timeout:'مهلت پایان یافت',connection_failure:'خطای اتصال',testingState:'وضعیت اتصال',degraded:'اختلال جزئی',recovering:'در حال بازیابی',network_health:'سلامت شبکه',default_worker:'کارگر پیش‌فرض',custom_worker:'کارگر سفارشی',dns_adapter:'مبدل DNS',gateway:'درگاه',lifecycle:'چرخهٔ کار',adapter:'مبدل',recovery:'بازیابی',connectivity:'اتصال',transition:'تغییر وضعیت',failure:'خطا',ready:'آماده',restart_attempted:'تلاش برای راه‌اندازی مجدد',handle_absent:'دستگیرهٔ فرایند موجود نیست',dns_timeout:'پایان مهلت DNS',invalid_dns_response:'پاسخ نامعتبر DNS',prohibited_address:'نشانی غیرمجاز',empty_dns_response:'پاسخ خالی DNS',upstream_socks_failure:'خطای SOCKS بالادستی',worker_unavailable:'کارگر در دسترس نیست',cancellation:'لغوشده',yes:'فعال',no:'غیرفعال',available:'در دسترس'});
+const settingLabels={health_check_seconds:['Health check interval (seconds)','فاصلهٔ بررسی سلامت (ثانیه)'],failure_threshold:['Consecutive failure threshold','آستانهٔ خطاهای پیاپی'],slow_latency_ms:['Slow latency threshold (ms)','آستانهٔ تأخیر زیاد (میلی‌ثانیه)'],excellent_latency_ms:['Excellent latency threshold (ms)','آستانهٔ تأخیر عالی (میلی‌ثانیه)'],slow_checks_threshold:['Slow checks threshold','آستانهٔ بررسی‌های کند'],recovery_success_checks:['Recovery success checks','تعداد بررسی‌های موفق برای بازیابی'],bootstrap_timeout_seconds:['Bootstrap timeout (seconds)','مهلت راه‌اندازی (ثانیه)'],auto_remove_low_score:['Automatic quarantine','قرنطینهٔ خودکار'],auto_remove_min_tests:['Minimum quarantine tests','حداقل آزمایش‌های قرنطینه'],auto_remove_below_score:['Quarantine score threshold','آستانهٔ امتیاز قرنطینه'],tester_interval_seconds:['Tester interval (seconds)','فاصلهٔ آزمایشگر (ثانیه)'],bridge_cooldown_seconds:['Bridge cooldown (seconds)','فاصلهٔ انتظار پل (ثانیه)'],automatic_rotation:['Automatic rotation','چرخش خودکار'],selection_strategy:['Selection strategy','روش انتخاب'],restart_cooldown_seconds:['Restart cooldown (seconds)','فاصلهٔ راه‌اندازی مجدد (ثانیه)'],custom_serving_workers:['Serving worker count','تعداد کارگر سرویس'],custom_tester_workers:['Tester worker count','تعداد کارگر آزمایش'],network_identity_id:['Network identifier','شناسهٔ شبکه'],network_probe_destinations:['Direct network probe destinations','نشانی‌های بررسی مستقیم شبکه'],quarantine_retest_interval_seconds:['Quarantine retest interval (seconds)','فاصلهٔ آزمایش مجدد قرنطینه (ثانیه)'],dns_query_timeout_seconds:['DNS query timeout (seconds)','مهلت پرس‌وجوی DNS (ثانیه)'],dns_resolution_timeout_seconds:['Total DNS resolution timeout (seconds)','مهلت کل پاسخ DNS (ثانیه)'],tor_socks_connect_timeout_seconds:['Tor SOCKS connection timeout (seconds)','مهلت اتصال SOCKS تور (ثانیه)'],tor_socks_handshake_timeout_seconds:['Tor SOCKS handshake timeout (seconds)','مهلت دست‌دهی SOCKS تور (ثانیه)'],worker_connectivity_probe_timeout_seconds:['Worker connectivity probe timeout (seconds)','مهلت آزمایش اتصال کارگر (ثانیه)']};
+const settingLabel=key=>settingLabels[key]?.[lang==='fa'?1:0]||t('unknown');
+function settingInput(key,v){const value=String(v.configured??'');const textValue=['network_identity_id','network_probe_destinations','selection_strategy'].includes(key);if(!textValue&&(value==='true'||value==='false'))return `<select class="control" id="${esc(key)}" name="${esc(key)}"><option value="true" ${value==='true'?'selected':''}>${t('yes')}</option><option value="false" ${value==='false'?'selected':''}>${t('no')}</option></select>`;if(!textValue&&/^[0-9]+$/.test(value))return `<input class="control" id="${esc(key)}" name="${esc(key)}" type="number" min="0" dir="ltr" value="${esc(value)}">`;return `<input class="control" id="${esc(key)}" name="${esc(key)}" type="text" dir="ltr" value="${esc(value)}">`;}
+Object.assign(en,{vlessTitle:'VLESS client configuration',vlessListenerNotice:'Listener reachability is unverified. Client credentials are hidden until requested.',vlessIntro:'Advertised client settings do not change the gateway listener.',vlessAddress:'Destination address',vlessPort:'External port',vlessSni:'TLS server name',vlessPortHint:'Leave blank to use the listener port.',vlessSniHint:'Use a name covered by the TLS certificate.',vlessApply:'Update client settings',vlessReveal:'Reveal UUID and URI',vlessHide:'Hide UUID and URI',vlessCopy:'Copy VLESS URI',vlessRotate:'Generate or rotate UUID',vlessConfirm:'Generate a new UUID? Existing client configurations may stop working.',vlessCopied:'VLESS URI copied.',vlessRotated:'UUID updated. Existing client configurations may stop working.',vlessUnavailable:'VLESS configuration is unavailable or unsupported.',vlessAuth:'Sign in to access VLESS client credentials.',vlessError:'Could not update VLESS configuration.',vlessValidationFailed:'Xray rejected the configuration; no change was applied.',vlessStorageFailed:'The configuration could not be saved.',vlessRestored:'Activation failed; the previous configuration was restored.',vlessValidation:'Check the address, port and TLS server name.',vlessRollback:'Rotation failed; check the gateway before retrying.',vlessCopyError:'Could not copy the VLESS URI.',vlessTransport:'Transport',vlessSecurity:'Security',vlessAlpn:'TLS ALPN',vlessFlow:'Flow',vlessProcess:'Gateway process',vlessScenarios:'Localhost reaches this host or an SSH tunnel. For LAN, use the gateway’s LAN address. For Nginx, use its external address and port; the TLS name must match the certificate.',vlessAdvertised:'Advertised client values',vlessListener:'Actual configured listeners are listed above.',vlessUuid:'Client UUID',vlessUri:'VLESS URI'});
+Object.assign(fa,{vlessTitle:'پیکربندی کلاینت VLESS',vlessListenerNotice:'دسترس‌پذیری شنونده تأیید نشده است. اطلاعات کلاینت تا زمان درخواست پنهان می‌ماند.',vlessIntro:'مقادیر اعلام‌شده به کلاینت، درگاه شنونده را تغییر نمی‌دهند.',vlessAddress:'نشانی مقصد',vlessPort:'درگاه بیرونی',vlessSni:'نام سرور TLS',vlessPortHint:'برای استفاده از درگاه شنونده، خالی بگذارید.',vlessSniHint:'نامی وارد کنید که در گواهی TLS پوشش داده شده است.',vlessApply:'به‌روزرسانی تنظیمات کلاینت',vlessReveal:'نمایش UUID و پیوند',vlessHide:'پنهان‌کردن UUID و پیوند',vlessCopy:'کپی پیوند VLESS',vlessRotate:'ایجاد یا تعویض UUID',vlessConfirm:'UUID جدید ایجاد شود؟ پیکربندی کلاینت‌های فعلی ممکن است دیگر کار نکند.',vlessCopied:'پیوند VLESS کپی شد.',vlessRotated:'UUID تغییر کرد. پیکربندی کلاینت‌های فعلی ممکن است دیگر کار نکند.',vlessUnavailable:'پیکربندی VLESS در دسترس نیست یا پشتیبانی نمی‌شود.',vlessAuth:'برای دسترسی به اطلاعات کلاینت VLESS وارد شوید.',vlessError:'به‌روزرسانی پیکربندی VLESS ناموفق بود.',vlessValidationFailed:'پیکربندی توسط Xray رد شد؛ تغییری اعمال نشد.',vlessStorageFailed:'ذخیرهٔ پیکربندی ناموفق بود.',vlessRestored:'فعال‌سازی ناموفق بود؛ پیکربندی قبلی بازگردانده شد.',vlessValidation:'نشانی، درگاه و نام سرور TLS را بررسی کنید.',vlessRollback:'تعویض ناموفق بود؛ پیش از تلاش مجدد درگاه را بررسی کنید.',vlessCopyError:'کپی پیوند VLESS ناموفق بود.',vlessTransport:'انتقال',vlessSecurity:'امنیت',vlessAlpn:'ALPN در TLS',vlessFlow:'جریان',vlessProcess:'فرایند درگاه',vlessScenarios:'نشانی محلی به همین میزبان یا تونل SSH می‌رسد. برای شبکهٔ محلی از نشانی درگاه استفاده کنید. برای Nginx نشانی و درگاه بیرونی آن را وارد کنید؛ نام TLS باید با گواهی مطابقت داشته باشد.',vlessAdvertised:'مقادیر اعلام‌شده به کلاینت',vlessListener:'شنونده‌های پیکربندی‌شده در بالا آمده‌اند.',vlessUuid:'UUID کلاینت',vlessUri:'پیوند VLESS'});
+let lang=localStorage.getItem('chetor-language')||'en',page='overview',theme=localStorage.getItem('chetor-theme')||'dark',query='',filter='all',stateFilter='all',expanded=null;
+const selectedBridges=new Set();
+const vless={phase:'idle',result:null,revealed:false,error:'',address:'127.0.0.1',port:'',serverName:'',epoch:0};
+const pages=['overview','workers','bridges','connections','diagnostics','settings'];
+const state={authenticated:false,authless:!window.ChetorAuthenticationRequired,combined:null,legacy:null,settings:null,events:[],mode:null,connection:'loading',running:false,controller:null,lastFrame:0,version:0};
+const t=k=>(lang==='fa'?fa:en)[k]||k;
+const esc=x=>String(x??'—').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const fmt=v=>v==null?'—':esc(v);
+const latency=v=>v==null?'—':`${esc(v)} ms`;
+const eligible=v=>v==null?t('unknown'):v?t('eligibleLabel'):t('notEligible');
+const showNotice=(message,bad=false)=>{const n=document.getElementById('notice');n.textContent=message;n.className=bad?'danger':'';};
+const heading=(title,desc)=>`<div class="heading"><div><div class="eyebrow">${t('workspace')} / ${t(page)}</div><h1>${t(title)}</h1><p>${t(desc)}</p></div><span class="meta">${t('updated')}</span></div>`;
+const status=x=>`<span class="status ${['starting','bootstrapping','recovering'].includes(x)?'warn':['failed','connection_failure','timeout','quarantined'].includes(x)?'bad':['disabled','unavailable','unknown','untested','stopped'].includes(x)?'off':''}">${esc(t(x||'unknown'))}</span>`;
+function nav(){document.documentElement.lang=lang;document.documentElement.dir=lang==='fa'?'rtl':'ltr';document.documentElement.dataset.theme=theme;document.getElementById('nav').innerHTML=pages.map(p=>`<button class="tab ${page===p?'active':''}" data-page="${p}" ${page===p?'aria-current="page"':''}>${t(p)}</button>`).join('');document.querySelectorAll('[data-i]').forEach(x=>x.textContent=t(x.dataset.i));document.getElementById('connection-state').textContent=t(state.connection);document.getElementById('connection-state').dataset.state=state.connection;}
+async function request(path,options={}){const headers=new Headers(options.headers||{});if(options.method&&options.method!=='GET')headers.set('X-CHETOR-CSRF','1');const response=await fetch(path,{...options,headers,credentials:'same-origin',cache:'no-store'});if(response.status===401){clearSession();document.getElementById('login-error').textContent=t('sessionExpired');throw Error(t('sessionExpired'));}return response;}
+async function json(path,options={}){const response=await request(path,options);const value=await response.json();if(!response.ok)throw Error(value.error||`HTTP ${response.status}`);return value;}
+async function refresh(){
+  const version=state.version;
+  try{
+    const response=await request('/api/v2/status');
+    if(version!==state.version)return false;
+    if(response.status===404){state.mode='standalone';state.combined=null;}
+    else{if(!response.ok)throw Error(`HTTP ${response.status}`);const combined=await response.json();if(version!==state.version)return false;state.mode='combined';state.combined=combined;}
+    const legacy=await json('/api/status');if(version!==state.version)return false;state.legacy=legacy;
+    for(const id of selectedBridges)if(!(legacy.bridges||[]).some(b=>b.id===id))selectedBridges.delete(id);
+    if(state.mode==='standalone'){state.settings=Object.fromEntries(Object.entries(legacy.settings||{}).map(([k,v])=>[k,{configured:String(v),effective_custom:String(v),effective_default:null,restart_required:null}]));state.events=[];}
+    if(state.mode==='combined'){
+      const [settings,diagnostics]=await Promise.allSettled([json('/api/v2/settings'),json('/api/v2/diagnostics')]);
+      if(version!==state.version)return false;
+      state.settings=settings.status==='fulfilled'?settings.value.settings:null;state.events=diagnostics.status==='fulfilled'?diagnostics.value.events:[];
     }
-    entry.row.classList.toggle('selected', state.selected.has(bridge.id));
-    const checkbox = entry.row.querySelector('[data-bridge-id]');
-    if (checkbox) checkbox.checked = state.selected.has(bridge.id);
-  }
-  const orderedRows = items.map(item => state.rows.get(item.id).row);
-  const currentOrder = [...body.querySelectorAll('[data-bridge-row]')].map(row => row.dataset.bridgeRow);
-  const desiredOrder = items.map(item => item.id);
-  if (currentOrder.join('\0') !== desiredOrder.join('\0')) {
-    const activeRow = document.activeElement?.closest?.('[data-bridge-row]');
-    if (activeRow && body.contains(activeRow)) state.pendingBridgeOrder = desiredOrder;
-    else { for (const row of orderedRows) body.append(row); state.pendingBridgeOrder = null; }
-  }
-  const visible = items.filter(item => state.selected.has(item.id)).length;
-  const master = $('#select-visible'); if (master) { master.checked = items.length > 0 && visible === items.length; master.indeterminate = visible > 0 && visible < items.length; }
-  updateSelectionCount();
+    state.connection='connected';
+    const notice=document.getElementById('notice');if([en.loginFailed,fa.loginFailed,en.sessionExpired,fa.sessionExpired].includes(notice.textContent))showNotice('');
+    render();return true;
+  }catch(e){if(version!==state.version)return false;state.connection=state.legacy?'stale':'offline';render();showNotice(e.message,true);return false;}
 }
-function bridgeRowHtml(bridge) {
-  const history = (bridge.latency_history || []).filter(item => item.latency_ms != null);
-  const average = bridge.avg_latency_ms == null ? t('unavailable') : `${num(Math.round(bridge.avg_latency_ms))} ms`;
-  const mode = bridge.transport_mode ? `<small>${html(t('transportMode'))}: ${html(bridge.transport_mode)}</small>` : '';
-  const tunnel = bridge.webtunnel_host ? `<small>${html(t('webTunnelHost'))}: <span dir="ltr">${html(bridge.webtunnel_host)}</span></small>` : '';
-  const diagnostic = `<details class="bridge-history" data-bridge-details="${html(bridge.id)}" ${state.expandedBridges.has(bridge.id) ? 'open' : ''}><summary>${history.length ? `${num(history.length)} · ${html(t('bridgeHistory'))}` : html(t('latencyUnavailable'))}</summary><ol>${history.map(item => `<li>${num(item.latency_ms)} ms · ${fmtEpoch(item.at)}</li>`).join('')}</ol><small>${html(t('reliability'))}: ${num(Math.round((bridge.connectivity_reliability || 0) * 100))}% · ${html(t('bootstrap'))}: ${num(Math.round((bridge.bootstrap_reliability || 0) * 100))}% · ${html(t('failures'))}: ${num(bridge.failure_streak || 0)}</small></details>`;
-  const rankClass = ['C','F'].includes(bridge.rank) ? bridge.rank.toLowerCase() : '';
-  return `<td class="select-cell"><input class="bridge-check" type="checkbox" data-bridge-id="${html(bridge.id)}" aria-label="${html(t('select'))} ${html(bridge.short_id)}"></td><td><span class="bridge-id">${html(bridge.short_id)}</span></td><td><span class="bridge-host" dir="ltr">${html(bridge.endpoint_host)}:${num(bridge.endpoint_port)}</span>${tunnel}</td><td><span class="transport-label">${html(transportLabel(bridge.type))}</span>${mode}<small>${html(t('hiddenCredentials'))}</small></td><td><span class="rank-badge ${rankClass}">${html(bridge.rank)}</span><span class="latency-main">${num(bridge.score)}/100</span><small>${num(Number(bridge.rank_score || 0).toFixed(1))} ${html(t('weighted'))}</small></td><td><span class="latency-main">${average}</span>${diagnostic}</td><td>${num(bridge.successes)} / ${num((bridge.connection_failures || 0) + (bridge.bootstrap_failures || 0))}<small>${num(bridge.tester_tests)} ${html(t('testerTests'))}</small></td><td>${num(Math.round((bridge.bootstrap_reliability || 0) * 100))}% ${html(t('bootstrapReliability'))}<small>${num(Math.round((bridge.connectivity_reliability || 0) * 100))}% ${html(t('connectivityReliability'))}</small></td><td>${fmtEpoch(bridge.last_test)}<small>${html(bridge.result || t('unavailable'))}</small></td><td>${bridge.assigned_worker == null ? '—' : `Tor ${num(bridge.assigned_worker)}`}</td><td><div class="bridge-row-actions">${button(t('testCandidate'), `test-bridge:${bridge.id}`, 'small')}${button(t('removeCandidate'), `remove-bridge:${bridge.id}`, 'small danger')}</div></td>`;
+let legacyRefreshTimer;
+function scheduleLegacyRefresh(){if(legacyRefreshTimer)return;const version=state.version;legacyRefreshTimer=setTimeout(async()=>{legacyRefreshTimer=null;try{const legacy=await json('/api/status');if(version!==state.version)return;state.legacy=legacy;if(!['INPUT','TEXTAREA','SELECT'].includes(document.activeElement?.tagName))render();}catch(_){if(version!==state.version)return;state.connection='stale';render();}},1000);}
+function parseFrames(chunk,apply){let index;while((index=chunk.search(/\r?\n\r?\n/))>=0){const frame=chunk.slice(0,index),sep=chunk.slice(index).match(/^\r?\n\r?\n/)[0];chunk=chunk.slice(index+sep.length);let event='',data='';for(const line of frame.split(/\r?\n/)){if(line.startsWith('event:'))event=line.slice(6).trim();if(line.startsWith('data:'))data+=line.slice(5).trimStart();}apply(event,data);}return chunk;}
+async function live(){if(state.running)return;state.running=true;const version=++state.version;while(state.version===version&&(state.authenticated||state.authless)){const controller=new AbortController();state.controller=controller;try{const response=await request(state.mode==='combined'?'/api/v2/events':'/api/events',{headers:{Accept:'text/event-stream'},signal:controller.signal});if(!response.ok||!response.body)throw Error('Stream unavailable');const reader=response.body.getReader(),decoder=new TextDecoder();let buffer='';state.lastFrame=Date.now();const timer=setInterval(()=>{if(Date.now()-state.lastFrame>45000)controller.abort();},5000);try{while(true){const {value,done}=await reader.read();if(state.version!==version)break;if(done)throw Error('Stream closed');state.lastFrame=Date.now();buffer+=decoder.decode(value,{stream:true});buffer=parseFrames(buffer,(event,data)=>{if(event==='sync'||event==='state'){try{const snapshot=JSON.parse(data);if(state.mode==='combined'){state.combined=snapshot;scheduleLegacyRefresh();}else state.legacy=snapshot;state.connection='connected';if(!['INPUT','TEXTAREA','SELECT'].includes(document.activeElement?.tagName))render();}catch(_){}}});}}finally{clearInterval(timer);reader.cancel().catch(()=>{});}}catch(_){if(state.version!==version)break;state.connection='stale';render();await new Promise(r=>setTimeout(r,2000));await refresh();}}if(state.version===version)state.running=false;}
+function clearSession(){clearVless();document.getElementById('main').innerHTML='';state.version++;clearTimeout(legacyRefreshTimer);legacyRefreshTimer=null;state.controller?.abort();state.authenticated=false;state.combined=null;state.legacy=null;state.connection='offline';state.running=false;document.getElementById('app').hidden=true;document.getElementById('login').hidden=false;document.getElementById('password').value='';}
+async function logout(){try{await request('/api/web/logout',{method:'POST'});}catch(_){}clearSession();}
+function sparkline(history){const points=(history||[]).filter(x=>x.success&&x.latency_ms!=null).slice(-12).map(x=>x.latency_ms);if(points.length<2)return '';const max=Math.max(...points,1);return `<svg class="spark" viewBox="0 0 74 25" aria-hidden="true"><polyline points="${points.map((v,i)=>`${1+i*72/(points.length-1)},${23-v/max*20}`).join(' ')}"/></svg>`;}
+function defaults(){const workers=state.combined?.default_workers;if(!workers)return `<div class="section"><h2>${t('defaultWorkers')}</h2><p>${t('unavailable')}</p></div>`;return `<div class="section"><div class="section-head"><div><h2>${t('defaultWorkers')}</h2><p>${t('defaultDesc')}</p></div></div><div class="table-wrap"><table><thead><tr><th>${t('worker')}</th><th>${t('state')}</th><th>${t('recentLatency')}</th><th>${t('eligibility')}</th><th>${t('power')}</th></tr></thead><tbody>${workers.map(w=>`<tr><td class="worker-name" dir="ltr">${esc(w.id)}${w.state==='unavailable'?`<small>${t('ampNote')}</small>`:''}</td><td>${status(w.state)}${['starting','bootstrapping'].includes(w.state)?`<div class="progress" role="progressbar" aria-label="${t('bootstrap')}" aria-valuenow="${Number(w.bootstrap_percent)||0}" aria-valuemin="0" aria-valuemax="100"><span style="width:${Math.min(100,Math.max(0,Number(w.bootstrap_percent)||0))}%"></span></div><small>${fmt(w.bootstrap_percent)}%</small>`:''}<small class="state-detail">${t('testingState')}: ${esc(t(w.connectivity||'unknown'))}</small></td><td dir="ltr">${latency(w.latency_ms)} ${sparkline(w.measurements)}</td><td>${eligible(w.reconciled_eligibility)}</td><td><input class="switch" type="checkbox" data-worker="${esc(w.id)}" aria-label="${esc(w.id)} ${t('power')}" ${w.configured_enabled?'checked':''} ${w.id==='snowflake-amp'||w.state==='unavailable'||w.configured_enabled==null?'disabled':''}></td></tr>`).join('')}</tbody></table></div></div>`;}
+function custom(){const workers=state.combined?.custom_workers||state.legacy?.workers||[];return `<div class="section"><div class="section-head"><div><h2>${t('customWorkers')}</h2><p>${t('customDesc')}</p></div>${state.legacy?.pool_can_initialize?`<button class="outline" data-action="initialize">${t('initialize')}</button>`:''}</div><div class="table-wrap"><table><thead><tr><th>${t('worker')}</th><th>${t('state')}</th><th>${t('assigned')}</th><th>${t('latency')}</th><th>${t('eligibility')}</th><th>${t('actions')}</th></tr></thead><tbody>${workers.map(w=>`<tr><td>${esc(t(w.role||'worker'))} <span dir="ltr">${fmt(w.id)}</span></td><td>${status(w.connectivity||w.reliability_state||'unknown')}</td><td dir="ltr">${fmt(w.bridge_id)}</td><td dir="ltr">${latency(w.latency_ms)}</td><td>${eligible(w.reconciled_eligibility)}</td><td>${w.role==='tester'||(!w.role&&w.id>(state.legacy?.pool_required||0))?'—':`<button class="link" data-refresh-worker="${esc(w.id)}">${t('refreshWorker')}</button> <button class="link" data-rotate-worker="${esc(w.id)}">${t('rotate')}</button>`}</td></tr>`).join('')}</tbody></table>${workers.length?'':`<div class="empty">${t('noWorkers')}</div>`}</div></div>`;}
+function events(){return `<div class="side-block">${state.events.length?state.events.slice(-20).reverse().map(e=>`<div class="event">${esc(t(e.source))} · ${esc(t(e.category))} · ${esc(t(e.detail))}<small dir="ltr">${fmt(e.worker)} ${e.timestamp?new Date(e.timestamp*1000).toLocaleString(lang==='fa'?'fa':'en'):''}</small></div>`).join(''):`<p>${t('noEvents')}</p>`}</div>`;}
+function overview(){const g=state.combined?.gateway,network=state.combined?.direct_network_health,r=state.combined?.resources;return `${heading('overviewTitle','overviewDesc')}<div class="summary"><div><span class="eyebrow">${t('gateway')}</span><strong>${esc(t(g?.xray_process||'unknown'))}</strong><small>${t('reconciliation')}: ${esc(t(g?.reconciliation||'unknown'))}</small></div><div><span class="eyebrow">${t('eligible')}</span><strong>${g?.eligible_workers==null?'—':g.eligible_workers.length}</strong><small>${t('pool')}</small></div><div><span class="eyebrow">${t('network')}</span><strong>${esc(t(network?.state||'unknown'))}</strong><small>${t('networkDetail')}</small></div><div><span class="eyebrow">${t('memory')}</span><strong dir="ltr">${r?.memory_bytes==null?'—':Math.round(r.memory_bytes/1048576)+' MiB'}</strong><small>${esc(t(r?.memory_scope||'unknown'))}</small></div></div><div class="layout"><div>${defaults()}${custom()}</div><aside><div class="section"><div class="section-head"><h2>${t('recent')}</h2><button class="link" data-page="diagnostics">${t('view')}</button></div>${events()}</div></aside></div>`;}
+function inventory(){const all=state.legacy?.bridges||[];const list=all.filter(b=>(b.short_id||b.id||'').toLowerCase().includes(query.toLowerCase())&&(filter==='all'||b.type===filter)&&(stateFilter==='all'||(stateFilter==='quarantined'?b.rejected:!b.rejected)));const types=[...new Set(all.map(b=>b.type).filter(Boolean))];return `${heading('inventory','inventoryDesc')}<div class="toolbar"><input id="search" class="control" placeholder="${t('search')}" aria-label="${t('search')}" value="${esc(query)}"><select id="transport" class="control"><option value="all">${t('all')}</option>${types.map(x=>`<option value="${esc(x)}" ${filter===x?'selected':''}>${esc(x)}</option>`).join('')}</select><select id="stateFilter" class="control"><option value="all">${t('allStates')}</option><option value="healthy" ${stateFilter==='healthy'?'selected':''}>${t('healthy')}</option><option value="quarantined" ${stateFilter==='quarantined'?'selected':''}>${t('quarantined')}</option></select><button class="outline" data-action="test-all">${t('testAll')}</button><button class="outline" data-action="test-selected" ${selectedBridges.size?'':'disabled'}>${t('testSelected')} (${selectedBridges.size})</button><button class="outline" data-action="tester-toggle">${t('pauseTester')}</button></div><form id="bridge-import"><label for="bridge-lines">${t('import')}</label><textarea class="control" id="bridge-lines" rows="3" autocomplete="off"></textarea><button class="outline">${t('import')}</button></form><div class="table-wrap"><table><thead><tr><th>${t('bridge')}</th><th>${t('transport')}</th><th>${t('rank')}</th><th>${t('state')}</th><th>${t('latency')}</th><th>${t('actions')}</th></tr></thead><tbody>${list.map(b=>`<tr><td dir="ltr"><input type="checkbox" data-select-bridge="${esc(b.id)}" aria-label="${esc(b.short_id)}" ${selectedBridges.has(b.id)?'checked':''}> ${esc(b.short_id)}</td><td dir="ltr">${esc(b.type)}</td><td>${fmt(b.rank)}</td><td>${status(b.rejected?'quarantined':b.result||'unknown')}</td><td dir="ltr">${latency(b.avg_latency_ms)}</td><td><button class="link" data-expand="${esc(b.id)}" aria-expanded="${expanded===b.id}">${t('details')}</button></td></tr>${expanded===b.id?`<tr><td colspan="6"><div class="detail"><div class="detail-grid"><div>${t('reliability')}<b>${b.connectivity_reliability==null?'—':Math.round(b.connectivity_reliability*100)+'%'}</b></div><div>${t('assigned')}<b>${fmt(b.assigned_worker)}</b></div><div>${t('lastTest')}<b>${b.last_test?new Date(b.last_test*1000).toLocaleString(lang==='fa'?'fa':'en'):'—'}</b></div><div>${t('history')}<b>${fmt(b.completed_tests)}</b></div></div><button class="outline" data-bridge-test="${esc(b.id)}">${t('test')}</button> <button class="outline" data-bridge-remove="${esc(b.id)}">${t('remove')}</button>${b.rejected?` <button class="outline" data-bridge-recover="${esc(b.id)}">${t('recover')||'Recover'}</button>`:''}</div></td></tr>`:''}`).join('')}</tbody></table>${list.length?'':`<div class="empty">${t('noResults')}</div>`}</div>`;}
+function clearVless(){vless.epoch++;vless.result=null;vless.revealed=false;vless.error='';vless.phase='idle';}
+function vlessError(message){if(['unavailable','unsupported configuration'].includes(message))return 'vlessUnavailable';if(['invalid address','invalid port','invalid server name','invalid request'].includes(message))return 'vlessValidation';if(message==='validation failed')return 'vlessValidationFailed';if(message==='storage failure')return 'vlessStorageFailed';if(message==='activation failed; previous configuration restored')return 'vlessRestored';if(message?.includes('rollback'))return 'vlessRollback';return 'vlessError';}
+async function loadVless(options=null){
+  if(state.mode!=='combined'||state.authless){clearVless();vless.phase='unavailable';vless.error=state.authless?'vlessAuth':'vlessUnavailable';if(page==='connections')render();return;}
+  const epoch=++vless.epoch;vless.result=null;vless.revealed=false;vless.error='';vless.phase='loading';if(page==='connections')render();
+  try{const response=await request('/api/v2/vless',options?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(options)}:{});const data=await response.json();if(!response.ok)throw Error(data.error||'unavailable');if(epoch!==vless.epoch||page!=='connections')return;vless.result=data;vless.phase='ready';}
+  catch(error){if(epoch!==vless.epoch||page!=='connections')return;vless.phase=['unavailable','unsupported configuration'].includes(error.message)?'unavailable':'error';vless.error=vlessError(error.message);}
+  if(epoch===vless.epoch&&page==='connections')render();
 }
-function updateSelectionCount() {
-  const count = $('#selected-count');
-  if (count) count.textContent = `${num(state.selected.size)} ${t('selected')}`;
-  const master = $('#select-visible');
-  if (master && state.data) { const visible = ChetorUiUtils.filterBridges(state.data.bridges || [], state.filter); const selected = visible.filter(item => state.selected.has(item.id)).length; master.checked = visible.length > 0 && selected === visible.length; master.indeterminate = selected > 0 && selected < visible.length; }
-}
-function bindBridgeControls() {
-  const search = $('#bridge-search'); search.value = state.filter.query;
-  search.addEventListener('input', () => { state.filter.query = search.value; renderBridgeTable(); });
-  const transport = $('#transport-filter'); transport.value = state.filter.transport;
-  transport.addEventListener('change', () => { state.filter.transport = transport.value; renderBridgeTable(); });
-  const rank = $('#rank-filter'); rank.value = state.filter.rank;
-  rank.addEventListener('change', () => { state.filter.rank = rank.value; renderBridgeTable(); });
-  const sort = $('#bridge-sort'); sort.value = state.filter.sort;
-  sort.addEventListener('change', () => { state.filter.sort = sort.value; renderBridgeTable(); });
-  $('#bridge-rows').addEventListener('change', event => {
-    const checkbox = event.target.closest('[data-bridge-id]'); if (!checkbox) return;
-    ChetorBridgeSelection.set(state.selected, checkbox.dataset.bridgeId, checkbox.checked);
-    checkbox.closest('tr').classList.toggle('selected', checkbox.checked); updateSelectionCount();
-  });
-  $('#select-visible').addEventListener('change', event => {
-    ChetorUiUtils.filterBridges(state.data?.bridges || [], state.filter).forEach(item => ChetorBridgeSelection.set(state.selected, item.id, event.target.checked));
-    renderBridgeTable();
-  });
-  $('#bridge-rows').addEventListener('toggle', event => { const details = event.target.closest('[data-bridge-details]'); if (!details) return; if (details.open) state.expandedBridges.add(details.dataset.bridgeDetails); else state.expandedBridges.delete(details.dataset.bridgeDetails); }, true);
-  $('#bridge-rows').addEventListener('focusout', event => {
-    const row = event.target.closest('[data-bridge-row]'); if (!row) return;
-    queueMicrotask(() => {
-      if (row.contains(document.activeElement)) return;
-      const entry = state.rows.get(row.dataset.bridgeRow);
-      if (entry?.pending) { const latest = entry.pending; entry.pending = null; entry.row.innerHTML = bridgeRowHtml(latest); entry.fingerprint = JSON.stringify(latest); }
-      const body = $('#bridge-rows');
-      if (state.pendingBridgeOrder && body && !body.contains(document.activeElement?.closest?.('[data-bridge-row]'))) {
-        for (const id of state.pendingBridgeOrder) { const pending = state.rows.get(id); if (pending && body.contains(pending.row)) body.append(pending.row); }
-        state.pendingBridgeOrder = null;
-      }
-      renderBridgeTable();
-    });
-  });
-}
-function bindLogControls() {
-  $('#log-search').addEventListener('input', event => { state.logFilter.query = event.target.value; renderLogRows(); });
-  $('#log-source').value = state.logFilter.source;
-  $('#log-source').addEventListener('change', event => { state.logFilter.source = event.target.value; renderLogRows(); });
-}
-function renderLogRows() {
-  const body = $('#log-rows'); if (!body) return;
-  const query = state.logFilter.query.toLowerCase();
-  const items = (state.data?.events || []).map((text, index) => ({ id: index, text: safeLogText(text) }))
-    .filter(item => !query || item.text.toLowerCase().includes(query));
-  body.replaceChildren();
-  for (const item of items) {
-    const row = document.createElement('tr');
-    row.innerHTML = `<td>${html(t('timestampUnavailable'))}</td><td><span class="severity status-info">${html(t('unclassified'))}</span></td><td>${html(t('sourceManager'))}</td><td class="event-main">${html(item.text)}</td>`;
-    body.append(row);
-  }
-  if (!items.length) { const row = document.createElement('tr'); row.innerHTML = `<td colspan="4" class="empty-state">${html(t('noEvents'))}</td>`; body.append(row); }
-}
-function renderSettingsForm() {
-  const form = $('#settings-form'); if (!form || !state.data?.settings || state.dirtySettings) return;
-  const settings = state.data.settings;
-  for (const [key] of SETTING_FIELDS) if (form.elements[key] && document.activeElement !== form.elements[key]) form.elements[key].value = settings[key];
-  for (const key of ['auto_remove_low_score','automatic_rotation']) if (form.elements[key] && document.activeElement !== form.elements[key]) form.elements[key].checked = settings[key];
-  if (form.elements.selection_strategy && document.activeElement !== form.elements.selection_strategy) form.elements.selection_strategy.value = settings.selection_strategy;
-}
-function bindSettingsForm() {
-  const form = $('#settings-form');
-  form.addEventListener('input', () => { state.dirtySettings = true; });
-  form.addEventListener('change', () => { state.dirtySettings = true; });
-  form.addEventListener('submit', async event => { event.preventDefault(); await saveSettings(form); });
-  renderSettingsForm();
-}
-function updateOverview() {
-  if (state.view !== 'overview') return;
-  const active = document.activeElement;
-  const focusedWorkerSummary = active?.dataset?.workerSummary;
-  for (const item of $$('[data-worker-details][open]')) state.expandedWorkers.add(Number(item.dataset.workerDetails));
-  for (const item of $$('[data-worker-details]:not([open])')) state.expandedWorkers.delete(Number(item.dataset.workerDetails));
-  const focusAction = active?.dataset?.action;
-  const selectionStart = active && 'selectionStart' in active ? active.selectionStart : null;
-  $('#view-root').innerHTML = renderOverview();
-  if (focusAction) {
-    const replacement = $(`[data-action="${CSS.escape(focusAction)}"]`);
-    replacement?.focus({ preventScroll: true });
-    if (selectionStart != null && replacement?.setSelectionRange) replacement.setSelectionRange(selectionStart, selectionStart);
-  } else if (focusedWorkerSummary) {
-    $(`[data-worker-summary="${CSS.escape(focusedWorkerSummary)}"]`)?.focus({ preventScroll: true });
-  }
-}
-function updateVisibleData() {
-  if (state.view === 'overview') updateOverview();
-  else if (state.view === 'bridges') renderBridgeTable();
-  else if (state.view === 'logs') renderLogRows();
-  else renderSettingsForm();
-  const healthy = state.data?.healthy_workers;
-  $('#sidebar-health').textContent = healthy == null ? t('unavailable') : `${num(healthy)} / 4 ${t('healthyPool').toLowerCase()}`;
-  $('#sidebar-health-detail').textContent = `${num(state.data?.bridge_count ?? 0)} ${t('eligibleBridges').toLowerCase()}`;
-}
-function applySnapshot(data, eventName, eventId) {
-  if (!data || typeof data.revision !== 'number' || typeof data.stream_id !== 'string') return false;
-  const newSession = data.stream_id !== state.streamId;
-  if (!newSession && data.revision <= state.revision && eventName !== 'sync') return false;
-  if (!newSession && data.revision < state.revision) return false;
-  state.streamId = data.stream_id; state.revision = data.revision; state.data = data;
-  updateVisibleData();
-  return true;
-}
-function drawState() {
-  if (state.view === 'overview') updateOverview();
-  else if (state.view === 'bridges') renderBridgeTable();
-  else if (state.view === 'logs') renderLogRows();
-  else renderSettingsForm();
-}
-async function api(url, options = {}) {
-  const headers = new Headers(options.headers || {});
-  if (state.token) headers.set('Authorization', `Bearer ${state.token}`);
-  try {
-    const response = await fetch(url, { ...options, headers, cache: 'no-store' });
-    if (response.status === 401) { showLogin(t('sessionExpired')); return null; }
-    return response;
-  } catch (_) { message(t('requestFailed'), true); return null; }
-}
-async function apiJson(url, options = {}) {
-  const response = await api(url, options); if (!response) return null;
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok) { message(data.error || t('requestFailed'), true); return null; }
-  return data;
-}
-async function loadStatus() {
-  const response = await api('/api/status'); if (!response || !response.ok) return;
-  try { applySnapshot(await response.json(), 'sync'); message(t('statusRefreshed')); }
-  catch (_) { message(t('requestFailed'), true); }
-}
-function parseSseFrame(frame) {
-  const item = { event: 'message', id: '', data: '' };
-  for (const line of frame.split(/\r?\n/)) {
-    if (!line || line.startsWith(':')) continue;
-    const index = line.indexOf(':'); const key = index < 0 ? line : line.slice(0, index);
-    const value = index < 0 ? '' : line.slice(index + 1).replace(/^ /, '');
-    if (key === 'event') item.event = value;
-    else if (key === 'id') item.id = value;
-    else if (key === 'data') item.data += `${item.data ? '\n' : ''}${value}`;
-  }
-  return item;
-}
-async function connectLive() {
-  let delay = 1000; state.startedAt = Date.now();
-  while (state.token || state.authless) {
-    const controller = new AbortController(); state.streamController = controller;
-    try {
-      setConnection('Reconnecting');
-      const headers = { Accept: 'text/event-stream' }; if (state.token) headers.Authorization = `Bearer ${state.token}`;
-      const response = await fetch('/api/events', { headers, signal: controller.signal, cache: 'no-store' });
-      if (response.status === 401) { showLogin(t('sessionExpired')); return; }
-      if (!response.ok || !response.body) throw new Error('SSE unavailable');
-      const reader = response.body.getReader(); const decoder = new TextDecoder(); let buffer = '';
-      state.lastHeartbeat = Date.now();
-      const timer = setInterval(() => {
-        if (Date.now() - state.lastHeartbeat > 45000) { setConnection('Stale'); controller.abort(); }
-      }, 3000);
-      try {
-        while (state.token || state.authless) {
-          const { value, done } = await reader.read(); if (done) throw new Error('SSE ended');
-          buffer += decoder.decode(value, { stream: true });
-          let boundary;
-          while ((boundary = buffer.search(/\r?\n\r?\n/)) >= 0) {
-            const frame = buffer.slice(0, boundary); const separator = buffer.slice(boundary).match(/^\r?\n\r?\n/)[0];
-            buffer = buffer.slice(boundary + separator.length); const event = parseSseFrame(frame);
-            if (event.event === 'heartbeat') { state.lastHeartbeat = Date.now(); setConnection('Live'); continue; }
-            if (event.event === 'sync' || event.event === 'state') {
-              let data; try { data = JSON.parse(event.data); } catch (_) { continue; }
-              if (applySnapshot(data, event.event, event.id)) { state.lastHeartbeat = Date.now(); delay = 1000; setConnection('Live'); }
-            }
-          }
-        }
-      } finally { clearInterval(timer); reader.cancel().catch(() => {}); }
-    } catch (_) {
-      if (!state.token && !state.authless) return;
-      setConnection(Date.now() - state.startedAt > 30000 ? 'Disconnected' : 'Reconnecting');
-      await new Promise(resolve => setTimeout(resolve, delay + Math.random() * 300));
-      delay = Math.min(delay * 2, 30000);
-    }
-  }
-}
-async function post(url, body = '') {
-  const response = await apiJson(url, { method: 'POST', body });
-  if (response) { await loadStatus(); return response; }
-  return null;
-}
-async function saveSettings(form) {
-  const raw = {};
-  for (const [key] of SETTING_FIELDS) raw[key] = form.elements[key].value;
-  raw.auto_remove_low_score = form.elements.auto_remove_low_score.checked;
-  raw.automatic_rotation = form.elements.automatic_rotation.checked;
-  raw.selection_strategy = form.elements.selection_strategy.value;
-  const checked = ChetorUiUtils.validateSettings(raw);
-  const feedback = $('#settings-feedback');
-  if (!checked.ok) { feedback.textContent = checked.error; feedback.dataset.tone = 'error'; return; }
-  const body = Object.entries(checked.values).map(([key,value]) => `${key}=${value}`).join('\n');
-  const result = await post('/api/settings', body);
-  if (!result) { feedback.textContent = t('requestFailed'); feedback.dataset.tone = 'error'; return; }
-  if (result) { state.dirtySettings = false; feedback.textContent = t('saveSuccess'); feedback.dataset.tone = 'success'; renderSettingsForm(); }
-}
-async function addBridges() {
-  const input = $('#bridge-input'); const lines = input.value;
-  if (!lines.trim()) { message(t('invalidSettings'), true); return; }
-  const result = await post('/api/bridges', lines);
-  if (result) { input.value = ''; $('#import-result').textContent = t('importCounts').replace('{added}', num(result.added)).replace('{duplicate}', num(result.duplicate)).replace('{rejected}', num(result.rejected)).replace('{invalid}', num(result.invalid)); }
-}
-async function runAction(action, element) {
-  if (action === 'refresh-status') return loadStatus();
-  if (action === 'initialize-pool') { const result = await post('/api/initialize'); if (result) { await loadStatus(); toast(t('initializePool')); } return; }
-  if (action === 'refresh-all') { const result = await post('/api/refresh', ''); if (result) toast(t('connectionsQueued')); return; }
-  if (action.startsWith('refresh:')) { const result = await post('/api/refresh', action.split(':')[1]); if (result) toast(t('refreshQueued')); return; }
-  if (action.startsWith('rotate:')) { const result = await post('/api/rotate', action.split(':')[1]); if (result) toast(t('rotateQueued')); return; }
-  if (action === 'tester-toggle') { const result = await post('/api/tester-toggle'); if (result) toast(t('testerUpdated')); return; }
-  if (action === 'test-all') { const result = await post('/api/test-all'); if (result) toast(t('testsQueued').replace('{count}', 'all')); return; }
-  if (action.startsWith('test-one:')) { await post('/api/test', action.slice('test-one:'.length)); return; }
-  if (action === 'add-bridges') return addBridges();
-  if (action === 'test-selected') {
-    const ids = ChetorBridgeSelection.ids(state.selected); if (!ids.length) return message(t('noToken'), true);
-    const result = await post('/api/test-selected', ids.join(',')); if (result) toast(t('testsQueued').replace('{count}', num(result.queued ?? 0))); return;
-  }
-  if (action === 'remove-selected') {
-    const ids = ChetorBridgeSelection.ids(state.selected); if (!ids.length) return message(t('nothingSelected'), true);
-    const confirmEmpty = ids.length >= Number(state.data?.eligible_bridge_count ?? state.data?.bridge_count ?? 0) && !window.confirm(t('confirmEmptyInventory'));
-    if (confirmEmpty) return;
-    const endpoint = ids.length >= Number(state.data?.eligible_bridge_count ?? state.data?.bridge_count ?? 0) ? '/api/remove-confirmed' : '/api/remove';
-    for (const id of ids) { const result = await apiJson(endpoint, { method: 'POST', body: id }); if (!result) return; state.selected.delete(id); }
-    await loadStatus(); toast(t('removed').replace('{count}', num(ids.length))); return;
-  }
-  if (action === 'clear-selection') { ChetorBridgeSelection.clear(state.selected); renderBridgeTable(); return; }
-  if (action.startsWith('test-bridge:')) return post('/api/test', action.slice('test-bridge:'.length));
-  if (action.startsWith('remove-bridge:')) {
-    const id = action.slice('remove-bridge:'.length); const last = Number(state.data?.eligible_bridge_count ?? state.data?.bridge_count ?? 0) <= 1;
-    if (last && !window.confirm(t('confirmEmptyInventory'))) return;
-    const result = await apiJson(last ? '/api/remove-confirmed' : '/api/remove', { method: 'POST', body: id });
-    if (result) { state.selected.delete(id); await loadStatus(); } return;
-  }
-  if (action === 'recover-bridge') {
-    const input = $('#recover-input'); const line = input.value.trim(); if (!line) return message(t('bridgeLine'), true);
-    const result = await post('/api/recover', line); input.value = ''; if (result) toast(t('recover')); return;
-  }
-  if (action === 'export-log') return exportLogs();
-  if (action === 'logout') return showLogin('');
-  if (action.startsWith('view:')) return navigate(action.slice(5));
-}
-function exportLogs() {
-  const rows = (state.data?.events || []).map(text => safeLogText(text));
-  const blob = new Blob([JSON.stringify({ note: t('exportNotice'), timestamp: t('timestampUnavailable'), source: t('sourceManager'), events: rows }, null, 2)], { type: 'application/json' });
-  const url = URL.createObjectURL(blob); const link = document.createElement('a'); link.href = url; link.download = 'chetor-redacted-events.json'; link.click(); setTimeout(() => URL.revokeObjectURL(url), 0);
-}
-function showLogin(errorText = '') {
-  state.streamController?.abort(); state.streamController = null; state.token = ''; state.data = null; state.streamId = ''; state.revision = -1; state.selected.clear(); state.rows.clear();
-  state.dirtySettings = false; state.pendingBridgeOrder = null;
-  $('#app').hidden = true; $('#login').hidden = false; $('#login-error').textContent = errorText; $('#token').value = '';
-  $('#view-root').replaceChildren(); $('#action-message').textContent = ''; $('#import-result')?.replaceChildren();
-  $('#bridge-input') && ($('#bridge-input').value = ''); $('#recover-input') && ($('#recover-input').value = '');
-  $('#settings-form')?.reset();
-  setConnection('Disconnected');
-}
-function setLanguage(language) {
-  const form = $('#settings-form');
-  const settingsDraft = state.view === 'settings' && state.dirtySettings && form ? Object.fromEntries([...form.elements].filter(field => field.name).map(field => [field.name, field.type === 'checkbox' ? field.checked : field.value])) : null;
-  const drafts = Object.fromEntries(['bridge-input','recover-input','bridge-search','log-search'].map(id => [id, $(`#${id}`)?.value]).filter(([,value]) => value !== undefined));
-  const focusedId = document.activeElement?.id;
-  const focusStart = document.activeElement && 'selectionStart' in document.activeElement ? document.activeElement.selectionStart : null;
-  state.language = language; document.documentElement.lang = language; document.documentElement.dir = language === 'fa' ? 'rtl' : 'ltr';
-  for (const element of $$('[data-i18n]')) { const key = element.dataset.i18n; if (I18N[language][key]) element.textContent = t(key); }
-  for (const id of ['locale-toggle','login-locale']) { const button = $(`#${id}`); if (!button) continue; button.textContent = language === 'en' ? 'فا · فارسی' : 'EN · English'; button.setAttribute('aria-label', language === 'en' ? 'Switch language to Persian' : 'تغییر زبان به انگلیسی'); }
-  for (const element of $$('[data-i18n-aria]')) { const key = element.dataset.i18nAria; element.setAttribute('aria-label', t(key)); }
-  $('#menu-toggle').setAttribute('aria-label', t('openNavigation'));
-  if (state.data) { renderPage(); if (settingsDraft && $('#settings-form')) { for (const [key,value] of Object.entries(settingsDraft)) { const field = $('#settings-form').elements[key]; if (field) field.type === 'checkbox' ? field.checked = value : field.value = value; } } for (const [id,value] of Object.entries(drafts)) { const field = $(`#${id}`); if (field) field.value = value; } if (focusedId) { const focused = $(`#${CSS.escape(focusedId)}`); focused?.focus({ preventScroll: true }); if (focusStart != null && focused?.setSelectionRange) focused.setSelectionRange(focusStart, focusStart); } }
-  setConnection(state.connection);
-}
-function closeDrawer() {
-  $('#sidebar').classList.remove('open'); $('#mobile-scrim').hidden = true; $('#menu-toggle').setAttribute('aria-expanded', 'false');
-}
-function setDrawer(open) {
-  $('#sidebar').classList.toggle('open', open); const mobile = matchMedia('(max-width: 600px)').matches;
-  $('#mobile-scrim').hidden = !mobile || !open; $('#menu-toggle').setAttribute('aria-expanded', String(mobile && open));
-}
+function vlessSection(){const r=vless.result,busy=vless.phase==='loading';const valid=state.mode==='combined'&&!state.authless;return `<section class="section vless-section" aria-labelledby="vless-title"><div class="section-head"><div><h2 id="vless-title">${t('vlessTitle')}</h2><p>${t('vlessIntro')}</p></div></div><p class="meta">${t('vlessScenarios')}</p><p class="meta">${t('vlessListener')}</p><form id="vless-form" class="vless-form"><div class="form-grid"><div class="field"><label for="vless-address">${t('vlessAddress')}</label><input class="control" id="vless-address" name="address" dir="ltr" value="${esc(vless.address)}" maxlength="253" required ${!valid||busy?'disabled':''}></div><div class="field"><label for="vless-port">${t('vlessPort')}</label><input class="control" id="vless-port" name="port" type="number" dir="ltr" min="1" max="65535" value="${esc(vless.port)}" ${!valid||busy?'disabled':''}><small>${t('vlessPortHint')}</small></div><div class="field"><label for="vless-server-name">${t('vlessSni')}</label><input class="control" id="vless-server-name" name="server_name" dir="ltr" maxlength="253" value="${esc(vless.serverName)}" ${!valid||busy?'disabled':''}><small>${t('vlessSniHint')}</small></div></div><button class="outline" type="submit" ${!valid||busy?'disabled':''}>${t('vlessApply')}</button></form><p class="meta" role="status" aria-live="polite">${busy?t('loading'):vless.error?esc(t(vless.error)):''}</p>${r?`<div class="vless-details"><h3>${t('vlessAdvertised')}</h3><div class="detail-grid"><div>${t('vlessAddress')}<b dir="ltr">${esc(r.address)}:${esc(r.port)}</b></div><div>${t('vlessTransport')}<b dir="ltr">${esc(r.transport)}</b></div><div>${t('vlessSecurity')}<b dir="ltr">${esc(r.security)}</b></div><div>${t('vlessSni')}<b dir="ltr">${esc(r.server_name??'—')}</b></div><div>${t('vlessAlpn')}<b dir="ltr">${esc((r.alpn||[]).join(', ')||'—')}</b></div><div>${t('vlessFlow')}<b dir="ltr">${esc(r.flow||'—')}</b></div><div>${t('vlessProcess')}<b>${esc(t(r.gateway_process||'unknown'))}</b></div></div><div class="vless-actions"><button class="outline" data-vless="reveal" aria-expanded="${vless.revealed}">${t(vless.revealed?'vlessHide':'vlessReveal')}</button><button class="outline" data-vless="copy">${t('vlessCopy')}</button></div>${vless.revealed?`<div class="vless-secret"><div>${t('vlessUuid')}<code dir="ltr">${esc(r.uuid)}</code></div><div>${t('vlessUri')}<code dir="ltr">${esc(r.uri)}</code></div></div>`:''}</div>`:''}<div class="vless-actions"><button class="outline" data-vless="rotate" ${!valid||busy?'disabled':''}>${t('vlessRotate')}</button></div></section>`;}
+function connections(){const listeners=state.combined?.gateway?.configured_listeners;return `${heading('connectionsTitle','proxyDesc')}<div class="notice">${t('vlessListenerNotice')}</div><div class="section-head"><h2>${t('listeners')}</h2><button class="link" type="button" data-vless-jump>${t('vlessTitle')}</button></div>${listeners==null?`<p>${t('unavailable')}</p>`:listeners.filter(l=>!l.internal).map(l=>`<div class="connection"><div><strong dir="ltr">${esc(l.protocol)}</strong><p dir="ltr">${esc(l.listen)}:${esc(l.port_start)}${l.port_end!==l.port_start?'–'+esc(l.port_end):''}</p></div><div><span class="eyebrow">${t('configuration')}</span><p>${t('configured')}</p></div>${status('unknown')}</div>`).join('')}${vlessSection()}`;}
+function diagnostics(){return `${heading('events','diagDesc')}<div class="notice">${t('diagnosticNote')}</div><button class="outline" data-action="refresh-diagnostics">${t('refresh')}</button><div class="section">${events()}</div>`;}
+const settingFields=[['workerConfig',[['servingCount','custom_serving_workers'],['testerCount','custom_tester_workers'],['failureThreshold','failure_threshold']]],['deadlines',[['dnsQuery','dns_query_timeout_seconds'],['dnsTotal','dns_resolution_timeout_seconds'],['probeTimeout','worker_connectivity_probe_timeout_seconds']]],['policy',[['retest','quarantine_retest_interval_seconds']]]];
+function settings(){const values=state.settings;if(!values)return `${heading('settings','settingsDesc')}<p>${t('unavailable')}</p>`;return `${heading('settings','settingsDesc')}<form id="settingsForm"><div class="notice">${t('restart')}</div>${settingFields.map(([group,fields])=>`<section class="section"><div class="section-head"><h2>${t(group)}</h2></div><div class="form-grid">${fields.map(([label,key])=>{const v=values[key];return `<div class="field"><label for="${key}">${t(label)}</label><input class="control" id="${key}" name="${key}" type="number" min="${key==='custom_tester_workers'?0:1}" value="${esc(v?.configured??'')}" ${!v?'disabled':''}><small>${t('configuration')}: ${fmt(v?.configured)} · ${t('customWorkers')}: ${fmt(v?.effective_custom)} · ${t('defaultWorkers')}: ${fmt(v?.effective_default)} ${v?.restart_required===true?`· <span class="restart-warning">${t('restart')}</span>`:v?.restart_required==null?`· <span class="state-unknown">${t('unknown')}</span>`:''}</small></div>`;}).join('')}</div></section>`).join('')}<section class="section"><div class="section-head"><h2>${t('configuration')}</h2></div><div class="form-grid">${Object.entries(values).filter(([key])=>!settingFields.some(([,fields])=>fields.some(([,name])=>name===key))).map(([key,v])=>`<div class="field"><label for="${esc(key)}">${esc(settingLabel(key))}</label>${settingInput(key,v)}<small>${t('customWorkers')}: ${fmt(v.effective_custom)} · ${t('defaultWorkers')}: ${fmt(v.effective_default)} · ${v.restart_required===true?`<span class="restart-warning">${t('restart')}</span>`:v.restart_required==null?`<span class="state-unknown">${t('unknown')}</span>`:'—'}</small></div>`).join('')}</div></section><button class="primary">${t('save')}</button></form>`;}
+function render(){nav();const m=document.getElementById('main');if(!state.legacy){m.innerHTML=`<div class="empty">${t(state.connection)}</div>`;return;}m.innerHTML=page==='overview'?overview():page==='workers'?heading('workerTitle','workerDesc')+defaults()+custom():page==='bridges'?inventory():page==='connections'?connections():page==='diagnostics'?diagnostics():settings();}
+async function action(path,body=''){const response=await request(path,{method:'POST',body,headers:{'Content-Type':'text/plain'}});const result=await response.json().catch(()=>({}));if(!response.ok)throw Error(result.preference_saved===true?'Preference saved; runtime application failed':result.error||`HTTP ${response.status}`);showNotice(t('success'));await refresh();}
+document.addEventListener('click',async e=>{if(e.target.closest('[data-vless-jump]')){document.getElementById('vless-title')?.scrollIntoView({block:'start'});return;}const p=e.target.closest('[data-page]');if(p){const next=p.dataset.page;if(page==='connections'&&next!=='connections')clearVless();page=next;render();if(page==='connections'&&vless.phase==='idle')loadVless();return;}const d=e.target.closest('[data-expand]');if(d){expanded=expanded===d.dataset.expand?null:d.dataset.expand;render();return;}try{const vb=e.target.closest('[data-vless]')?.dataset.vless;if(vb==='reveal'&&vless.result){vless.revealed=!vless.revealed;render();return;}if(vb==='copy'&&vless.result){try{await navigator.clipboard.writeText(vless.result.uri);showNotice(t('vlessCopied'));}catch(_){showNotice(t('vlessCopyError'),true);}return;}if(vb==='rotate'){if(!confirm(t('vlessConfirm')))return;const epoch=++vless.epoch;vless.phase='loading';vless.result=null;vless.revealed=false;vless.error='';render();try{const response=await request('/api/v2/vless/rotate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({confirm:true})});const data=await response.json();if(!response.ok)throw Error(data.error||'unavailable');if(epoch!==vless.epoch||page!=='connections')return;showNotice(t('vlessRotated'));const options={address:vless.address};if(vless.port)options.port=Number(vless.port);if(vless.serverName)options.server_name=vless.serverName;await loadVless(options);}catch(error){if(epoch!==vless.epoch||page!=='connections')return;vless.phase='error';vless.error=vlessError(error.message);render();}return;}const rw=e.target.closest('[data-refresh-worker]');if(rw)await action('/api/refresh',rw.dataset.refreshWorker);const rot=e.target.closest('[data-rotate-worker]');if(rot)await action('/api/rotate',rot.dataset.rotateWorker);const b=e.target.closest('[data-bridge-test]');if(b)await action('/api/test',b.dataset.bridgeTest);const x=e.target.closest('[data-bridge-remove]');if(x&&confirm(`${t('remove')} ${x.dataset.bridgeRemove}?`)){const last=(state.legacy?.bridges||[]).filter(b=>!b.rejected).length<=1;if(last&&confirm(t('confirmFinal')))await action('/api/remove-confirmed',x.dataset.bridgeRemove);else if(!last)await action('/api/remove',x.dataset.bridgeRemove);}const y=e.target.closest('[data-bridge-recover]');if(y){const line=prompt(t('confirmRecovery'));if(line)await action('/api/recover',line);}const a=e.target.closest('[data-action]')?.dataset.action;if(a==='initialize')await action('/api/initialize');if(a==='test-selected')await action('/api/test-selected',[...selectedBridges].join(','));if(a==='test-all')await action('/api/test-all');if(a==='tester-toggle')await action('/api/tester-toggle');if(a==='refresh-diagnostics'){state.events=(await json('/api/v2/diagnostics')).events;render();}}catch(error){showNotice(error.message,true);}});
+document.addEventListener('change',async e=>{if(e.target.matches('[data-worker]')){const id=e.target.dataset.worker,enabled=e.target.checked;e.target.disabled=true;try{await action(`/api/v2/default-workers/${encodeURIComponent(id)}/power`,String(enabled));}catch(error){showNotice(error.message,true);await refresh();}}if(e.target.matches('[data-select-bridge]')){if(e.target.checked)selectedBridges.add(e.target.dataset.selectBridge);else selectedBridges.delete(e.target.dataset.selectBridge);render();}if(e.target.id==='transport'){filter=e.target.value;render();}if(e.target.id==='stateFilter'){stateFilter=e.target.value;render();}});
+document.addEventListener('input',e=>{if(e.target.id==='vless-address')vless.address=e.target.value;if(e.target.id==='vless-port')vless.port=e.target.value;if(e.target.id==='vless-server-name')vless.serverName=e.target.value;if(e.target.id==='search'){query=e.target.value;const pos=e.target.selectionStart;render();const input=document.getElementById('search');input.focus();input.setSelectionRange(pos,pos);}});
+document.addEventListener('submit',async e=>{if(e.target.id==='login-form'){e.preventDefault();if(!window.isSecureContext){document.getElementById('login-error').textContent=t('secureRequired');return;}const username=document.getElementById('username').value;const password=document.getElementById('password').value;try{const response=await fetch('/api/web/login',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'text/plain','X-CHETOR-CSRF':'1'},body:`${username}\n${password}`,cache:'no-store'});if(!response.ok)throw Error(response.status===429?(lang==='fa'?'بعداً تلاش کنید':'Try again later'):t('loginFailed'));document.getElementById('password').value='';state.authenticated=true;document.getElementById('login').hidden=true;document.getElementById('app').hidden=false;if(await refresh())live();}catch(error){document.getElementById('password').value='';document.getElementById('login-error').textContent=error.message;}return;}if(e.target.id==='vless-form'){e.preventDefault();const options={address:vless.address};if(vless.port!==''){const port=Number(vless.port);if(!Number.isInteger(port)||port<1||port>65535){vless.error='vlessValidation';vless.phase='error';render();return;}options.port=port;}if(vless.serverName)options.server_name=vless.serverName;await loadVless(options);return;}if(e.target.id==='settingsForm'){e.preventDefault();const body=[...new FormData(e.target)].map(([k,v])=>`${k}=${v}`).join('\n');try{await action(state.mode==='combined'?'/api/v2/settings':'/api/settings',body);showNotice(t('saved'));}catch(error){showNotice(error.message,true);}return;}if(e.target.id==='bridge-import'){e.preventDefault();const text=document.getElementById('bridge-lines').value;try{await action('/api/bridges',text);document.getElementById('bridge-lines').value='';}catch(error){showNotice(error.message,true);}}});
+document.getElementById('theme').onclick=()=>{theme=theme==='light'?'dark':'light';localStorage.setItem('chetor-theme',theme);render();};function changeLanguage(){lang=lang==='en'?'fa':'en';localStorage.setItem('chetor-language',lang);render();}document.getElementById('locale').onclick=changeLanguage;document.getElementById('login-locale').onclick=changeLanguage;nav();document.getElementById('logout').onclick=logout;
+function startApp(){if(state.authless){document.getElementById('login').hidden=true;document.getElementById('app').hidden=false;refresh().then(live);}else{state.authenticated=true;refresh().then(ok=>{if(ok){document.getElementById('login').hidden=true;document.getElementById('app').hidden=false;live();}else clearSession();});}}
+startApp();
 
-for (const element of $$('[data-icon]')) element.innerHTML = ICONS[element.dataset.icon] || '';
-$('#navigation').addEventListener('click', event => { const item = event.target.closest('[data-view]'); if (item) navigate(item.dataset.view); });
-document.addEventListener('click', async event => {
-  const control = event.target.closest('[data-action]'); if (!control) return;
-  if (control.dataset.action === 'view:logs') return navigate('logs');
-  control.disabled = true;
-  try { await runAction(control.dataset.action, control); }
-  finally { if (control.isConnected) control.disabled = false; }
-});
-$('#locale-toggle').addEventListener('click', () => setLanguage(state.language === 'en' ? 'fa' : 'en'));
-$('#login-locale').addEventListener('click', () => setLanguage(state.language === 'en' ? 'fa' : 'en'));
-$('#menu-toggle').addEventListener('click', () => setDrawer(!$('#sidebar').classList.contains('open')));
-$('#mobile-scrim').addEventListener('click', closeDrawer);
-document.addEventListener('keydown', event => { if (event.key === 'Escape' && $('#sidebar').classList.contains('open')) { closeDrawer(); $('#menu-toggle').focus(); } });
-window.addEventListener('resize', closeDrawer);
-$('#login-form').addEventListener('submit', async event => {
-  event.preventDefault(); $('#login-error').textContent = '';
-  const supplied = $('#token').value;
-  const response = await api('/api/login', { method: 'POST', body: supplied });
-  if (!response) { $('#login-error').textContent = t('requestFailed'); return; }
-  if (!response.ok) { $('#login-error').textContent = t('invalidToken'); return; }
-  state.token = supplied; $('#token').value = ''; $('#login').hidden = true; $('#app').hidden = false;
-  const hash = location.hash.slice(1); navigate(['overview','bridges','logs','settings'].includes(hash) ? hash : 'overview');
-  await loadStatus(); connectLive();
-});
-
-if (state.authless) {
-  $('#login').hidden = true; $('#app').hidden = false; navigate('overview'); loadStatus(); connectLive();
-} else {
-  setConnection('Disconnected');
-}
-setInterval(() => {
-  if ((state.token || state.authless) && state.connection === 'Live' && Date.now() - state.lastHeartbeat > 45000) setConnection('Stale');
-}, 5000);
+setInterval(async()=>{if(page==='diagnostics'&&state.mode==='combined'&&(state.authenticated||state.authless)){try{state.events=(await json('/api/v2/diagnostics')).events;if(page==='diagnostics')render();}catch(_){showNotice(t('requestFailed'),true);}}},30000);

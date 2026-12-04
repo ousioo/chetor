@@ -1,0 +1,19 @@
+[Unit]
+Description=CHETOR combined gateway
+After=network-online.target
+
+[Container]
+Image=localhost/chetor:r04.1
+UserNS=keep-id:uid=1000,gid=1000
+Volume=%h/.local/share/chetor/config:/workspace/config:Z
+Volume=%h/.local/share/chetor/data:/workspace/data:Z
+PublishPort=127.0.0.1:28780:28780
+NoNewPrivileges=true
+DropCapability=all
+
+[Service]
+Restart=on-failure
+TimeoutStopSec=30
+
+[Install]
+WantedBy=default.target

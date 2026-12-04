@@ -1,4 +1,7 @@
 use crate::bridge::Bridge;
+use crate::destination_compatibility::{
+    classify_http_status, DestinationOutcome, DestinationResult,
+};
 use std::{
     fs, io,
     net::{TcpStream, ToSocketAddrs},
@@ -260,6 +263,7 @@ pub fn terminate_child(mut child: Child) -> io::Result<()> {
 pub struct ProbeSummary {
     pub latency_samples_ms: Vec<u64>,
     pub failures: u32,
+    pub http_forbidden_responses: u32,
 }
 impl ProbeSummary {
     pub fn connected(&self, required: usize) -> bool {
@@ -287,85 +291,156 @@ pub fn probe_many_cancellable(
             break;
         }
         let start = Instant::now();
-        let mut command = Command::new(curl);
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            command.process_group(0);
-        }
-        let child = command
-            .args([
-                "-q",
-                "-fsS",
-                "--connect-timeout",
-                &timeout.as_secs().to_string(),
-                "--max-time",
-                &timeout.as_secs().to_string(),
-                "--proxy",
-                &format!("socks5h://127.0.0.1:{port}"),
-                "--noproxy",
-                "",
-                "https://check.torproject.org/api/ip",
-            ])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn();
-        match child {
-            Ok(child) => {
-                let deadline = Instant::now() + timeout;
-                let mut child = Some(child);
-                let status = loop {
-                    if stopping.load(Ordering::Acquire) {
-                        if let Some(child) = child.take() {
-                            let _ = terminate_child(child);
-                        }
-                        break None;
-                    }
-                    match child.as_mut().expect("probe child is owned").try_wait() {
-                        Ok(Some(status)) => break Some(status),
-                        Ok(None) if Instant::now() < deadline => {
-                            std::thread::sleep(Duration::from_millis(50))
-                        }
-                        Ok(None) => {
-                            if let Some(child) = child.take() {
-                                let _ = terminate_child(child);
-                            }
-                            break None;
-                        }
-                        Err(_) => {
-                            if let Some(child) = child.take() {
-                                let _ = terminate_child(child);
-                            }
-                            break None;
-                        }
-                    }
-                };
-                let output = match (status, child.take()) {
-                    (Some(status), Some(child)) => {
-                        child.wait_with_output().ok().map(|out| (status, out))
-                    }
-                    _ => None,
-                };
-                if let Some((status, output)) = output {
-                    if status.success()
-                        && output.status.success()
-                        && String::from_utf8_lossy(&output.stdout).contains("\"IsTor\":true")
-                    {
-                        summary
-                            .latency_samples_ms
-                            .push(start.elapsed().as_millis() as u64);
-                    } else {
-                        summary.failures = summary.failures.saturating_add(1);
-                    }
-                } else {
-                    summary.failures = summary.failures.saturating_add(1);
+        let seconds = timeout.as_secs().to_string();
+        let args = vec![
+            "-q".into(),
+            "-sS".into(),
+            "--connect-timeout".into(),
+            seconds.clone(),
+            "--max-time".into(),
+            seconds,
+            "--proxy".into(),
+            format!("socks5h://127.0.0.1:{port}"),
+            "--noproxy".into(),
+            String::new(),
+            "--write-out".into(),
+            "\\n%{http_code}".into(),
+            "https://check.torproject.org/api/ip".into(),
+        ];
+        if let Some((status, output)) = run_cancellable_command(curl, &args, timeout, stopping) {
+            let response = String::from_utf8_lossy(&output);
+            let (body, status_code) = split_http_status(&response);
+            if status
+                && (status_code == Some(403)
+                    || status_code.is_some_and(|code| {
+                        (100..=599).contains(&code)
+                            && (code != 200 || body.contains("\"IsTor\":true"))
+                    }))
+            {
+                summary
+                    .latency_samples_ms
+                    .push(start.elapsed().as_millis() as u64);
+                if status_code == Some(403) {
+                    summary.http_forbidden_responses =
+                        summary.http_forbidden_responses.saturating_add(1);
                 }
+            } else {
+                summary.failures = summary.failures.saturating_add(1);
             }
-            Err(_) => summary.failures = summary.failures.saturating_add(1),
+        } else {
+            summary.failures = summary.failures.saturating_add(1);
         }
     }
     summary
 }
+
+pub fn probe_compatibility_destinations(
+    curl: &Path,
+    port: u16,
+    destinations: &[String],
+    timeout: Duration,
+    stopping: &AtomicBool,
+) -> Vec<DestinationResult> {
+    destinations
+        .iter()
+        .map(|url| {
+            let start = Instant::now();
+            let seconds = timeout.as_secs().to_string();
+            let args = vec![
+                "-q".into(),
+                "-sS".into(),
+                "--location".into(),
+                "--max-redirs".into(),
+                "5".into(),
+                "--connect-timeout".into(),
+                seconds.clone(),
+                "--max-time".into(),
+                seconds,
+                "--proxy".into(),
+                format!("socks5h://127.0.0.1:{port}"),
+                "--noproxy".into(),
+                String::new(),
+                "--output".into(),
+                "/dev/null".into(),
+                "--write-out".into(),
+                "%{http_code}".into(),
+                url.clone(),
+            ];
+            let response = run_cancellable_command(curl, &args, timeout, stopping);
+            let (outcome, status_code, latency_ms) = match response {
+                Some((true, output)) => {
+                    let code = String::from_utf8_lossy(&output).trim().parse::<u16>().ok();
+                    (
+                        classify_http_status(code),
+                        code,
+                        Some(start.elapsed().as_millis() as u64),
+                    )
+                }
+                _ => (DestinationOutcome::ConnectionError, None, None),
+            };
+            DestinationResult {
+                url: url.clone(),
+                outcome,
+                status_code,
+                latency_ms,
+                observed_at: crate::manager::now(),
+            }
+        })
+        .collect()
+}
+
+fn split_http_status(response: &str) -> (&str, Option<u16>) {
+    let Some((body, code)) = response.rsplit_once('\n') else {
+        return (response, None);
+    };
+    (body, code.trim().parse().ok())
+}
+
+fn run_cancellable_command(
+    executable: &Path,
+    args: &[String],
+    timeout: Duration,
+    stopping: &AtomicBool,
+) -> Option<(bool, Vec<u8>)> {
+    let mut command = Command::new(executable);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = Some(
+        command
+            .args(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?,
+    );
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if stopping.load(Ordering::Acquire) {
+            if let Some(child) = child.take() {
+                let _ = terminate_child(child);
+            }
+            return None;
+        }
+        match child.as_mut()?.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            _ => {
+                if let Some(child) = child.take() {
+                    let _ = terminate_child(child);
+                }
+                return None;
+            }
+        }
+    };
+    let output = child.take()?.wait_with_output().ok()?;
+    Some((status.success() && output.status.success(), output.stdout))
+}
+
 pub fn control_status(root: &Path, id: usize) -> (u8, bool) {
     let port = 19159 + id as u16;
     let cookie = root.join(format!("data/instances/tor{id}/state/control_auth_cookie"));
@@ -434,6 +509,39 @@ mod reliability_tests {
         let result = probe.join().unwrap();
         assert_eq!(result.failures, 1);
         assert!(started.elapsed() < Duration::from_secs(2));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn compatibility_probe_separates_forbidden_http_and_transport_failure() {
+        let root =
+            std::env::temp_dir().join(format!("chetor-compatibility-curl-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let curl = root.join("curl");
+        fs::write(
+            &curl,
+            "#!/bin/sh\ncase \"$*\" in *forbidden*) printf 403;; *server-error*) printf 503;; *connect-fail*) exit 7;; *) printf 200;; esac\n",
+        )
+        .unwrap();
+        fs::set_permissions(&curl, fs::Permissions::from_mode(0o700)).unwrap();
+        let results = probe_compatibility_destinations(
+            &curl,
+            20000,
+            &[
+                "https://example.net/ok".into(),
+                "https://example.net/forbidden".into(),
+                "https://example.net/server-error".into(),
+                "https://example.net/connect-fail".into(),
+            ],
+            Duration::from_secs(2),
+            &AtomicBool::new(false),
+        );
+        assert_eq!(results[0].outcome, DestinationOutcome::Reachable);
+        assert_eq!(results[1].outcome, DestinationOutcome::HttpForbidden);
+        assert_eq!(results[1].status_code, Some(403));
+        assert_eq!(results[2].outcome, DestinationOutcome::HttpError);
+        assert_eq!(results[3].outcome, DestinationOutcome::ConnectionError);
         let _ = fs::remove_dir_all(root);
     }
 }

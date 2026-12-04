@@ -2,6 +2,7 @@ use crate::{
     bridge::{self, Bridge},
     config::{self, Settings},
     custom_worker::CustomWorkerSupervisor,
+    destination_compatibility::DestinationResult,
     network_health::{self, NetworkHealthState, NetworkHealthTracker},
     network_identity::{IdentityStatus, NetworkIdentity, NetworkMetadata},
     scoring::{MeasurementKind, Score, HISTORY_LIMIT},
@@ -82,6 +83,7 @@ pub struct Manager {
     running: AtomicBool,
     stopping: AtomicBool,
     token: String,
+    pub(crate) web_auth: crate::web_auth::WebAuth,
     updates: Mutex<u64>,
     updates_changed: Condvar,
     stream_id: String,
@@ -156,6 +158,7 @@ impl Manager {
                             score.successes,
                             score.connection_failures,
                             score.bootstrap_failures,
+                            score.circuit_failures,
                             score.completed_tests,
                             score.tester_tests
                         ),
@@ -166,6 +169,16 @@ impl Manager {
                             score.failure_streak,
                             score.rejected_at.is_some(),
                             score.recovery_attempts,
+                            score
+                                .destination_compatibility
+                                .iter()
+                                .map(|result| (
+                                    &result.url,
+                                    result.outcome.as_str(),
+                                    result.status_code,
+                                    result.observed_at
+                                ))
+                                .collect::<Vec<_>>(),
                             history
                         )
                     )
@@ -252,7 +265,6 @@ impl Manager {
             settings.default_worker_meek_enabled,
         ]
     }
-    #[allow(dead_code)]
     pub(crate) fn worker_snapshots(&self) -> Vec<CustomWorkerSnapshot> {
         let workers = self.inner.lock().unwrap().workers.clone();
         let (handles, adapters) = self.supervisor.snapshot_handles();
@@ -401,6 +413,7 @@ impl Manager {
             adapter_timeouts,
         );
         Ok(Self {
+            web_auth: crate::web_auth::WebAuth::new(&root),
             root,
             initial_settings: settings.clone(),
             serving_workers,
@@ -1408,13 +1421,12 @@ impl Manager {
             );
             (worker.bridge_id.clone(), effect, score_permitted)
         };
-        if score_permitted || effect.score.is_some_and(MeasurementKind::successful) {
+        if score_permitted {
             if let (Some(key), Some(kind)) = (bridge_id.as_ref(), effect.score) {
                 let mut state = self.inner.lock().unwrap();
                 if state.network_generation == network_generation
                     && state.network_health.generation == health_generation
-                    && (state.network_health.permits_measurements(health_generation)
-                        || kind.successful())
+                    && state.network_health.permits_measurements(health_generation)
                 {
                     if let Some(score) = state.scores.get_mut(key) {
                         score.record(kind, effect.latency_ms, now, false);
@@ -1578,9 +1590,13 @@ impl Manager {
         let start = now();
         let timeout = settings.bootstrap_timeout_seconds;
         let mut bootstrapped = false;
+        let mut last_bootstrap = 0;
+        let mut last_circuit = false;
         while now().saturating_sub(start) < timeout {
             thread::sleep(Duration::from_secs(2));
             let (pct, circuit) = worker::control_status(&self.root, worker_id);
+            last_bootstrap = pct;
+            last_circuit = circuit;
             {
                 let mut state = self.inner.lock().unwrap();
                 let w = &mut state.workers[worker_id - 1];
@@ -1601,12 +1617,13 @@ impl Manager {
             }
         }
         if !bootstrapped {
+            let (kind, stage) = classify_tester_start_failure(last_bootstrap, last_circuit);
             self.finish_tester(
                 worker_id,
                 bridge_id,
-                MeasurementKind::BootstrapFailure,
+                kind,
                 None,
-                "bootstrap-failed",
+                stage,
                 network_generation,
                 health_generation,
             );
@@ -1625,6 +1642,17 @@ impl Manager {
             Duration::from_secs(settings.worker_connectivity_probe_timeout_seconds),
             &self.running,
         );
+        let destinations = crate::destination_compatibility::parse_destinations(
+            &settings.bridge_compatibility_destinations,
+        )
+        .unwrap_or_default();
+        let compatibility = worker::probe_compatibility_destinations(
+            Path::new("curl"),
+            19059 + worker_id as u16,
+            &destinations,
+            Duration::from_secs(settings.worker_connectivity_probe_timeout_seconds),
+            &self.running,
+        );
         let latency = summary.representative_latency_ms();
         let kind = if !summary.connected(2) {
             MeasurementKind::ConnectionFailure
@@ -1635,7 +1663,7 @@ impl Manager {
         } else {
             MeasurementKind::Slow
         };
-        self.finish_tester(
+        self.finish_tester_with_compatibility(
             worker_id,
             bridge_id,
             kind,
@@ -1643,6 +1671,7 @@ impl Manager {
             kind.as_str(),
             network_generation,
             health_generation,
+            compatibility,
         );
     }
     fn finish_tester(
@@ -1654,6 +1683,29 @@ impl Manager {
         stage: &str,
         network_generation: u64,
         health_generation: u64,
+    ) {
+        self.finish_tester_with_compatibility(
+            worker_id,
+            bridge_id,
+            kind,
+            latency,
+            stage,
+            network_generation,
+            health_generation,
+            Vec::new(),
+        );
+    }
+
+    fn finish_tester_with_compatibility(
+        &self,
+        worker_id: usize,
+        bridge_id: &str,
+        kind: MeasurementKind,
+        latency: Option<u64>,
+        stage: &str,
+        network_generation: u64,
+        health_generation: u64,
+        destination_results: Vec<DestinationResult>,
     ) {
         self.refresh_network_identity();
         let now = now();
@@ -1671,6 +1723,9 @@ impl Manager {
         if score_permitted {
             if let Some(score) = state.scores.get_mut(bridge_id) {
                 score.record(kind, latency, now, true);
+                if !destination_results.is_empty() {
+                    score.destination_compatibility = destination_results;
+                }
             }
         }
         let worker = &mut state.workers[worker_id - 1];
@@ -1748,8 +1803,9 @@ impl Manager {
             let score = state.scores.get(&b.safe_id()).cloned().unwrap_or_default();
             let assigned = state.workers.iter().find(|w| w.bridge_id.as_deref() == Some(b.safe_id().as_str())).map(|w| w.id);
             let history = score.history.iter().map(|m| format!("{{\"at\":{},\"latency_ms\":{},\"result\":\"{}\",\"tester\":{}}}", m.at, optnum(m.latency_ms), m.kind.as_str(), m.tester)).collect::<Vec<_>>().join(",");
-            format!("{{\"id\":\"{}\",\"short_id\":\"{}\",\"type\":\"{}\",\"endpoint_host\":\"{}\",\"endpoint_port\":{},\"webtunnel_host\":{},\"transport_mode\":{},\"score\":{},\"rank\":\"{}\",\"rank_score\":{:.2},\"last_test\":{},\"last_tester_result\":{},\"last_success\":{},\"last_failure\":{},\"successes\":{},\"connection_failures\":{},\"bootstrap_failures\":{},\"failure_streak\":{},\"bootstrap_reliability\":{:.3},\"connectivity_reliability\":{:.3},\"completed_tests\":{},\"tester_tests\":{},\"avg_latency_ms\":{},\"latency_history\":[{}],\"result\":\"{}\",\"assigned_worker\":{},\"rejected\":{}}}",
-                b.safe_id(), b.short_id(), b.transport, esc(&b.endpoint_host), b.endpoint_port, optstr(&b.webtunnel_host), optstr(&b.transport_mode), score.value, score.rank(), score.rank_score(), score.last_test_epoch, optstr(&score.last_tester_result.map(|k| k.as_str().to_string())), score.last_success_epoch, score.last_failure_epoch, score.successes, score.connection_failures, score.bootstrap_failures, score.failure_streak, score.bootstrap_reliability, score.connectivity_reliability, score.completed_tests, score.tester_tests, optnum(score.avg_latency_ms), history, score.last_tester_result.map(MeasurementKind::as_str).unwrap_or("untested"), optnum(assigned.map(|n| n as u64)), score.rejected_at.is_some())
+            let compatibility = score.destination_compatibility.iter().map(|result| format!("{{\"destination\":\"{}\",\"outcome\":\"{}\",\"status_code\":{},\"latency_ms\":{},\"observed_at\":{}}}", esc(&result.url), result.outcome.as_str(), optnum(result.status_code), optnum(result.latency_ms), result.observed_at)).collect::<Vec<_>>().join(",");
+            format!("{{\"id\":\"{}\",\"short_id\":\"{}\",\"type\":\"{}\",\"endpoint_host\":\"{}\",\"endpoint_port\":{},\"webtunnel_host\":{},\"transport_mode\":{},\"score\":{},\"rank\":\"{}\",\"rank_score\":{:.2},\"last_test\":{},\"last_tester_result\":{},\"last_success\":{},\"last_failure\":{},\"successes\":{},\"connection_failures\":{},\"bootstrap_failures\":{},\"circuit_failures\":{},\"failure_streak\":{},\"bootstrap_reliability\":{:.3},\"connectivity_reliability\":{:.3},\"completed_tests\":{},\"tester_tests\":{},\"avg_latency_ms\":{},\"latency_history\":[{}],\"destination_compatibility\":[{}],\"result\":\"{}\",\"assigned_worker\":{},\"rejected\":{}}}",
+                b.safe_id(), b.short_id(), b.transport, esc(&b.endpoint_host), b.endpoint_port, optstr(&b.webtunnel_host), optstr(&b.transport_mode), score.value, score.rank(), score.rank_score(), score.last_test_epoch, optstr(&score.last_tester_result.map(|k| k.as_str().to_string())), score.last_success_epoch, score.last_failure_epoch, score.successes, score.connection_failures, score.bootstrap_failures, score.circuit_failures, score.failure_streak, score.bootstrap_reliability, score.connectivity_reliability, score.completed_tests, score.tester_tests, optnum(score.avg_latency_ms), history, compatibility, score.last_tester_result.map(MeasurementKind::as_str).unwrap_or("untested"), optnum(assigned.map(|n| n as u64)), score.rejected_at.is_some())
         }).collect::<Vec<_>>().join(",");
         let rejected = state.scores.iter().filter(|(_,s)| s.rejected_at.is_some()).map(|(id,s)| format!("{{\"id\":\"{}\",\"score\":{},\"rank\":\"{}\",\"rejected_at\":{},\"reason\":{}}}", esc(&short_id(id)),s.value,s.rank(),optnum(s.rejected_at),optstr(&s.rejection_reason)).to_string()).collect::<Vec<_>>().join(",");
         let xray_selected = crate::xray::selected_backend(self.serving_workers);
@@ -2032,7 +2088,9 @@ fn quarantine_reason(state: &Inner, bridge_id: &str, now: u64) -> Option<String>
         .filter(|m| {
             matches!(
                 m.kind,
-                MeasurementKind::BootstrapFailure | MeasurementKind::ConnectionFailure
+                MeasurementKind::BootstrapFailure
+                    | MeasurementKind::CircuitFailure
+                    | MeasurementKind::ConnectionFailure
             )
         })
         .count();
@@ -2051,7 +2109,7 @@ fn quarantine_reason(state: &Inner, bridge_id: &str, now: u64) -> Option<String>
     })
 }
 fn settings_json(s: &Settings) -> String {
-    format!("{{\"health_check_seconds\":{},\"failure_threshold\":{},\"slow_latency_ms\":{},\"excellent_latency_ms\":{},\"slow_checks_threshold\":{},\"recovery_success_checks\":{},\"bootstrap_timeout_seconds\":{},\"auto_remove_low_score\":{},\"auto_remove_min_tests\":{},\"auto_remove_below_score\":{},\"tester_interval_seconds\":{},\"bridge_cooldown_seconds\":{},\"automatic_rotation\":{},\"selection_strategy\":\"{}\",\"custom_serving_workers\":{},\"custom_tester_workers\":{},\"network_probe_destinations\":\"{}\",\"quarantine_retest_interval_seconds\":{},\"dns_query_timeout_seconds\":{},\"dns_resolution_timeout_seconds\":{},\"tor_socks_connect_timeout_seconds\":{},\"tor_socks_handshake_timeout_seconds\":{},\"worker_connectivity_probe_timeout_seconds\":{}}}", s.health_check_seconds,s.failure_threshold,s.slow_latency_ms,s.excellent_latency_ms,s.slow_checks_threshold,s.recovery_success_checks,s.bootstrap_timeout_seconds,s.auto_remove_low_score,s.auto_remove_min_tests,s.auto_remove_below_score,s.tester_interval_seconds,s.bridge_cooldown_seconds,s.automatic_rotation,esc(&s.selection_strategy),s.custom_serving_workers,s.custom_tester_workers,esc(&s.network_probe_destinations),s.quarantine_retest_interval_seconds,s.dns_query_timeout_seconds,s.dns_resolution_timeout_seconds,s.tor_socks_connect_timeout_seconds,s.tor_socks_handshake_timeout_seconds,s.worker_connectivity_probe_timeout_seconds)
+    format!("{{\"health_check_seconds\":{},\"failure_threshold\":{},\"slow_latency_ms\":{},\"excellent_latency_ms\":{},\"slow_checks_threshold\":{},\"recovery_success_checks\":{},\"bootstrap_timeout_seconds\":{},\"auto_remove_low_score\":{},\"auto_remove_min_tests\":{},\"auto_remove_below_score\":{},\"tester_interval_seconds\":{},\"bridge_cooldown_seconds\":{},\"automatic_rotation\":{},\"selection_strategy\":\"{}\",\"custom_serving_workers\":{},\"custom_tester_workers\":{},\"network_probe_destinations\":\"{}\",\"bridge_compatibility_destinations\":\"{}\",\"quarantine_retest_interval_seconds\":{},\"dns_query_timeout_seconds\":{},\"dns_resolution_timeout_seconds\":{},\"tor_socks_connect_timeout_seconds\":{},\"tor_socks_handshake_timeout_seconds\":{},\"worker_connectivity_probe_timeout_seconds\":{}}}", s.health_check_seconds,s.failure_threshold,s.slow_latency_ms,s.excellent_latency_ms,s.slow_checks_threshold,s.recovery_success_checks,s.bootstrap_timeout_seconds,s.auto_remove_low_score,s.auto_remove_min_tests,s.auto_remove_below_score,s.tester_interval_seconds,s.bridge_cooldown_seconds,s.automatic_rotation,esc(&s.selection_strategy),s.custom_serving_workers,s.custom_tester_workers,esc(&s.network_probe_destinations),esc(&s.bridge_compatibility_destinations),s.quarantine_retest_interval_seconds,s.dns_query_timeout_seconds,s.dns_resolution_timeout_seconds,s.tor_socks_connect_timeout_seconds,s.tor_socks_handshake_timeout_seconds,s.worker_connectivity_probe_timeout_seconds)
 }
 fn network_health_name(state: NetworkHealthState) -> &'static str {
     match state {
@@ -2293,8 +2351,44 @@ fn score_entry(id: &str, s: &Score) -> String {
         })
         .collect::<Vec<_>>()
         .join(";");
-    format!("{{\"id\":\"{}\",\"value\":{},\"successes\":{},\"connection_failures\":{},\"bootstrap_failures\":{},\"completed_tests\":{},\"tester_tests\":{},\"avg_latency_ms\":{},\"bootstrap_reliability\":{:.4},\"connectivity_reliability\":{:.4},\"last_test_epoch\":{},\"last_tester_result\":{},\"last_success_epoch\":{},\"last_failure_epoch\":{},\"failure_streak\":{},\"rejected_at\":{},\"rejection_reason\":{},\"last_quarantined_at\":{},\"last_quarantine_reason\":{},\"recovery_attempts\":{},\"next_recovery_epoch\":{},\"history\":\"{}\"}}", esc(id),s.value,s.successes,s.connection_failures,s.bootstrap_failures,s.completed_tests,s.tester_tests,optnum(s.avg_latency_ms),s.bootstrap_reliability,s.connectivity_reliability,s.last_test_epoch,optstr(&s.last_tester_result.map(|k|k.as_str().to_string())),s.last_success_epoch,s.last_failure_epoch,s.failure_streak,optnum(s.rejected_at),optstr(&s.rejection_reason),optnum(s.last_quarantined_at),optstr(&s.last_quarantine_reason),s.recovery_attempts,s.next_recovery_epoch,history)
+    let destinations = s
+        .destination_compatibility
+        .iter()
+        .map(|result| {
+            format!(
+                "{}:{}:{}:{}:{}",
+                hex_encode(result.url.as_bytes()),
+                result.outcome.as_str(),
+                result
+                    .status_code
+                    .map(|code| code.to_string())
+                    .unwrap_or_else(|| "-".into()),
+                result
+                    .latency_ms
+                    .map(|latency| latency.to_string())
+                    .unwrap_or_else(|| "-".into()),
+                result.observed_at
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(";");
+    format!("{{\"id\":\"{}\",\"value\":{},\"successes\":{},\"connection_failures\":{},\"bootstrap_failures\":{},\"circuit_failures\":{},\"completed_tests\":{},\"tester_tests\":{},\"avg_latency_ms\":{},\"bootstrap_reliability\":{:.4},\"connectivity_reliability\":{:.4},\"last_test_epoch\":{},\"last_tester_result\":{},\"last_success_epoch\":{},\"last_failure_epoch\":{},\"failure_streak\":{},\"rejected_at\":{},\"rejection_reason\":{},\"last_quarantined_at\":{},\"last_quarantine_reason\":{},\"recovery_attempts\":{},\"next_recovery_epoch\":{},\"history\":\"{}\",\"destination_compatibility\":\"{}\"}}", esc(id),s.value,s.successes,s.connection_failures,s.bootstrap_failures,s.circuit_failures,s.completed_tests,s.tester_tests,optnum(s.avg_latency_ms),s.bootstrap_reliability,s.connectivity_reliability,s.last_test_epoch,optstr(&s.last_tester_result.map(|k|k.as_str().to_string())),s.last_success_epoch,s.last_failure_epoch,s.failure_streak,optnum(s.rejected_at),optstr(&s.rejection_reason),optnum(s.last_quarantined_at),optstr(&s.last_quarantine_reason),s.recovery_attempts,s.next_recovery_epoch,history,destinations)
 }
+fn hex_encode(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn hex_decode(value: &str) -> Option<String> {
+    if value.len() % 2 != 0 {
+        return None;
+    }
+    let bytes = (0..value.len())
+        .step_by(2)
+        .map(|index| u8::from_str_radix(&value[index..index + 2], 16).ok())
+        .collect::<Option<Vec<_>>>()?;
+    String::from_utf8(bytes).ok()
+}
+
 fn load_scores(path: &std::path::Path) -> HashMap<String, Score> {
     let Ok(text) = fs::read_to_string(path) else {
         return HashMap::new();
@@ -2309,6 +2403,7 @@ fn load_scores(path: &std::path::Path) -> HashMap<String, Score> {
                 number(line, "connection_failures").max(number(line, "checks_bad"));
             score.bootstrap_failures =
                 number(line, "bootstrap_failures").max(number(line, "failures"));
+            score.circuit_failures = number(line, "circuit_failures");
             score.completed_tests = number(line, "completed_tests");
             score.tester_tests = number(line, "tester_tests");
             score.avg_latency_ms = optional_number(line, "avg_latency_ms");
@@ -2332,6 +2427,36 @@ fn load_scores(path: &std::path::Path) -> HashMap<String, Score> {
                 field(line, "last_quarantine_reason").or_else(|| score.rejection_reason.clone());
             score.recovery_attempts = number(line, "recovery_attempts").min(u32::MAX as u64) as u32;
             score.next_recovery_epoch = number(line, "next_recovery_epoch");
+            if let Some(destinations) = field(line, "destination_compatibility") {
+                for item in destinations.split(';').filter(|item| !item.is_empty()) {
+                    let parts = item.split(':').collect::<Vec<_>>();
+                    if parts.len() != 5 {
+                        continue;
+                    }
+                    let (Some(url), Some(outcome), Ok(observed_at)) = (
+                        hex_decode(parts[0]),
+                        crate::destination_compatibility::DestinationOutcome::parse(parts[1]),
+                        parts[4].parse(),
+                    ) else {
+                        continue;
+                    };
+                    score.destination_compatibility.push(DestinationResult {
+                        url,
+                        outcome,
+                        status_code: if parts[2] == "-" {
+                            None
+                        } else {
+                            parts[2].parse().ok()
+                        },
+                        latency_ms: if parts[3] == "-" {
+                            None
+                        } else {
+                            parts[3].parse().ok()
+                        },
+                        observed_at,
+                    });
+                }
+            }
             if let Some(history) = field(line, "history") {
                 for item in history.split(';').filter(|v| !v.is_empty()) {
                     let p = item.split(':').collect::<Vec<_>>();
@@ -2430,11 +2555,25 @@ fn optstr(s: &Option<String>) -> String {
 fn optnum<T: ToString>(n: Option<T>) -> String {
     n.map(|x| x.to_string()).unwrap_or_else(|| "null".into())
 }
-fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+fn classify_tester_start_failure(
+    bootstrap_percent: u8,
+    circuit_established: bool,
+) -> (MeasurementKind, &'static str) {
+    if bootstrap_percent >= 100 && !circuit_established {
+        (MeasurementKind::CircuitFailure, "tor-circuit-failed")
+    } else {
+        (
+            MeasurementKind::BootstrapFailure,
+            "bridge-connection-failed",
+        )
+    }
 }
 
 #[cfg(test)]
@@ -3584,6 +3723,7 @@ mod tests {
                 ProbeSummary {
                     latency_samples_ms: Vec::new(),
                     failures: 1,
+                    http_forbidden_responses: 0,
                 },
                 network_generation,
                 health_generation,
@@ -3653,17 +3793,39 @@ mod tests {
             ProbeSummary {
                 latency_samples_ms: vec![30_000],
                 failures: 0,
+                http_forbidden_responses: 0,
             },
             network_generation,
             health_generation,
         );
         let state = manager.inner.lock().unwrap();
-        assert!(state.scores[&bridge_id].successes >= 2);
+        assert_eq!(state.scores[&bridge_id].successes, 1);
         assert_eq!(state.scores[&bridge_id].connection_failures, 0);
         assert_eq!(state.workers[0].reliability_state, "acceptable");
         drop(state);
         assert_eq!(manager.eligible_custom_xray_workers().len(), 1);
         assert!(manager.pending_rotations.lock().unwrap().is_empty());
+        let recovered_health_generation = {
+            let mut state = manager.inner.lock().unwrap();
+            mark_network_available(&mut state.network_health);
+            state.network_health.generation
+        };
+        manager.record_health(
+            1,
+            100,
+            true,
+            ProbeSummary {
+                latency_samples_ms: vec![400],
+                failures: 0,
+                http_forbidden_responses: 0,
+            },
+            network_generation,
+            recovered_health_generation,
+        );
+        assert_eq!(
+            manager.inner.lock().unwrap().scores[&bridge_id].successes,
+            2
+        );
         manager.shutdown();
         let _ = fs::remove_dir_all(root);
     }
@@ -3763,6 +3925,165 @@ mod tests {
         }
         drop(manager);
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn tester_queue_pauses_during_outage_and_resumes_after_recovery() {
+        let root = std::env::temp_dir().join(format!(
+            "chetor-tester-outage-recovery-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("config")).unwrap();
+        fs::write(
+            root.join("config/bridges.txt"),
+            "obfs4 relay.example:443 cert=fixture iat-mode=0\n",
+        )
+        .unwrap();
+        let manager = Manager::load(root.clone()).unwrap();
+        let id = {
+            let mut state = manager.inner.lock().unwrap();
+            let id = state.bridges[0].safe_id();
+            state.scores.get_mut(&id).unwrap().record(
+                MeasurementKind::Excellent,
+                Some(500),
+                now(),
+                true,
+            );
+            for tick in 1..=network_health::FAILURE_THRESHOLD {
+                state.network_health.observe(
+                    network_health::ProbeRound {
+                        succeeded: 0,
+                        failed: 3,
+                    },
+                    tick as u64,
+                );
+            }
+            assert_eq!(state.network_health.state, NetworkHealthState::Unavailable);
+            id
+        };
+        manager.test_all();
+        assert!(manager.claim_test(5).is_none());
+        {
+            let state = manager.inner.lock().unwrap();
+            assert_eq!(state.scores[&id].successes, 1);
+            assert_eq!(state.scores[&id].history.len(), 1);
+            assert!(state.queue.contains(&id));
+        }
+        {
+            let mut state = manager.inner.lock().unwrap();
+            mark_network_available(&mut state.network_health);
+            assert_eq!(state.network_health.state, NetworkHealthState::Available);
+        }
+        let claimed = manager
+            .claim_test(5)
+            .expect("recovered network resumes tester");
+        assert_eq!(claimed.0, id);
+        manager.finish_tester(
+            5,
+            &id,
+            MeasurementKind::Excellent,
+            Some(400),
+            "fixture-success",
+            claimed.1,
+            claimed.2,
+        );
+        let state = manager.inner.lock().unwrap();
+        assert_eq!(state.scores[&id].successes, 2);
+        assert_eq!(state.scores[&id].history.len(), 2);
+        drop(state);
+        manager.shutdown();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn destination_403_is_recorded_without_bridge_penalty_and_persists() {
+        let root = std::env::temp_dir().join(format!(
+            "chetor-destination-compatibility-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("config")).unwrap();
+        fs::write(
+            root.join("config/bridges.txt"),
+            "obfs4 relay.example:443 cert=fixture iat-mode=0\n",
+        )
+        .unwrap();
+        let manager = Manager::load(root.clone()).unwrap();
+        let (id, network_generation, health_generation) = {
+            let mut state = manager.inner.lock().unwrap();
+            let id = state.bridges[0].safe_id();
+            mark_network_available(&mut state.network_health);
+            (
+                id,
+                state.network_generation,
+                state.network_health.generation,
+            )
+        };
+        let destination_results = vec![
+            DestinationResult {
+                url: "https://example.net/private".into(),
+                outcome: crate::destination_compatibility::DestinationOutcome::HttpForbidden,
+                status_code: Some(403),
+                latency_ms: Some(120),
+                observed_at: now(),
+            },
+            DestinationResult {
+                url: "https://example.org/".into(),
+                outcome: crate::destination_compatibility::DestinationOutcome::Reachable,
+                status_code: Some(200),
+                latency_ms: Some(140),
+                observed_at: now(),
+            },
+        ];
+        manager.finish_tester_with_compatibility(
+            5,
+            &id,
+            MeasurementKind::Excellent,
+            Some(100),
+            "fixture-success",
+            network_generation,
+            health_generation,
+            destination_results,
+        );
+        let score = manager.inner.lock().unwrap().scores[&id].clone();
+        assert_eq!(score.value, 63);
+        assert_eq!(score.connection_failures, 0);
+        assert_eq!(score.bootstrap_failures, 0);
+        assert_eq!(
+            score.destination_compatibility[0].outcome,
+            crate::destination_compatibility::DestinationOutcome::HttpForbidden
+        );
+        assert_eq!(
+            score.destination_compatibility[1].outcome,
+            crate::destination_compatibility::DestinationOutcome::Reachable
+        );
+        assert!(manager.status_json().contains("\"outcome\":\"http_403\""));
+        let score_path = root.join("scores.json");
+        save_scores(&score_path, &HashMap::from([(id.clone(), score)])).unwrap();
+        let restored = load_scores(&score_path);
+        assert_eq!(restored[&id].destination_compatibility.len(), 2);
+        assert_eq!(
+            restored[&id].destination_compatibility[0].status_code,
+            Some(403)
+        );
+        manager.shutdown();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn tester_failure_classifies_bridge_and_circuit_separately() {
+        assert_eq!(
+            classify_tester_start_failure(45, false),
+            (
+                MeasurementKind::BootstrapFailure,
+                "bridge-connection-failed"
+            )
+        );
+        assert_eq!(
+            classify_tester_start_failure(100, false),
+            (MeasurementKind::CircuitFailure, "tor-circuit-failed")
+        );
     }
 
     #[test]

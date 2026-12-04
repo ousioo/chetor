@@ -4,3 +4,6 @@ version = "0.1.0-alpha.24"
 edition = "2021"
 
 [dependencies]
+ring = "0.17.14"
+serde = "1.0.229"
+serde_json = "1.0.154"

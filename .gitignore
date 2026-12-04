@@ -20,6 +20,8 @@
 /config/dev-*/
 /config/frozen-*/
 **/admin.token
+**/web-auth
+**/.web-auth-*
 **/*.key
 **/*.p12
 **/*.pfx

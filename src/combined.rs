@@ -22,7 +22,6 @@ use std::{
 static COMBINED_SERVICE_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// Snapshots are collected independently and are not globally atomic.
-#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub(crate) struct CombinedManagementSnapshot {
     pub gateway: SharedGatewaySnapshot,
@@ -34,14 +33,12 @@ pub(crate) struct CombinedManagementSnapshot {
     pub configured_listeners: Option<Vec<crate::xray::ConfiguredListener>>,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub(crate) struct DefaultManagedWorker {
     pub worker: crate::default_worker::DefaultWorkerSnapshot,
     pub reconciled_eligibility: Option<bool>,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub(crate) struct CustomManagedWorker {
     pub worker: crate::manager::CustomWorkerSnapshot,
@@ -53,12 +50,51 @@ pub(crate) struct CombinedManagementFacade {
     defaults: Arc<DefaultWorkerManager>,
     custom: Option<Arc<Manager>>,
     gateway: SharedGatewayStatus,
+    vless_controller: Option<Arc<Mutex<SharedXrayController>>>,
     listeners: Option<Vec<crate::xray::ConfiguredListener>>,
     pub(crate) notifier: Arc<crate::revision::RevisionNotifier>,
     pub(crate) subscriptions: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl CombinedManagementFacade {
+    pub(crate) fn vless_client(
+        &self,
+        options: &serde_json::Value,
+    ) -> Result<serde_json::Value, &'static str> {
+        let controller = self
+            .vless_controller
+            .as_ref()
+            .ok_or("unavailable")?
+            .lock()
+            .map_err(|_| "unavailable")?;
+        let path = if controller.selection.is_some() {
+            &controller.output
+        } else {
+            return Err("unavailable");
+        };
+        let config = crate::vless::parse_unique(&std::fs::read(path).map_err(|_| "unavailable")?)
+            .map_err(|_| "unavailable")?;
+        let mut result = crate::vless::client(&config, options)?;
+        result["gateway_process"] = serde_json::json!(if controller.child.is_some() {
+            "handle_present"
+        } else {
+            "stopped"
+        });
+        Ok(result)
+    }
+
+    pub(crate) fn rotate_vless(&self) -> Result<(), &'static str> {
+        let mut controller = self
+            .vless_controller
+            .as_ref()
+            .ok_or("unavailable")?
+            .lock()
+            .map_err(|_| "unavailable")?;
+        controller.rotate_vless()?;
+        let _ = self.notifier.notify();
+        Ok(())
+    }
+
     pub(crate) fn settings_snapshot(&self) -> Option<(Settings, Settings, Settings, Settings)> {
         let custom = self.custom.as_ref()?;
         let (live, initial_custom) = custom.settings_snapshot();
@@ -92,12 +128,12 @@ impl CombinedManagementFacade {
             )),
             custom: Some(manager),
             gateway: SharedGatewayStatus::default(),
+            vless_controller: None,
             listeners: None,
             notifier: Arc::new(crate::revision::RevisionNotifier::new()),
             subscriptions: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
     }
-    #[allow(dead_code)]
     pub(crate) fn snapshot(&self) -> CombinedManagementSnapshot {
         self.snapshot_after_gateway(self.gateway.snapshot())
     }
@@ -214,7 +250,6 @@ pub(crate) struct GatewayWorkerIdentity {
 pub(crate) struct SharedGatewayStatus(Arc<Mutex<SharedGatewaySnapshot>>);
 
 impl SharedGatewayStatus {
-    #[allow(dead_code)]
     pub(crate) fn snapshot(&self) -> SharedGatewaySnapshot {
         self.0.lock().unwrap().clone()
     }
@@ -371,6 +406,7 @@ impl CombinedService {
             defaults: default_manager,
             custom: custom.clone(),
             gateway: shared_xray.status.clone(),
+            vless_controller: Some(Arc::clone(&shared_xray.controller)),
             listeners,
             notifier: Arc::clone(&notifier),
             subscriptions: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -386,7 +422,6 @@ impl CombinedService {
         })
     }
 
-    #[allow(dead_code)]
     pub(crate) fn management_facade(&self) -> CombinedManagementFacade {
         self.management.clone()
     }
@@ -613,6 +648,97 @@ impl SharedXrayController {
         Ok(())
     }
 
+    fn rotate_vless(&mut self) -> Result<(), &'static str> {
+        use ring::rand::{SecureRandom, SystemRandom};
+        use std::io::Write;
+        if self.stopping.load(Ordering::Acquire) {
+            return Err("unavailable");
+        }
+        let workers = self
+            .selection
+            .clone()
+            .or_else(|| self.child.is_none().then(Vec::new))
+            .ok_or("unavailable")?;
+        let original = std::fs::read(&self.template).map_err(|_| "unavailable")?;
+        let mut candidate = crate::vless::parse_unique(&original).map_err(|_| "unavailable")?;
+        crate::vless::rotate(&mut candidate)?;
+        let bytes = serde_json::to_vec_pretty(&candidate).map_err(|_| "unavailable")?;
+        let mut random = [0u8; 16];
+        SystemRandom::new()
+            .fill(&mut random)
+            .map_err(|_| "unavailable")?;
+        let suffix = random
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        let dir = self.template.parent().ok_or("unavailable")?;
+        let stage = dir.join(format!(".vless-{suffix}.json"));
+        let previous = dir.join(format!(".vless-{suffix}.previous"));
+        let rollback = dir.join(format!(".vless-{suffix}.rollback"));
+        let candidate_output = self.output.with_file_name(format!(".vless-{suffix}.json"));
+        let scratch = candidate_output.with_extension("json.tmp");
+        struct Cleanup(Vec<PathBuf>);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                for path in &self.0 {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+        }
+        let _cleanup = Cleanup(vec![
+            stage.clone(),
+            previous.clone(),
+            rollback.clone(),
+            candidate_output.clone(),
+            scratch,
+        ]);
+        let write_private = |path: &Path, data: &[u8]| -> io::Result<()> {
+            let mut options = std::fs::OpenOptions::new();
+            options.create_new(true).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut f = options.open(path)?;
+            f.write_all(data)?;
+            f.sync_all()
+        };
+        write_private(&stage, &bytes).map_err(|_| "storage failure")?;
+        write_private(&previous, &original).map_err(|_| "storage failure")?;
+        write_private(&rollback, &original).map_err(|_| "storage failure")?;
+        crate::xray::configure_shared_workers_with_policy(
+            &stage,
+            &candidate_output,
+            &workers,
+            self.inbound_policy,
+        )
+        .map_err(|_| "validation failed")?;
+        if !validate_xray_bounded(
+            &self.binary,
+            &candidate_output,
+            Duration::from_secs(5),
+            &self.stopping,
+        ) {
+            return Err("validation failed");
+        }
+        let backup = dir.join("xray.json.vless-backup");
+        std::fs::rename(&previous, &backup).map_err(|_| "storage failure")?;
+        std::fs::rename(&stage, &self.template).map_err(|_| "storage failure")?;
+        self.selection = None;
+        if self.reconcile(&workers).is_err() {
+            if std::fs::rename(&rollback, &self.template).is_err() {
+                return Err("rollback failed");
+            }
+            self.selection = None;
+            if self.reconcile(&workers).is_err() {
+                return Err("rollback activation failed");
+            }
+            return Err("activation failed; previous configuration restored");
+        }
+        Ok(())
+    }
+
     fn shutdown(&mut self) {
         self.stopping.store(true, Ordering::SeqCst);
         if let Some(child) = self.child.take() {
@@ -672,6 +798,7 @@ mod tests {
             defaults,
             custom: Some(custom),
             gateway: gateway.clone(),
+            vless_controller: None,
             listeners: Some(listeners),
             notifier: Arc::new(crate::revision::RevisionNotifier::new()),
             subscriptions: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -954,6 +1081,123 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         panic!("shared Xray launch count did not reach {expected}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vless_rotation_validates_preserves_configuration_and_backup() {
+        let root = temp_root("vless-rotation");
+        let template = root.join("config/xray.json");
+        let original = r#"{"inbounds":[{"tag":"vless","listen":"127.0.0.1","port":21446,"protocol":"vless","settings":{"clients":[{"id":"00000000-0000-4000-8000-000000000001","email":"keep"}],"decryption":"none"},"streamSettings":{"network":"tcp","security":"tls","tlsSettings":{"certificates":[{"certificateFile":"fixture","keyFile":"fixture"}]}}}],"outbounds":[{"tag":"blocked","protocol":"blackhole"}],"routing":{"rules":[]}}"#;
+        fs::write(&template, original).unwrap();
+        let (binary, _) = write_mock_xray(&root, false);
+        let mut controller = SharedXrayController::new(
+            template.clone(),
+            root.join("data/combined-workers/xray.json"),
+            binary,
+            crate::xray::InboundValidationPolicy::default(),
+        );
+        controller.reconcile(&[]).unwrap();
+        controller.rotate_vless().unwrap();
+        let before: serde_json::Value = serde_json::from_str(original).unwrap();
+        let mut after: serde_json::Value =
+            serde_json::from_slice(&fs::read(&template).unwrap()).unwrap();
+        assert_ne!(
+            before["inbounds"][0]["settings"]["clients"][0]["id"],
+            after["inbounds"][0]["settings"]["clients"][0]["id"]
+        );
+        after["inbounds"][0]["settings"]["clients"][0]["id"] =
+            before["inbounds"][0]["settings"]["clients"][0]["id"].clone();
+        assert_eq!(before, after);
+        assert_eq!(
+            fs::read(template.with_file_name("xray.json.vless-backup")).unwrap(),
+            original.as_bytes()
+        );
+        controller.shutdown();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vless_creation_from_empty_client_list_validates_before_install() {
+        let root = temp_root("vless-create");
+        let template = root.join("config/xray.json");
+        let original = r#"{"inbounds":[{"tag":"vless","listen":"127.0.0.1","port":21446,"protocol":"vless","settings":{"clients":[],"decryption":"none"},"streamSettings":{"network":"tcp","security":"tls","tlsSettings":{"certificates":[{"certificateFile":"fixture","keyFile":"fixture"}]}}}],"outbounds":[{"tag":"blocked","protocol":"blackhole"}],"routing":{"rules":[]}}"#;
+        fs::write(&template, original).unwrap();
+        let (binary, _) = write_mock_xray(&root, false);
+        let mut controller = SharedXrayController::new(
+            template.clone(),
+            root.join("data/combined-workers/xray.json"),
+            binary,
+            crate::xray::InboundValidationPolicy::default(),
+        );
+        assert!(controller.selection.is_none());
+        controller.rotate_vless().unwrap();
+        let candidate = crate::vless::parse_unique(&fs::read(&template).unwrap()).unwrap();
+        assert!(crate::vless::client(&candidate, &serde_json::json!({})).is_ok());
+        assert_eq!(
+            fs::read(template.with_file_name("xray.json.vless-backup")).unwrap(),
+            original.as_bytes()
+        );
+        controller.shutdown();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vless_rotation_activation_failure_restores_previous_configuration() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp_root("vless-activation-fail");
+        let template = root.join("config/xray.json");
+        let original = r#"{"inbounds":[{"tag":"vless","listen":"127.0.0.1","port":21446,"protocol":"vless","settings":{"clients":[{"id":"00000000-0000-4000-8000-000000000001"}],"decryption":"none"},"streamSettings":{"network":"tcp","security":"tls","tlsSettings":{"certificates":[{"certificateFile":"fixture","keyFile":"fixture"}]}}}],"outbounds":[{"tag":"blocked","protocol":"blackhole"}],"routing":{"rules":[]}}"#;
+        fs::write(&template, original).unwrap();
+        let binary = root.join("mock-activation-xray");
+        let counter = root.join("validation-count");
+        fs::write(&binary,format!("#!/bin/sh\nif [ \"$2\" = \"-test\" ]; then n=0; [ ! -f '{}' ] || n=$(cat '{}'); n=$((n+1)); echo $n > '{}'; [ $n -ne 3 ]; exit $?; fi\nexec /bin/sleep 60\n",counter.display(),counter.display(),counter.display())).unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut controller = SharedXrayController::new(
+            template.clone(),
+            root.join("data/combined-workers/xray.json"),
+            binary,
+            crate::xray::InboundValidationPolicy::default(),
+        );
+        let worker = EligibleServingWorker {
+            subsystem: WorkerSubsystem::Default,
+            id: "direct".into(),
+            socks_port: 20000,
+        };
+        controller.reconcile(std::slice::from_ref(&worker)).unwrap();
+        assert_eq!(
+            controller.rotate_vless(),
+            Err("activation failed; previous configuration restored")
+        );
+        assert_eq!(fs::read(&template).unwrap(), original.as_bytes());
+        assert!(controller.child.is_some());
+        assert_eq!(controller.selection.as_ref().unwrap(), &vec![worker]);
+        controller.shutdown();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vless_rotation_validation_failure_leaves_template_unchanged() {
+        let root = temp_root("vless-validate-fail");
+        let template = root.join("config/xray.json");
+        let original = r#"{"inbounds":[{"tag":"vless","listen":"127.0.0.1","port":21446,"protocol":"vless","settings":{"clients":[{"id":"00000000-0000-4000-8000-000000000001"}],"decryption":"none"},"streamSettings":{"network":"tcp","security":"tls","tlsSettings":{"certificates":[{"certificateFile":"fixture","keyFile":"fixture"}]}}}],"outbounds":[{"tag":"blocked","protocol":"blackhole"}],"routing":{"rules":[]}}"#;
+        fs::write(&template, original).unwrap();
+        let (binary, _) = write_mock_xray(&root, true);
+        let mut controller = SharedXrayController::new(
+            template.clone(),
+            root.join("data/combined-workers/xray.json"),
+            binary,
+            crate::xray::InboundValidationPolicy::default(),
+        );
+        controller.reconcile(&[]).unwrap();
+        assert_eq!(controller.rotate_vless(), Err("validation failed"));
+        assert_eq!(fs::read(&template).unwrap(), original.as_bytes());
+        assert!(!template.with_file_name("xray.json.vless-backup").exists());
+        controller.shutdown();
+        let _ = fs::remove_dir_all(root);
     }
 
     #[cfg(unix)]

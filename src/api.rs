@@ -156,6 +156,53 @@ fn handle_with_facade(
             "{\"error\":\"cross-origin request rejected\"}",
         );
     }
+    if method == "POST" && (path == "/api/web/login" || path == "/api/web/logout") {
+        if !browser_mutation_allowed(head) {
+            return respond(
+                &mut stream,
+                403,
+                "application/json",
+                "{\"error\":\"request rejected\"}",
+            );
+        }
+        if path == "/api/web/logout" {
+            if let Some(session) = session_cookie(head) {
+                m.web_auth.logout(session);
+            }
+            return respond_session(
+                &mut stream,
+                200,
+                "{\"ok\":true}",
+                "__Host-chetor=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Strict",
+            );
+        }
+        let Some((username, password)) = body.split_once('\n') else {
+            return respond(
+                &mut stream,
+                400,
+                "application/json",
+                "{\"error\":\"invalid credentials\"}",
+            );
+        };
+        return match m.web_auth.login(username.trim(), password.trim_end_matches('\r')) {
+            Ok(session) => respond_session(&mut stream, 200, "{\"ok\":true}", &format!("__Host-chetor={session}; Path=/; Max-Age=28800; Secure; HttpOnly; SameSite=Strict")),
+            Err(crate::web_auth::LoginError::RateLimited) => respond(&mut stream, 429, "application/json", "{\"error\":\"try again later\"}"),
+            Err(_) => respond(&mut stream, 401, "application/json", "{\"error\":\"invalid credentials\"}"),
+        };
+    }
+    if method != "GET"
+        && method != "HEAD"
+        && !authorization_token(head).is_some_and(|token| token == m.token())
+        && session_cookie(head).is_some()
+        && !browser_mutation_allowed(head)
+    {
+        return respond(
+            &mut stream,
+            403,
+            "application/json",
+            "{\"error\":\"request rejected\"}",
+        );
+    }
     if method == "GET" && path == "/api/events" {
         if !stream_authorized(head, &m, authentication_required) {
             return respond(
@@ -165,7 +212,7 @@ fn handle_with_facade(
                 "{\"error\":\"unauthorized\"}",
             );
         }
-        return stream_events(stream, &m);
+        return stream_events(stream, &m, session_cookie(head).map(str::to_owned));
     }
     if method == "GET" && path == "/api/v2/events" {
         if !stream_authorized(head, &m, authentication_required) {
@@ -192,7 +239,27 @@ fn handle_with_facade(
                 "{\"error\":\"subscription limit reached\"}",
             );
         };
-        return stream_combined_events(stream, &m, facade);
+        return stream_combined_events_inner(
+            stream,
+            &m,
+            facade,
+            || facade.snapshot(),
+            session_cookie(head).map(str::to_owned),
+        );
+    }
+    if (path == "/api/v2/vless" && (method == "GET" || method == "POST"))
+        || (path == "/api/v2/vless/rotate" && method == "POST")
+    {
+        let (status, body) = combined_vless(
+            method,
+            path,
+            head,
+            body,
+            &m,
+            authentication_required,
+            facade,
+        );
+        return respond(&mut stream, status, "application/json", &body);
     }
     if method == "GET" && path == "/api/v2/diagnostics" {
         let (status, body) = combined_diagnostics(head, &m, authentication_required, facade);
@@ -245,12 +312,13 @@ impl Drop for CombinedSubscription {
     }
 }
 
+#[cfg(test)]
 fn stream_combined_events(
     stream: TcpStream,
     manager: &Manager,
     facade: &crate::combined::CombinedManagementFacade,
 ) -> std::io::Result<()> {
-    stream_combined_events_inner(stream, manager, facade, || facade.snapshot())
+    stream_combined_events_inner(stream, manager, facade, || facade.snapshot(), None)
 }
 
 #[cfg(test)]
@@ -260,9 +328,13 @@ fn stream_combined_events_with_hook(
     facade: &crate::combined::CombinedManagementFacade,
     after_initial_revision: impl FnOnce(),
 ) -> std::io::Result<()> {
-    stream_combined_events_inner(stream, manager, facade, || {
-        facade.snapshot_with_hook(after_initial_revision)
-    })
+    stream_combined_events_inner(
+        stream,
+        manager,
+        facade,
+        || facade.snapshot_with_hook(after_initial_revision),
+        None,
+    )
 }
 
 fn stream_combined_events_inner(
@@ -270,6 +342,7 @@ fn stream_combined_events_inner(
     manager: &Manager,
     facade: &crate::combined::CombinedManagementFacade,
     initial_snapshot: impl FnOnce() -> crate::combined::CombinedManagementSnapshot,
+    session: Option<String>,
 ) -> std::io::Result<()> {
     use crate::revision::WaitResult;
     use std::time::Duration;
@@ -284,6 +357,12 @@ fn stream_combined_events_inner(
         &body,
     )?;
     loop {
+        if session
+            .as_deref()
+            .is_some_and(|id| !manager.web_auth.authorized(id))
+        {
+            return Ok(());
+        }
         match facade
             .notifier
             .wait_after(revision, Duration::from_secs(15))
@@ -294,6 +373,12 @@ fn stream_combined_events_inner(
                 stream.flush()?;
             }
             WaitResult::Changed(_) => {
+                if session
+                    .as_deref()
+                    .is_some_and(|id| !manager.web_auth.authorized(id))
+                {
+                    return Ok(());
+                }
                 std::thread::sleep(Duration::from_millis(250));
                 if matches!(
                     facade.notifier.wait_after(0, Duration::ZERO),
@@ -311,6 +396,53 @@ fn stream_combined_events_inner(
                 )?;
             }
         }
+    }
+}
+
+fn combined_vless(
+    method: &str,
+    path: &str,
+    head: &str,
+    body: &str,
+    manager: &Manager,
+    _auth: bool,
+    facade: Option<&crate::combined::CombinedManagementFacade>,
+) -> (u16, String) {
+    if !stream_authorized(head, manager, true) {
+        return (401, "{\"error\":\"unauthorized\"}".into());
+    }
+    let Some(facade) = facade else {
+        return (404, "{\"error\":\"combined gateway unavailable\"}".into());
+    };
+    if path == "/api/v2/vless/rotate" {
+        let request = match crate::vless::parse_unique(body.as_bytes()) {
+            Ok(value) => value,
+            Err(_) => return (400, "{\"error\":\"invalid request\"}".into()),
+        };
+        if request.as_object().is_none_or(|o| {
+            o.len() != 1 || o.get("confirm") != Some(&serde_json::Value::Bool(true))
+        }) {
+            return (400, "{\"error\":\"explicit confirmation required\"}".into());
+        }
+        return match facade.rotate_vless() {
+            Ok(()) => (200, "{\"rotated\":true}".into()),
+            Err(message) => (503, format!("{{\"error\":{}}}", json_string(message))),
+        };
+    }
+    let request = if method == "GET" {
+        serde_json::json!({})
+    } else {
+        match crate::vless::parse_unique(body.as_bytes()) {
+            Ok(value) => value,
+            Err(_) => return (400, "{\"error\":\"invalid request\"}".into()),
+        }
+    };
+    match facade.vless_client(&request) {
+        Ok(value) => (200, value.to_string()),
+        Err(message) if message.starts_with("invalid") => {
+            (400, format!("{{\"error\":{}}}", json_string(message)))
+        }
+        Err(message) => (503, format!("{{\"error\":{}}}", json_string(message))),
     }
 }
 
@@ -597,7 +729,9 @@ fn combined_snapshot_json(s: &crate::combined::CombinedManagementSnapshot) -> St
     format!("{{\"mode\":\"combined\",\"snapshot_atomic\":false,\"gateway\":{{\"observed_at\":{},\"reconciliation\":{},\"xray_process\":{},\"eligible_workers\":{},\"configured_listeners\":{}}},\"default_workers\":[{}],\"custom_workers\":{},\"direct_network_health\":{{\"scope\":\"direct_probe_destinations\",\"state\":{},\"consecutive_failures\":{},\"consecutive_successes\":{},\"generation\":{},\"last_transition_monotonic_ms\":{},\"probe_successes\":{},\"probe_failures\":{}}},\"resources\":{{\"cpu_percent\":{},\"cpu_scope\":{},\"memory_bytes\":{},\"memory_scope\":{}}}}}",optional(s.gateway.observed_at),json_string(reconcile),json_string(process),pool,listeners,defaults,custom,json_string(state),network.consecutive_failures,network.consecutive_successes,network.generation,optional((network.generation > 0).then_some(network.last_transition_ms)),network.last_round.succeeded,network.last_round.failed,optional(metrics.cpu_percent.filter(|v| v.is_finite())),optional_string(metrics.cpu_scope.map(|s| s.as_str())),optional(metrics.memory_bytes),optional_string(metrics.memory_scope.map(|s| s.as_str())))
 }
 fn stream_authorized(head: &str, m: &Manager, authentication_required: bool) -> bool {
-    !authentication_required || authorization_token(head).is_some_and(|token| token == m.token())
+    !authentication_required
+        || authorization_token(head).is_some_and(|token| token == m.token())
+        || session_cookie(head).is_some_and(|id| m.web_auth.authorized(id))
 }
 fn development_request_allowed(method: &str, path: &str, head: &str) -> bool {
     let host = header_values(head, "host");
@@ -655,14 +789,30 @@ fn write_sse<W: Write>(writer: &mut W, event: &str, id: &str, data: &str) -> std
     write!(writer, "id: {id}\nevent: {event}\ndata: {data}\n\n")?;
     writer.flush()
 }
-fn stream_events(mut stream: TcpStream, m: &Manager) -> std::io::Result<()> {
+fn stream_events(
+    mut stream: TcpStream,
+    m: &Manager,
+    session: Option<String>,
+) -> std::io::Result<()> {
     stream.set_write_timeout(Some(std::time::Duration::from_secs(10)))?;
     stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache, no-store\r\nConnection: keep-alive\r\nX-Accel-Buffering: no\r\n\r\n")?;
     let (mut revision, body) = snapshot(m);
     let mut id = format!("{}:{revision}", m.stream_id());
     write_sse(&mut stream, "sync", &id, &body)?;
     loop {
+        if session
+            .as_deref()
+            .is_some_and(|id| !m.web_auth.authorized(id))
+        {
+            return Ok(());
+        }
         let next = m.wait_for_update(revision, std::time::Duration::from_secs(15));
+        if session
+            .as_deref()
+            .is_some_and(|id| !m.web_auth.authorized(id))
+        {
+            return Ok(());
+        }
         if next > revision {
             let (actual, body) = snapshot(m);
             revision = actual;
@@ -691,8 +841,7 @@ fn route_with_options(
     m: &Arc<Manager>,
     authentication_required: bool,
 ) -> (u16, &'static str, String) {
-    let authorized = !authentication_required
-        || authorization_token(head).is_some_and(|token| token == m.token());
+    let authorized = stream_authorized(head, m, authentication_required);
     if method == "GET" && path == "/" {
         let html = HTML.replace(
             "__CHETOR_AUTH_REQUIRED__",
@@ -867,6 +1016,56 @@ fn route_with_options(
         _ => (404, "application/json", "{\"error\":\"not found\"}".into()),
     }
 }
+fn session_cookie(head: &str) -> Option<&str> {
+    let mut result = None;
+    for line in head.lines().skip(1) {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        if !name.trim().eq_ignore_ascii_case("cookie") {
+            continue;
+        }
+        for cookie in value.split(';') {
+            if let Some(("__Host-chetor", value)) = cookie.trim().split_once('=') {
+                if result.is_some() {
+                    return None;
+                }
+                result = Some(value);
+            }
+        }
+    }
+    result
+}
+fn browser_mutation_allowed(head: &str) -> bool {
+    let hosts = header_values(head, "host");
+    let origins = header_values(head, "origin");
+    let sites = header_values(head, "sec-fetch-site");
+    let marker = header_values(head, "x-chetor-csrf");
+    if hosts.len() != 1
+        || origins.len() != 1
+        || sites.as_slice() != ["same-origin"]
+        || marker.as_slice() != ["1"]
+    {
+        return false;
+    }
+    let host = &hosts[0];
+    let loopback = host == "localhost"
+        || host
+            .strip_prefix("localhost:")
+            .is_some_and(|port| port.parse::<u16>().is_ok())
+        || host
+            .parse::<std::net::SocketAddr>()
+            .is_ok_and(|address| address.ip().is_loopback());
+    origins[0] == format!("https://{host}") || (loopback && origins[0] == format!("http://{host}"))
+}
+fn respond_session(
+    stream: &mut TcpStream,
+    status: u16,
+    body: &str,
+    cookie: &str,
+) -> std::io::Result<()> {
+    write!(stream, "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nSet-Cookie: {cookie}\r\nConnection: close\r\n\r\n{body}", body.len())
+}
 fn authorization_token<'a>(head: &'a str) -> Option<&'a str> {
     head.lines().skip(1).find_map(|line| {
         let (name, value) = line.split_once(':')?;
@@ -883,7 +1082,7 @@ fn authorization_token<'a>(head: &'a str) -> Option<&'a str> {
     })
 }
 fn respond(s: &mut TcpStream, status: u16, ctype: &str, body: &str) -> std::io::Result<()> {
-    write!(s,"HTTP/1.1 {status} {}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{body}",if status==200{"OK"}else if status==202{"Accepted"}else if status==401{"Unauthorized"}else if status==409{"Conflict"}else if status==400{"Bad Request"}else if status==413{"Payload Too Large"}else if status==503{"Service Unavailable"}else{"Not Found"},body.len())
+    write!(s,"HTTP/1.1 {status} {}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{body}",if status==200{"OK"}else if status==202{"Accepted"}else if status==401{"Unauthorized"}else if status==409{"Conflict"}else if status==400{"Bad Request"}else if status==413{"Payload Too Large"}else if status==503{"Service Unavailable"}else if status==429{"Too Many Requests"}else if status==403{"Forbidden"}else{"Not Found"},body.len())
 }
 
 #[cfg(test)]
@@ -1802,6 +2001,201 @@ mod tests {
     }
 
     #[test]
+    fn browser_mutations_require_same_origin_and_csrf_header() {
+        let safe="POST /api/web/login HTTP/1.1\r\nHost: localhost:38782\r\nOrigin: http://localhost:38782\r\nSec-Fetch-Site: same-origin\r\nX-CHETOR-CSRF: 1\r\n";
+        assert!(browser_mutation_allowed(safe));
+        assert!(!browser_mutation_allowed(
+            &safe.replace("http://localhost:38782", "https://attacker.example")
+        ));
+        assert!(!browser_mutation_allowed(
+            &safe.replace("X-CHETOR-CSRF: 1\r\n", "")
+        ));
+        assert!(!browser_mutation_allowed(
+            &safe.replace("same-origin", "cross-site")
+        ));
+        assert!(!browser_mutation_allowed(
+            &safe.replace("localhost:38782", "public.example")
+        ));
+        assert!(browser_mutation_allowed(
+            &safe.replace("http://localhost:38782", "https://localhost:38782")
+        ));
+        assert!(
+            session_cookie("GET / HTTP/1.1\r\nCookie: __Host-chetor=a; __Host-chetor=b\r\n")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn browser_sessions_authenticate_sse_and_logout() {
+        let manager = manager();
+        crate::web_auth::set_credentials(&manager.root, "operator", "synthetic-password-one")
+            .unwrap();
+        let facade = crate::combined::CombinedManagementFacade::test_facade(Arc::clone(&manager));
+        let notifier = Arc::clone(&facade.notifier);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_manager = Arc::clone(&manager);
+        let server = std::thread::spawn(move || {
+            let mut workers = Vec::new();
+            for _ in 0..7 {
+                let (stream, _) = listener.accept().unwrap();
+                let manager = Arc::clone(&server_manager);
+                let facade = facade.clone();
+                workers.push(std::thread::spawn(move || {
+                    let _ = handle_with_facade(stream, manager, true, Some(&facade));
+                }));
+            }
+            for worker in workers {
+                worker.join().unwrap();
+            }
+        });
+        let send = |request: &str| {
+            let mut stream = TcpStream::connect(addr).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(8)))
+                .unwrap();
+            stream.write_all(request.as_bytes()).unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).unwrap();
+            response
+        };
+        let prefix="Host: localhost\r\nOrigin: http://localhost\r\nSec-Fetch-Site: same-origin\r\nX-CHETOR-CSRF: 1\r\n";
+        assert!(
+            send("GET /api/v2/status HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .starts_with("HTTP/1.1 401")
+        );
+        let invalid = "operator\nwrong";
+        assert!(send(&format!(
+            "POST /api/web/login HTTP/1.1\r\n{prefix}Content-Length: {}\r\n\r\n{invalid}",
+            invalid.len()
+        ))
+        .starts_with("HTTP/1.1 401"));
+        let body = "operator\nsynthetic-password-one";
+        let response = send(&format!(
+            "POST /api/web/login HTTP/1.1\r\n{prefix}Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        ));
+        assert!(response.starts_with("HTTP/1.1 200"));
+        assert!(response.contains("Secure; HttpOnly; SameSite=Strict"));
+        let cookie = response
+            .lines()
+            .find_map(|line| line.strip_prefix("Set-Cookie: "))
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap();
+        assert!(send(&format!(
+            "GET /api/v2/status HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie}\r\n\r\n"
+        ))
+        .starts_with("HTTP/1.1 200"));
+        let mut sse = TcpStream::connect(addr).unwrap();
+        sse.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
+        write!(
+            sse,
+            "GET /api/v2/events HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie}\r\n\r\n"
+        )
+        .unwrap();
+        let mut first = [0; 8192];
+        let mut received = String::new();
+        while !received.contains("event: sync\n") {
+            let n = sse.read(&mut first).unwrap();
+            assert!(n > 0);
+            received.push_str(std::str::from_utf8(&first[..n]).unwrap());
+        }
+        assert!(received.contains("200 OK"));
+        assert!(send(&format!("POST /api/web/logout HTTP/1.1\r\n{prefix}Cookie: {cookie}\r\nContent-Length: 0\r\n\r\n")).contains("Max-Age=0"));
+        notifier.notify();
+        let mut remaining = String::new();
+        sse.read_to_string(&mut remaining).unwrap();
+        assert!(!remaining.contains("event: state"));
+        assert!(send(&format!(
+            "GET /api/v2/status HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie}\r\n\r\n"
+        ))
+        .starts_with("HTTP/1.1 401"));
+        notifier.shutdown();
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(&manager.root);
+    }
+
+    #[test]
+    fn vless_api_requires_auth_and_rejects_bad_requests() {
+        let manager = manager();
+        let facade = crate::combined::CombinedManagementFacade::test_facade(Arc::clone(&manager));
+        let head = format!(
+            "GET / HTTP/1.1\r\nAuthorization: Bearer {}\r\n",
+            manager.token()
+        );
+        assert_eq!(
+            combined_vless(
+                "GET",
+                "/api/v2/vless",
+                "",
+                "",
+                &manager,
+                false,
+                Some(&facade)
+            )
+            .0,
+            401
+        );
+        assert_eq!(
+            combined_vless(
+                "GET",
+                "/api/v2/vless",
+                "",
+                "",
+                &manager,
+                true,
+                Some(&facade)
+            )
+            .0,
+            401
+        );
+        assert_eq!(
+            combined_vless("GET", "/api/v2/vless", &head, "", &manager, true, None).0,
+            404
+        );
+        assert_eq!(
+            combined_vless(
+                "POST",
+                "/api/v2/vless",
+                &head,
+                "invalid",
+                &manager,
+                true,
+                Some(&facade)
+            )
+            .0,
+            400
+        );
+        assert_eq!(
+            combined_vless(
+                "POST",
+                "/api/v2/vless/rotate",
+                &head,
+                "{}",
+                &manager,
+                true,
+                Some(&facade)
+            )
+            .0,
+            400
+        );
+        let (status, body) = combined_vless(
+            "GET",
+            "/api/v2/vless",
+            &head,
+            "",
+            &manager,
+            true,
+            Some(&facade),
+        );
+        assert_eq!(status, 503);
+        assert!(!body.contains(manager.token()));
+        let _ = fs::remove_dir_all(&manager.root);
+    }
+
+    #[test]
     fn combined_diagnostics_authentication_and_redaction() {
         let manager = manager();
         let facade = crate::combined::CombinedManagementFacade::test_facade(Arc::clone(&manager));
@@ -2270,13 +2664,14 @@ mod tests {
         let (status, html) = request(&m, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
         assert_eq!(status, 200);
         assert!(html.contains("id=\"login-form\""));
-        assert!(html.contains("Management token"));
-        assert!(html.contains("data-view=\"settings\""));
+        assert!(html.contains("Username"));
+        assert!(html.contains("Password"));
+        assert!(html.contains("id=\"nav\""));
         assert!(html.contains("/assets/app.js"));
         assert!(html.contains("/assets/app.css"));
         assert!(!html.contains("localStorage"));
         assert!(!html.contains("prompt("));
-        assert!(html.contains("id=\"view-root\""));
+        assert!(html.contains("id=\"main\""));
         fs::remove_dir_all(&m.root).unwrap();
     }
 
@@ -2284,8 +2679,8 @@ mod tests {
     fn static_frontend_assets_are_public_but_operational_data_remains_protected() {
         let m = manager();
         for (path, expected) in [
-            ("/assets/app.css", "--purple"),
-            ("/assets/app.js", "connectLive"),
+            ("/assets/app.css", "--accent"),
+            ("/assets/app.js", "/api/v2/events"),
             ("/assets/bridge-selection.js", "reconcile"),
             ("/assets/ui-utils.js", "validateSettings"),
         ] {
@@ -2408,7 +2803,7 @@ mod tests {
             route_with_options("GET", "/", "GET / HTTP/1.1\r\n\r\n", "", &m, false);
         assert_eq!(status, 200);
         assert!(html.contains("window.ChetorAuthenticationRequired = false"));
-        assert!(html.contains("classList.add('authless-dev')"));
+        assert!(html.contains("id=\"login\""));
         assert!(stream_authorized(same_origin, &m, false));
         let (status, _, body) =
             route_with_options("GET", "/api/status", same_origin, "", &m, false);

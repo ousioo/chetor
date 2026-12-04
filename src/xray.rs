@@ -1124,7 +1124,6 @@ struct InboundAddress {
 }
 
 /// Allowlisted listener metadata. Authentication material and arbitrary tags are omitted.
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ConfiguredListener {
     pub protocol: &'static str,
