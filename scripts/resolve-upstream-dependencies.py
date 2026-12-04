@@ -102,9 +102,12 @@ def resolve_tor(output: Path) -> dict[str, str]:
         if not tor.is_file() or not lyrebird.is_file():
             raise RuntimeError("Tor Expert Bundle lacks expected Tor or Lyrebird executables")
         env = dict(os.environ, LD_LIBRARY_PATH=str(tor.parent))
-        tor_output = subprocess.run([str(tor), "--version"], env=env, check=True, text=True, capture_output=True).stdout
+        tor_process = subprocess.run([str(tor), "--version"], env=env, check=True, text=True, capture_output=True)
+        tor_output = tor_process.stdout + tor_process.stderr
         if f"Tor {tor_version}" not in tor_output:
-            raise RuntimeError("Tor Expert Bundle executable version disagrees with official download page")
+            raise RuntimeError(
+                f"Tor Expert Bundle reports {tor_output.strip()!r}; official download page reports Tor {tor_version}"
+            )
         process = subprocess.run([str(lyrebird), "-version"], check=True, text=True, capture_output=True)
         lyrebird_output = process.stdout + process.stderr
         match = re.search(r"(?i)lyrebird[^0-9]*([0-9]+\.[0-9]+\.[0-9]+)", lyrebird_output)
