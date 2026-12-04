@@ -23,6 +23,7 @@ else:
 
 xray_hash = "b" * 64
 assert resolver.xray_release_sha256(f"SHA256 (Xray-linux-64.zip) = {xray_hash}\n") == xray_hash
+assert resolver.xray_release_sha256(f"SHA2-256= {xray_hash}\nSHA2-512= {'c' * 128}\n") == xray_hash
 assert resolver.xray_release_sha256(f"SHA2-256: {xray_hash}\nSHA2-512: {'c' * 128}\n") == xray_hash
 assert resolver.xray_release_sha256(f"{xray_hash}  Xray-linux-64.zip\n") == xray_hash
 try:

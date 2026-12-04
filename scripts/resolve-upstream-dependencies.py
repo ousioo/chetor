@@ -59,6 +59,7 @@ def tor_signed_sha256(checksum_list: str, filename: str) -> str:
 def xray_release_sha256(checksum_text: str, filename: str = "Xray-linux-64.zip") -> str:
     escaped = re.escape(filename)
     patterns = [
+        rf"(?im)^\s*SHA2-256\s*=\s*([a-f0-9]{{64}})\s*$",
         rf"(?im)^\s*SHA2-256\s*:\s*([a-f0-9]{{64}})\s*$",
         rf"(?im)^\s*SHA256\s*\(\s*{escaped}\s*\)\s*=\s*([a-f0-9]{{64}})\s*$",
         rf"(?im)^\s*([a-f0-9]{{64}})\s+\*?{escaped}\s*$",
