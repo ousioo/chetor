@@ -64,7 +64,7 @@ grep -q 'Enter proxy host. Press Enter to use 127.0.0.1.' "$fixture/proxy-retry-
 grep -q 'Enter proxy port. Press Enter to use 10808.' "$fixture/proxy-retry-output"
 grep -q 'Source: https://github.com/' "$fixture/proxy-retry-output"
 grep -q 'Connection timed out using the selected route.' "$fixture/proxy-retry-output"
-grep -q '^connect <http://127.0.0.1:10808> <https://github.com/>$' "$TUI_CALLS"
+[[ $(grep -c '^connect <http://127.0.0.1:10808> <https://github.com/>$' "$TUI_CALLS") == 2 ]]
 grep -q '^acquire <build> <podman-rootless> <http://127.0.0.1:10808>' "$TUI_CALLS"
 
 : > "$TUI_CALLS"
@@ -74,6 +74,7 @@ main --wizard < "$fixture/proxy-back-input" > "$fixture/proxy-back-output" 2>&1
 unset FAIL_TUI_CONNECTIVITY
 grep -q 'https://github.com/' "$fixture/proxy-back-output"
 [[ $(grep -c '^connect ' "$TUI_CALLS") == 2 ]]
+grep -q '^connect <direct> <https://github.com/>$' "$TUI_CALLS"
 ! grep -q '^acquire ' "$TUI_CALLS"
 
 : > "$TUI_CALLS"
