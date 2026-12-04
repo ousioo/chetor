@@ -21,6 +21,8 @@ installer_test_connectivity() {
     return 0
 }
 installer_acquire() { printf 'acquire <%s> <%s> <%s> <%s> <%s>\n' "$1" "$2" "$3" "$4" "$5" >> "$TUI_CALLS"; }
+acquire_registry_digest() { [[ $1 == direct || $1 == http://127.0.0.1:10808 ]]; [[ $2 == ghcr.io/ousioo/chetor:alpha ]]; REPLY="sha256:$(printf '%064d' 0)"; }
+installer_verify_release_image() { [[ $3 == 0.1.0-alpha.25 ]]; }
 installer_install() {
     [[ $# == 8 && $6 == 'wizard-secret-123' && $7 == now && $8 == chetor ]] || return 1
     printf 'install <%s> <%s> <%s> <%s> <%s> <%s> <%s>\n' "$1" "$2" "$3" "$4" "$5" "$7" "$8" >> "$TUI_CALLS"
@@ -48,10 +50,10 @@ grep -q '1/3 Connectivity' "$fixture/output"
 grep -q '3/3 Review and install' "$fixture/output"
 grep -q 'Installation credentials' "$fixture/output"
 grep -q '127.0.0.1:28780' "$fixture/output"
-grep -q '^connect <direct> <https://github.com/>$' "$TUI_CALLS"
-grep -q '^acquire <build> <podman-rootless> <direct>' "$TUI_CALLS"
+grep -q '^connect <direct> <https://ghcr.io/v2/>$' "$TUI_CALLS"
+grep -q '^acquire <registry> <podman-rootless> <direct> <ghcr.io/ousioo/chetor@sha256:' "$TUI_CALLS"
 grep -q '^preflight <podman-rootless> <chetor> <.*/.local/share/chetor> <28780>$' "$TUI_CALLS"
-grep -q '^install <localhost/chetor:' "$TUI_CALLS"
+grep -q '^install <ghcr.io/ousioo/chetor@sha256:' "$TUI_CALLS"
 ! grep -F 'wizard-secret-123' "$fixture/output" >/dev/null
 
 
@@ -62,19 +64,19 @@ if CHETOR_ENABLE_UNVERIFIED_INSTALL=0 main --wizard < "$fixture/proxy-retry-inpu
 unset FAIL_TUI_CONNECTIVITY
 grep -q 'Enter proxy host. Press Enter to use 127.0.0.1.' "$fixture/proxy-retry-output"
 grep -q 'Enter proxy port. Press Enter to use 10808.' "$fixture/proxy-retry-output"
-grep -q 'Source: https://github.com/' "$fixture/proxy-retry-output"
+grep -q 'Source: https://ghcr.io/v2/' "$fixture/proxy-retry-output"
 grep -q 'Connection timed out using the selected route.' "$fixture/proxy-retry-output"
-[[ $(grep -c '^connect <http://127.0.0.1:10808> <https://github.com/>$' "$TUI_CALLS") == 2 ]]
-grep -q '^acquire <build> <podman-rootless> <http://127.0.0.1:10808>' "$TUI_CALLS"
+[[ $(grep -c '^connect <http://127.0.0.1:10808> <https://ghcr.io/v2/>$' "$TUI_CALLS") == 2 ]]
+grep -q '^acquire <registry> <podman-rootless> <http://127.0.0.1:10808> <ghcr.io/ousioo/chetor@sha256:' "$TUI_CALLS"
 
 : > "$TUI_CALLS"
 export FAIL_TUI_CONNECTIVITY=1
 printf '1\n2\n127.0.0.1\n10808\n1\n2\n1\n2\n2\n' > "$fixture/proxy-back-input"
 main --wizard < "$fixture/proxy-back-input" > "$fixture/proxy-back-output" 2>&1
 unset FAIL_TUI_CONNECTIVITY
-grep -q 'https://github.com/' "$fixture/proxy-back-output"
+grep -q 'https://ghcr.io/v2/' "$fixture/proxy-back-output"
 [[ $(grep -c '^connect ' "$TUI_CALLS") == 2 ]]
-grep -q '^connect <direct> <https://github.com/>$' "$TUI_CALLS"
+grep -q '^connect <direct> <https://ghcr.io/v2/>$' "$TUI_CALLS"
 ! grep -q '^acquire ' "$TUI_CALLS"
 
 : > "$TUI_CALLS"
@@ -82,7 +84,7 @@ export FAIL_TUI_CONNECTIVITY=403
 printf '1\n1\n2\n2\n' > "$fixture/http-403-input"
 main --wizard < "$fixture/http-403-input" > "$fixture/http-403-output" 2>&1
 unset FAIL_TUI_CONNECTIVITY
-grep -q 'Source: https://github.com/' "$fixture/http-403-output"
+grep -q 'Source: https://ghcr.io/v2/' "$fixture/http-403-output"
 grep -q 'Upstream returned HTTP 403.' "$fixture/http-403-output"
 [[ $(grep -c '^connect ' "$TUI_CALLS") == 1 ]]
 ! grep -q '^acquire ' "$TUI_CALLS"
@@ -94,7 +96,7 @@ if main --wizard < "$fixture/preflight-fail-input" > "$fixture/preflight-fail-ou
 unset FAIL_TUI_PREFLIGHT
 grep -q 'Management port 28780 is already in use' "$fixture/preflight-fail-output"
 grep -q '^preflight <podman-rootless> <chetor>' "$TUI_CALLS"
-grep -q '^acquire <build> <podman-rootless>' "$TUI_CALLS"
+grep -q '^acquire <registry> <podman-rootless>' "$TUI_CALLS"
 ! grep -q '^install ' "$TUI_CALLS"
 
 : > "$TUI_CALLS"
@@ -107,7 +109,7 @@ grep -q 'Enter a valid address and port' "$fixture/proxy-invalid-output"
 printf '1\n1\n1\n3\n' > "$fixture/gated-input"
 if CHETOR_ENABLE_UNVERIFIED_INSTALL=0 main --wizard < "$fixture/gated-input" > "$fixture/gated-output" 2>&1; then :; else [[ $? == 4 ]]; fi
 grep -q 'Image ready; installation gated' "$fixture/gated-output"
-grep -q '^acquire <build> <podman-rootless>' "$TUI_CALLS"
+grep -q '^acquire <registry> <podman-rootless>' "$TUI_CALLS"
 ! grep -q '^preflight ' "$TUI_CALLS"
 ! grep -q '^install ' "$TUI_CALLS"
 
@@ -116,22 +118,15 @@ grep -q '^acquire <build> <podman-rootless>' "$TUI_CALLS"
     export TMPDIR="$fixture/tmp" CHETOR_ENABLE_UNVERIFIED_INSTALL=0
     TUI_VERSION=unknown
     tui_container_root() { printf '%s\n' "$fixture/standalone"; }
-    acquire_git_source() {
-        printf 'git-source <%s> <%s>\n' "$1" "$2" >> "$TUI_CALLS"
-        mkdir -p "$2"
-        touch "$2/Containerfile"
-        printf '[package]\nname = "chetor"\nversion = "0.1.0-alpha.25"\n' > "$2/Cargo.toml"
-        INSTALLER_SOURCE_COMMIT=0123456789abcdef0123456789abcdef01234567
-    }
     : > "$TUI_CALLS"
     printf '1\n1\n1\n3\n' > "$fixture/public-source-input"
     if main --wizard < "$fixture/public-source-input" > "$fixture/public-source-output" 2>&1; then exit 1; else [[ $? == 4 ]]; fi
-    grep -q '^git-source <direct> </.*/chetor>$' "$TUI_CALLS"
-    grep -q '^acquire <build> <podman-rootless> <direct> </.*/chetor> <localhost/chetor:0.1.0-alpha.25>$' "$TUI_CALLS"
+    grep -q '^acquire <registry> <podman-rootless> <direct> <ghcr.io/ousioo/chetor@sha256:' "$TUI_CALLS"
+    ! grep -q '^git-source ' "$TUI_CALLS"
     grep -q 'Image ready; installation gated' "$fixture/public-source-output"
     ! grep -q '^preflight ' "$TUI_CALLS"
     ! grep -q '^install ' "$TUI_CALLS"
-    [[ -z $(find "$fixture/tmp" -mindepth 1 -print -quit) ]]
+[[ -z $(find "$fixture/tmp" -mindepth 1 -print -quit) ]]
 )
 
 printf '1\nb\n2\n' | main --wizard > "$fixture/back-output" 2>&1

@@ -13,6 +13,7 @@ INSTALLER_DETECTED_RUNTIME=''
 INSTALLER_DETECTED_PRIVILEGE=''
 INSTALLER_RUNTIME_ERROR=''
 INSTALLER_CONNECTIVITY_ERROR=''
+INSTALLER_CONNECTIVITY_SOURCE=''
 installer_detect_runtime() {
     local rootless
     INSTALLER_DETECTED_RUNTIME=''
@@ -279,6 +280,81 @@ acquire_connectivity() {
         INSTALLER_CONNECTIVITY_ERROR="Upstream returned HTTP ${status:-unknown}."
         installer_error "$INSTALLER_CONNECTIVITY_ERROR"; return 1;
     }
+}
+
+# Resolve a public GHCR tag through the registry's authenticated manifest API.
+# The returned digest is immutable and is used for the subsequent image pull.
+acquire_curl_failure_reason() {
+    case ${1-} in
+        5|6) REPLY='proxy or hostname could not be resolved';;
+        7) REPLY='connection was refused';;
+        28) REPLY='connection timed out';;
+        35|60) REPLY='TLS verification failed';;
+        *) REPLY="request failed (curl exit ${1:-unknown})";;
+    esac
+}
+acquire_registry_digest() {
+    [[ $# == 2 ]] || { installer_error 'Usage: acquire_registry_digest CONNECTIVITY IMAGE_TAG'; return 2; }
+    local proxy=$1 image_tag=$2 token_response token_json token headers status digest config='' curl_status
+    INSTALLER_CONNECTIVITY_ERROR=''
+    INSTALLER_CONNECTIVITY_SOURCE=''
+    [[ $image_tag == ghcr.io/ousioo/chetor:alpha ]] || { installer_error 'Unsupported CHETOR release metadata reference.'; return 2; }
+    [[ $proxy == direct || $proxy == offline ]] || valid_proxy "$proxy" || { installer_error 'Invalid release metadata proxy.'; return 2; }
+    [[ $proxy != offline ]] || { installer_error 'Release metadata requires registry connectivity.'; return 1; }
+    if token_response=$(acquire_output "$proxy" curl --silent --show-error --connect-timeout 15 --max-time 30 \
+        --get --data-urlencode 'service=ghcr.io' --data-urlencode 'scope=repository:ousioo/chetor:pull' \
+        --write-out $'\n%{http_code}' https://ghcr.io/token); then
+        curl_status=0
+    else curl_status=$?; fi
+    if (( curl_status != 0 )); then
+        acquire_curl_failure_reason "$curl_status"
+        INSTALLER_CONNECTIVITY_SOURCE=https://ghcr.io/token
+        INSTALLER_CONNECTIVITY_ERROR="GHCR token service $REPLY."
+        installer_error "$INSTALLER_CONNECTIVITY_ERROR"; return 1
+    fi
+    status=${token_response##*$'\n'}
+    token_json=${token_response%$'\n'*}
+    unset token_response
+    [[ $status == 200 ]] || { INSTALLER_CONNECTIVITY_SOURCE=https://ghcr.io/token; INSTALLER_CONNECTIVITY_ERROR="GHCR token service returned HTTP ${status:-unknown}."; installer_error "$INSTALLER_CONNECTIVITY_ERROR"; return 1; }
+    token=$(printf '%s' "$token_json" | sed -n 's/.*"token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+    [[ -n $token ]] || token=$(printf '%s' "$token_json" | sed -n 's/.*"access_token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+    unset token_json
+    [[ $token =~ ^[A-Za-z0-9._~-]+$ ]] || { INSTALLER_CONNECTIVITY_SOURCE=https://ghcr.io/token; unset token; installer_error 'GHCR returned invalid release metadata.'; return 1; }
+    config=$(umask 077; mktemp "${TMPDIR:-/tmp}/chetor-ghcr-auth.XXXXXXXX") || { INSTALLER_CONNECTIVITY_SOURCE=https://ghcr.io/token; unset token; installer_error 'Cannot create private GHCR authorization file.'; return 1; }
+    if ! printf 'header = "Authorization: Bearer %s"\n' "$token" >"$config"; then
+        rm -f -- "$config"; INSTALLER_CONNECTIVITY_SOURCE=https://ghcr.io/token; unset token; installer_error 'Cannot prepare GHCR authorization.'; return 1;
+    fi
+    unset token
+    if headers=$(acquire_output "$proxy" curl --silent --show-error --connect-timeout 15 --max-time 30 \
+        --config "$config" --head --dump-header - --output /dev/null --write-out $'\n%{http_code}' \
+        -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json' \
+        https://ghcr.io/v2/ousioo/chetor/manifests/alpha); then curl_status=0; status=${headers##*$'\n'}; else curl_status=$?; status=000; fi
+    rm -f -- "$config"
+    digest=$(printf '%s\n' "$headers" | sed -n 's/^[Dd]ocker-[Cc]ontent-[Dd]igest:[[:space:]]*\(sha256:[a-f0-9]\{64\}\).*/\1/p' | tail -n 1)
+    if (( curl_status != 0 )); then
+        acquire_curl_failure_reason "$curl_status"
+        INSTALLER_CONNECTIVITY_SOURCE=https://ghcr.io/v2/ousioo/chetor/manifests/alpha
+        INSTALLER_CONNECTIVITY_ERROR="GHCR manifest request $REPLY."
+        installer_error "$INSTALLER_CONNECTIVITY_ERROR"; return 1
+    fi
+    [[ $status == 200 && $digest =~ ^sha256:[a-f0-9]{64}$ ]] || {
+        INSTALLER_CONNECTIVITY_SOURCE=https://ghcr.io/v2/ousioo/chetor/manifests/alpha
+        INSTALLER_CONNECTIVITY_ERROR="Cannot verify the public GHCR alpha manifest digest (HTTP ${status:-unknown})."
+        installer_error "$INSTALLER_CONNECTIVITY_ERROR"; return 1;
+    }
+    REPLY=$digest
+}
+
+installer_verify_release_image() {
+    [[ $# == 3 ]] || { installer_error 'Usage: installer_verify_release_image RUNTIME IMAGE VERSION'; return 2; }
+    local runtime=$1 image=$2 version=$3 actual
+    [[ $runtime == podman && $image =~ ^ghcr\.io/ousioo/chetor@sha256:[a-f0-9]{64}$ && $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$ ]] || {
+        installer_error 'Invalid immutable CHETOR release image metadata.'; return 2;
+    }
+    actual=$(timeout --kill-after=5s 30s "$runtime" image inspect --format '{{ index .Config.Labels "org.opencontainers.image.version" }}' "$image" 2>/dev/null) || {
+        installer_error 'Cannot inspect the acquired CHETOR release version.'; return 1;
+    }
+    [[ $actual == "$version" ]] || { installer_error 'Acquired CHETOR image version does not match this installer.'; return 1; }
 }
 
 acquire_retry() {
@@ -878,8 +954,7 @@ TUI_COLOR_CODE=''
 TUI_RESET_CODE=''
 TUI_BG_CODE=''
 TUI_MENU_BODY=''
-TUI_SOURCE_TEMP=''
-TUI_SOURCE_COMMIT=''
+TUI_INSTALLER_VERSION='0.1.0-alpha.25'
 
 tui_color() {
     local color=${1:-141}
@@ -909,12 +984,7 @@ tui_dimensions() {
     (( TUI_ROWS >= 1 )) || TUI_ROWS=1
 }
 tui_version() {
-    local root
-    [[ -n $TUI_VERSION && $TUI_VERSION != unknown && $TUI_VERSION != 'version unavailable' ]] && return 0
-    root=${TUI_CONTEXT:-${INSTALLER_ROOT:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)}} || return 1
-    if [[ ! -f $root/Cargo.toml && -n ${INSTALLER_ROOT:-} && -f $INSTALLER_ROOT/Cargo.toml ]]; then root=$INSTALLER_ROOT; fi
-    TUI_VERSION=$(awk -F '"' '$1 ~ /^version[[:space:]]*=/ { print $2; exit }' "$root/Cargo.toml" 2>/dev/null)
-    [[ -n $TUI_VERSION ]] || TUI_VERSION=unknown
+    TUI_VERSION=${TUI_INSTALLER_VERSION:-unknown}
 }
 tui_add_line() {
     TUI_DRAW_LINES+=("$1")
@@ -1193,20 +1263,9 @@ Type yes to continue. Type no to return." '> '
 tui_container_root() {
     cd -- "${INSTALLER_ROOT:-$(dirname -- "${BASH_SOURCE[0]}")/../..}" && pwd
 }
-tui_local_source_valid() {
-    local root=$1
-    [[ -f $root/Containerfile && -f $root/Cargo.toml && -f $root/Cargo.lock &&
-        -f $root/src/main.rs && -f $root/resources/default-workers/builtin.json && -f $root/web/index.html ]] || return 1
-    grep -Eq '^[[:space:]]*name[[:space:]]*=[[:space:]]*"chetor"[[:space:]]*$' "$root/Cargo.toml" || return 1
-    if [[ -f $root/scripts/check-installer-bundle.py ]]; then
-        python3 "$root/scripts/check-installer-bundle.py" >/dev/null 2>&1 || return 1
-    fi
-}
 tui_default_image() {
-    local version=${TUI_VERSION:-}
     tui_version || true
-    version=${TUI_VERSION:-unknown}
-    TUI_IMAGE="localhost/chetor:${version}"
+    TUI_IMAGE="ghcr.io/ousioo/chetor:${TUI_VERSION:-unknown}"
 }
 tui_proxy_credentials() {
     ACQUIRE_PROXY_USER=''; ACQUIRE_PROXY_PASS=''; TUI_PROXY_AUTH=''
@@ -1221,7 +1280,7 @@ tui_proxy_credentials() {
     [[ -n $ACQUIRE_PROXY_PASS ]] || { unset ACQUIRE_PROXY_USER ACQUIRE_PROXY_PASS; tui_panel 'Invalid proxy credentials' 'Password cannot be empty.'; return 1; }
 }
 tui_connectivity_screen() {
-    local result root connectivity_error failed_source failed_host
+    local result connectivity_error failed_source failed_host release_digest
     TUI_PROXY=${TUI_PROXY:-}
     while :; do
         tui_choose '1/3 Connectivity' 'Direct' 'HTTP proxy' || return $?
@@ -1252,7 +1311,7 @@ tui_connectivity_screen() {
             tui_screen '1/3 Connectivity' 'Testing selected route to trusted release services.'
             local source_url
             failed_source=''
-            for source_url in https://github.com/ https://raw.githubusercontent.com/ https://registry-1.docker.io/v2/ https://archive.torproject.org/ https://crates.io/ https://static.crates.io/; do
+            for source_url in https://ghcr.io/v2/; do
                 if installer_test_connectivity "$TUI_PROXY" "$source_url"; then
                     tui_panel 'Source reachable' "$source_url: available via selected route"
                 else
@@ -1263,8 +1322,16 @@ tui_connectivity_screen() {
                 fi
             done
             if [[ -z ${connectivity_error:-} ]]; then
-                tui_panel 'Connectivity result' "Connection succeeded using ${TUI_PROXY/direct/direct connection}."
-                break
+                if acquire_registry_digest "$TUI_PROXY" ghcr.io/ousioo/chetor:alpha; then
+                    release_digest=$REPLY
+                    connectivity_error=''
+                    tui_panel 'Connectivity result' "Connection succeeded using ${TUI_PROXY/direct/direct connection}."
+                    break
+                else
+                    connectivity_error=${INSTALLER_CONNECTIVITY_ERROR:-'Cannot verify the GHCR release manifest.'}
+                    failed_source=${INSTALLER_CONNECTIVITY_SOURCE:-https://ghcr.io/v2/ousioo/chetor/manifests/alpha}
+                    result=1
+                fi
             else
                 result=${result:-1}
             fi
@@ -1286,37 +1353,11 @@ The selected route remains required. No direct fallback was attempted."
                 Back) continue 2;;
             esac
         done
-        root=$(tui_container_root) || return 1
-        if [[ -n $TUI_RELEASE_IMAGE ]]; then
-            TUI_MODE=registry TUI_SOURCE=$TUI_RELEASE_IMAGE
-            TUI_EXPECTED=${TUI_RELEASE_IMAGE##*@}
-            TUI_IMAGE=$TUI_RELEASE_IMAGE
-        elif tui_local_source_valid "$root"; then
-            TUI_MODE=build TUI_SOURCE=$root
-            TUI_CONTEXT=$root
-            tui_default_image
-            tui_panel 'Acquisition selected' 'Building from the detected local CHETOR source tree.'
-        elif [[ -n $TUI_SOURCE_TEMP && -f $TUI_CONTEXT/Containerfile ]]; then
-            TUI_MODE=build TUI_SOURCE=$TUI_CONTEXT
-            tui_default_image
-            tui_panel 'Source verified' "ousioo/chetor main at $TUI_SOURCE_COMMIT. Build uses this verified checkout."
-        else
-            command -v git >/dev/null 2>&1 || { tui_panel 'Source unavailable' 'git is required to acquire verified CHETOR source.'; return 4; }
-            TUI_SOURCE_TEMP=$(umask 077; mktemp -d "${TMPDIR:-/tmp}/chetor-source-checkout.XXXXXXXX") || {
-                tui_panel 'Source unavailable' 'Cannot create private source staging directory.'; return 1;
-            }
-            TUI_CONTEXT=$TUI_SOURCE_TEMP/chetor
-            tui_screen 'Verified source acquisition' 'Fetching public ousioo/chetor main over HTTPS and verifying its Git revision.'
-            if ! acquire_git_source "$TUI_PROXY" "$TUI_CONTEXT"; then
-                tui_install_cleanup_secrets
-                return 1
-            fi
-            TUI_SOURCE_COMMIT=$INSTALLER_SOURCE_COMMIT
-            TUI_MODE=build TUI_SOURCE=$TUI_CONTEXT
-            TUI_VERSION=''
-            tui_default_image
-            tui_panel 'Source verified' "ousioo/chetor main at $TUI_SOURCE_COMMIT. Build uses this verified checkout."
-        fi
+        TUI_EXPECTED=$release_digest
+        TUI_SOURCE="ghcr.io/ousioo/chetor@$release_digest"
+        TUI_IMAGE=$TUI_SOURCE
+        TUI_MODE=registry
+        tui_panel 'Release image verified' "CHETOR $TUI_VERSION\nImage: $TUI_SOURCE\nDigest verified from the authenticated GHCR manifest over the selected route."
         return 0
     done
 }
@@ -1344,10 +1385,10 @@ tui_admin_screen() {
 tui_install_wizard() {
     local result step=1 preflight_error
     TUI_PORT=28780 TUI_USERNAME=admin TUI_PASSWORD='' TUI_STORAGE=${HOME:-/}/.local/share/chetor
-    TUI_CONTEXT=$(tui_container_root) || return 1
+    TUI_CONTEXT=''
     TUI_NAME=chetor TUI_STARTUP=now
     TUI_PROXY='' TUI_PROXY_AUTH=''
-    TUI_MODE='' TUI_SOURCE='' TUI_EXPECTED='' TUI_RELEASE_IMAGE=''
+    TUI_MODE='' TUI_SOURCE='' TUI_EXPECTED=''
     TUI_MENU_BODY=''
     tui_default_image
     TUI_RUNTIME=''
@@ -1396,10 +1437,16 @@ Startup: after installation | automatic startup: off"
                             local -a acquire_args=()
                             if [[ $TUI_MODE == registry ]]; then acquire_args=(registry "$TUI_RUNTIME" "$TUI_PROXY" "$TUI_SOURCE" "$TUI_EXPECTED")
                             else acquire_args=(build "$TUI_RUNTIME" "$TUI_PROXY" "$TUI_CONTEXT" "$TUI_IMAGE"); fi
-                            [[ $TUI_PROXY_AUTH != yes ]] || acquire_args+=(--proxy-auth)
+                            if [[ $TUI_PROXY_AUTH == yes || -n ${ACQUIRE_PROXY_USER:-} ]]; then acquire_args+=(--proxy-auth); fi
                             installer_acquire "${acquire_args[@]}"
                             result=$?
                             (( result == 0 )) || { TUI_LAST_STATUS=$result; tui_install_cleanup_secrets; return "$result"; }
+                            if [[ $TUI_MODE == registry ]] && ! installer_verify_release_image "$TUI_RUNTIME" "$TUI_SOURCE" "$TUI_VERSION"; then
+                                TUI_LAST_STATUS=1
+                                tui_panel 'Release image rejected' 'The acquired image version does not match the installer release metadata.'
+                                tui_install_cleanup_secrets
+                                return 1
+                            fi
                         fi
                         if [[ ${CHETOR_ENABLE_UNVERIFIED_INSTALL:-0} != 1 ]]; then
                             tui_panel 'Image ready; installation gated' 'Image acquisition completed. Installation remains disabled until image and gateway initialization are verified.'
@@ -1434,7 +1481,6 @@ tui_install_cleanup_secrets() {
     TUI_PASSWORD='' TUI_PROXY_PASS='' TUI_PROXY_AUTH=''
     ACQUIRE_PROXY_USER='' ACQUIRE_PROXY_PASS=''
     unset ACQUIRE_PROXY_USER ACQUIRE_PROXY_PASS
-    if [[ -n $TUI_SOURCE_TEMP ]]; then rm -rf -- "$TUI_SOURCE_TEMP"; TUI_SOURCE_TEMP=''; fi
     TUI_MENU_BODY=''
 }
 tui_update_workflow() {

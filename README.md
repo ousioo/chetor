@@ -10,13 +10,13 @@ It manages Tor workers, monitors bridge connectivity, and routes proxy traffic t
 - Destination checks that distinguish HTTP 403 from bridge failures.
 - Default Tor workers and combined worker management.
 - VLESS over TLS configuration and authenticated HTTP/SOCKS proxy listeners.
-- Rootless Podman image acquisition with direct or proxy-assisted builds.
+- Rootless Podman acquisition of verified, prebuilt GHCR container images.
 
 ## Requirements
 
 - Linux x86_64 for the current container image.
 - Local rootless Podman for image acquisition and container operation.
-- Direct Internet access or a supported HTTP, HTTPS, or SOCKS5 proxy for online acquisition.
+- Direct Internet access or an HTTP proxy for GHCR image acquisition.
 
 ## Installation
 
@@ -26,9 +26,11 @@ Download and start the public standalone installer:
 wget -O install.sh https://raw.githubusercontent.com/ousioo/chetor/main/install.sh && bash install.sh
 ```
 
-Choose **Start**, then **Direct** or **HTTP proxy**. The installer verifies and acquires source,
-builds the image, and keeps installation execution gated pending live acceptance. See
-[CONTAINER-PACKAGING.md](CONTAINER-PACKAGING.md) for proxy setup and isolated acceptance steps.
+Choose **Start**, then **Direct** or **HTTP proxy**. GitHub Actions builds CHETOR with bundled Tor,
+Lyrebird and Xray. The installer verifies GHCR release metadata and the immutable image digest;
+installation execution remains gated pending live acceptance. Source builds and offline image
+acquisition remain available through installer CLI commands. See
+[CONTAINER-PACKAGING.md](CONTAINER-PACKAGING.md) for isolated acceptance steps.
 
 ## Web UI
 

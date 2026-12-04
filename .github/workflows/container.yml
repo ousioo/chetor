@@ -1,0 +1,211 @@
+name: Container build
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  schedule:
+    - cron: '23 6 * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: chetor-container-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-publish:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Resolve current stable upstream dependencies
+        id: deps
+        run: python3 scripts/resolve-upstream-dependencies.py "$RUNNER_TEMP/chetor-dependencies"
+
+      - name: Verify Tor Expert Bundle signature
+        env:
+          TOR_ARCHIVE: ${{ runner.temp }}/chetor-dependencies/tor-expert-bundle-linux-x86_64-${{ steps.deps.outputs.tor_expert_version }}.tar.gz
+          TOR_SIGNATURE: ${{ runner.temp }}/chetor-dependencies/tor-expert-bundle-linux-x86_64-${{ steps.deps.outputs.tor_expert_version }}.tar.gz.asc
+          TOR_CHECKSUMS: ${{ runner.temp }}/chetor-dependencies/tor-sha256sums-signed-build.txt
+          TOR_CHECKSUMS_SIGNATURE: ${{ runner.temp }}/chetor-dependencies/tor-sha256sums-signed-build.txt.asc
+        run: |
+          set -euo pipefail
+          fingerprint=EF6E286DDA85EA2A4BA7DE684E2C6E8793298290
+          curl --fail --location --silent --show-error \
+            "https://keys.openpgp.org/vks/v1/by-fingerprint/$fingerprint" -o "$RUNNER_TEMP/tor-signing-key.asc"
+          mkdir -m 700 "$RUNNER_TEMP/tor-gnupg"
+          GNUPGHOME="$RUNNER_TEMP/tor-gnupg" gpg --batch --import "$RUNNER_TEMP/tor-signing-key.asc"
+          actual=$(GNUPGHOME="$RUNNER_TEMP/tor-gnupg" gpg --batch --with-colons --fingerprint "$fingerprint" | awk -F: '$1 == "fpr" {print $10; exit}')
+          test "$actual" = "$fingerprint"
+          GNUPGHOME="$RUNNER_TEMP/tor-gnupg" gpg --batch --verify "$TOR_CHECKSUMS_SIGNATURE" "$TOR_CHECKSUMS"
+          GNUPGHOME="$RUNNER_TEMP/tor-gnupg" gpg --batch --verify "$TOR_SIGNATURE" "$TOR_ARCHIVE"
+          archive_name=$(basename "$TOR_ARCHIVE")
+          expected=$(awk -v name="$archive_name" '$2 == name {print $1}' "$TOR_CHECKSUMS")
+          [[ "$expected" =~ ^[a-f0-9]{64}$ ]]
+          printf '%s  %s\n' "$expected" "$TOR_ARCHIVE" | sha256sum -c -
+
+      - name: Restore successful dependency build marker
+        id: cache
+        uses: actions/cache/restore@6b1bb4d720fbca3f79e2b40faca7e9a553165e06 # v5.0.0
+        with:
+          path: ${{ runner.temp }}/chetor-build-marker
+          key: chetor-build-${{ github.sha }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'Containerfile') }}-${{ steps.deps.outputs.tor_expert_version }}-${{ steps.deps.outputs.tor_expert_sha256 }}-${{ steps.deps.outputs.xray_version }}-${{ steps.deps.outputs.xray_sha256 }}
+
+      - name: Skip unchanged scheduled build
+        if: github.event_name == 'schedule' && steps.cache.outputs.cache-hit == 'true'
+        run: echo 'Source and resolved upstream artifact hashes already passed verification.' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Test application
+        if: github.event_name != 'schedule' || steps.cache.outputs.cache-hit != 'true'
+        run: cargo test --locked
+
+      - name: Test installer and packaging
+        if: github.event_name != 'schedule' || steps.cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          bash -n install.sh scripts/installer/operations.sh scripts/installer/tui.sh
+          python3 scripts/check-installer-bundle.py
+          python3 tests/resolve-upstream-dependencies.test.py
+          python3 tests/github-actions-workflow.test.py
+          node tests/ui-utils.test.cjs
+          node tests/bridge-selection.test.cjs
+          bash tests/install-core.test.sh
+          bash tests/install-acquisition.test.sh
+          bash tests/install-tui.test.sh
+          python3 tests/install-tui-pty.test.py
+          bash tests/install-execution.test.sh
+          bash tests/install-bootstrap.test.sh
+          bash tests/container-packaging.test.sh
+
+      - name: Build linux amd64 image
+        if: github.event_name != 'schedule' || steps.cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml | head -1)
+          docker build --platform linux/amd64 --tag chetor-ci:verify --file Containerfile \
+            --build-arg CHETOR_VERSION="$version" \
+            --build-arg CHETOR_REVISION="$GITHUB_SHA" \
+            --build-arg TOR_EXPERT_VERSION="${{ steps.deps.outputs.tor_expert_version }}" \
+            --build-arg TOR_VERSION="${{ steps.deps.outputs.tor_version }}" \
+            --build-arg LYREBIRD_VERSION="${{ steps.deps.outputs.lyrebird_version }}" \
+            --build-arg TOR_EXPERT_URL="${{ steps.deps.outputs.tor_expert_url }}" \
+            --build-arg TOR_EXPERT_SHA256="${{ steps.deps.outputs.tor_expert_sha256 }}" \
+            --build-arg XRAY_VERSION="${{ steps.deps.outputs.xray_version }}" \
+            --build-arg XRAY_URL="${{ steps.deps.outputs.xray_url }}" \
+            --build-arg XRAY_SHA256="${{ steps.deps.outputs.xray_sha256 }}" .
+
+      - name: Verify runtime image
+        if: github.event_name != 'schedule' || steps.cache.outputs.cache-hit != 'true'
+        env:
+          TOR_VERSION: ${{ steps.deps.outputs.tor_version }}
+          LYREBIRD_VERSION: ${{ steps.deps.outputs.lyrebird_version }}
+          XRAY_VERSION: ${{ steps.deps.outputs.xray_version }}
+          CHETOR_VERSION: ${{ steps.deps.outputs.chetor_version }}
+        run: |
+          set -euo pipefail
+          test "$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.version" }}' chetor-ci:verify)" = "$CHETOR_VERSION"
+          test "$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' chetor-ci:verify)" = "$GITHUB_SHA"
+          for executable in /usr/local/bin/chetor /usr/bin/tor /usr/bin/lyrebird /usr/local/bin/xray; do
+            docker run --rm --entrypoint /bin/sh chetor-ci:verify -c "test -x $executable"
+          done
+          docker run --rm --entrypoint /usr/bin/tor chetor-ci:verify --version | grep -F "Tor $TOR_VERSION"
+          docker run --rm --entrypoint /usr/bin/lyrebird chetor-ci:verify -version 2>&1 | grep -F "$LYREBIRD_VERSION"
+          docker run --rm --entrypoint /usr/local/bin/xray chetor-ci:verify version | grep -F "$XRAY_VERSION"
+          docker run --rm --entrypoint /bin/sh chetor-ci:verify -ec 'ldd /usr/bin/tor /usr/bin/lyrebird /usr/local/bin/xray /usr/local/bin/chetor 2>&1 | tee /tmp/libs; ! grep -F "not found" /tmp/libs'
+          if docker image inspect --format '{{json .Config.Env}} {{json .Config.Cmd}} {{json .Config.Entrypoint}}' chetor-ci:verify | grep -Eiq 'https?://[^ ]*:[^ ]*@|127\.0\.0\.1:10808|host\.containers\.internal'; then
+            echo 'Proxy settings or credentials found in image configuration.' >&2
+            exit 1
+          fi
+          if docker history --no-trunc chetor-ci:verify | grep -Eiq 'https?://[^ ]*:[^ ]*@|127\.0\.0\.1:10808|host\.containers\.internal|proxy-user|HTTP_PROXY|HTTPS_PROXY'; then
+            echo 'Proxy settings or credentials found in image history.' >&2
+            exit 1
+          fi
+          docker run --detach --rm --network none --name chetor-gateway-check chetor-ci:verify
+          for attempt in $(seq 1 30); do
+            state=$(docker inspect --format '{{.State.Status}}' chetor-gateway-check 2>/dev/null || true)
+            test "$state" = running && break
+            sleep 1
+          done
+          test "$(docker inspect --format '{{.State.Status}}' chetor-gateway-check)" = running
+          docker logs chetor-gateway-check 2>&1 | grep -F 'Combined default and custom worker mode active'
+          docker stop --time 10 chetor-gateway-check
+
+      - name: Record resolved dependencies
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}
+        run: |
+          cat "$RUNNER_TEMP/chetor-dependencies/resolved-dependencies.json" >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$EVENT_NAME" == schedule && "$CACHE_HIT" == true ]]; then
+            echo 'No build: source and all resolved dependency versions and hashes match a successful cached build.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Login to GHCR
+        if: github.ref == 'refs/heads/main' && (github.event_name != 'schedule' || steps.cache.outputs.cache-hit != 'true')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+
+      - name: Publish immutable verified build
+        if: github.ref == 'refs/heads/main' && (github.event_name != 'schedule' || steps.cache.outputs.cache-hit != 'true')
+        id: image
+        env:
+          CHETOR_VERSION: ${{ steps.deps.outputs.chetor_version }}
+        run: |
+          set -euo pipefail
+          image=ghcr.io/ousioo/chetor
+          build_id="build-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          docker tag chetor-ci:verify "$image:$build_id"
+          docker push "$image:$build_id"
+          digest=$(docker image inspect --format '{{index .RepoDigests 0}}' "$image:$build_id" | sed 's/.*@//')
+          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+          printf '{"image":"%s","digest":"%s","build_id":"%s","source_revision":"%s","version":"%s"}\n' \
+            "$image" "$digest" "$build_id" "$GITHUB_SHA" "$CHETOR_VERSION" > "$RUNNER_TEMP/release-metadata.json"
+          printf 'digest=%s\nbuild_id=%s\n' "$digest" "$build_id" >> "$GITHUB_OUTPUT"
+          mkdir -p "$RUNNER_TEMP/chetor-build-marker"
+          printf '%s\n' "$digest" > "$RUNNER_TEMP/chetor-build-marker/passed"
+
+      - name: Retain release metadata artifact
+        if: success() && github.ref == 'refs/heads/main' && (github.event_name != 'schedule' || steps.cache.outputs.cache-hit != 'true')
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: chetor-build-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/chetor-dependencies/resolved-dependencies.json
+            ${{ runner.temp }}/release-metadata.json
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Publish alpha channel or stable latest
+        if: github.ref == 'refs/heads/main' && (github.event_name != 'schedule' || steps.cache.outputs.cache-hit != 'true')
+        env:
+          CHETOR_VERSION: ${{ steps.deps.outputs.chetor_version }}
+          IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
+          BUILD_ID: ${{ steps.image.outputs.build_id }}
+        run: |
+          set -euo pipefail
+          image=ghcr.io/ousioo/chetor
+          docker tag "chetor-ci:verify" "$image:$CHETOR_VERSION"
+          docker push "$image:$CHETOR_VERSION"
+          if [[ "$CHETOR_VERSION" == *alpha* || "$CHETOR_VERSION" == *beta* ]]; then
+            docker tag "chetor-ci:verify" "$image:alpha"
+            docker push "$image:alpha"
+          elif [[ "$CHETOR_VERSION" != *-* ]]; then
+            docker tag "chetor-ci:verify" "$image:latest"
+            docker push "$image:latest"
+          fi
+          printf 'Image: %s@%s\nBuild identifier: %s\nSource revision: %s\n' \
+            "$image" "$IMAGE_DIGEST" "$BUILD_ID" "$GITHUB_SHA" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Save successful dependency build marker
+        if: success() && github.ref == 'refs/heads/main' && (github.event_name != 'schedule' || steps.cache.outputs.cache-hit != 'true')
+        uses: actions/cache/save@6b1bb4d720fbca3f79e2b40faca7e9a553165e06 # v5.0.0
+        with:
+          path: ${{ runner.temp }}/chetor-build-marker
+          key: chetor-build-${{ github.sha }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'Containerfile') }}-${{ steps.deps.outputs.tor_expert_version }}-${{ steps.deps.outputs.tor_expert_sha256 }}-${{ steps.deps.outputs.xray_version }}-${{ steps.deps.outputs.xray_sha256 }}

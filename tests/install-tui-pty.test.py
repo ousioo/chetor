@@ -36,7 +36,9 @@ installer_test_connectivity() {{
   fi
   INSTALLER_CONNECTIVITY_ERROR=''; return 0
 }}
-installer_acquire() {{ record "acquire:$1:$2:$3"; return 0; }}
+acquire_registry_digest() {{ [[ $2 == ghcr.io/ousioo/chetor:alpha ]]; REPLY=sha256:0000000000000000000000000000000000000000000000000000000000000000; }}
+installer_verify_release_image() {{ [[ $3 == 0.1.0-alpha.25 ]]; }}
+installer_acquire() {{ record "acquire:$1:$2:$3:$4:$5"; return 0; }}
 installer_install_preflight() {{ record "preflight:$1:$2:$4"; return 0; }}
 installer_install() {{ [[ $# == 8 ]] || return 1; [[ $6 == wizard-secret-123 && $7 == now && $8 == chetor ]] || return 1; record "install:$1:$2:$3:$4:$5:$7:$8"; return 0; }}
 installer_update() {{ record update; return 0; }}
@@ -197,8 +199,8 @@ def assert_connectivity_failure_screen(terminal):
     visible = " ".join(line.strip() for line in terminal.screen.lines())
     expected = (
         "Connectivity test failed",
-        "Source: https://github.com/",
-        "Hostname: github.com",
+        "Source: https://ghcr.io/v2/",
+        "Hostname: ghcr.io",
         "Reason: Connection timed out using the selected route.",
     )
     for item in expected:
@@ -323,11 +325,11 @@ def test_three_screen_install(directory):
         index = terminal.output.find(b"wizard-secret-123")
         raise AssertionError(f"administrator password appeared in PTY output near: {terminal.output[max(0,index-120):index+180]!r}")
     calls = log.read_text().splitlines()
-    expected_connectivity = [f"connect:direct:{attempt}" for attempt in range(1, 7)]
+    expected_connectivity = ["connect:direct:1"]
     expected_calls = expected_connectivity + [
-        "acquire:build:podman-rootless:direct",
+        "acquire:registry:podman-rootless:direct:ghcr.io/ousioo/chetor@sha256:0000000000000000000000000000000000000000000000000000000000000000:sha256:0000000000000000000000000000000000000000000000000000000000000000",
         "preflight:podman-rootless:chetor:28780",
-        "install:localhost/chetor:0.1.0-alpha.25:podman-rootless:28780:" + str(Path(directory).joinpath("home/.local/share/chetor")) + ":admin:now:chetor",
+        "install:ghcr.io/ousioo/chetor@sha256:0000000000000000000000000000000000000000000000000000000000000000:podman-rootless:28780:" + str(Path(directory).joinpath("home/.local/share/chetor")) + ":admin:now:chetor",
     ]
     if calls != expected_calls:
         raise AssertionError(f"unexpected three-screen operation calls: {calls!r}")
@@ -373,7 +375,7 @@ def test_proxy_install(directory):
     calls = log.read_text().splitlines()
     if calls[:2] != [f"connect:{proxy}:1", f"connect:{proxy}:2"]:
         raise AssertionError(f"proxy was not retained across retry: {calls!r}")
-    if not any(call.startswith("acquire:build:podman-rootless:" + proxy) for call in calls):
+    if not any(call.startswith("acquire:registry:podman-rootless:" + proxy) for call in calls):
         raise AssertionError(f"proxy route was not passed to acquisition: {calls!r}")
     if not any(call.startswith("install:") for call in calls):
         raise AssertionError(f"proxy-assisted wizard did not reach install: {calls!r}")
@@ -411,7 +413,7 @@ def test_runtime_failure(directory):
     terminal.expect("Welcome")
     down(terminal, 1); time.sleep(0.1); terminal.send("\n")
     terminal.exit()
-    expected_calls = [f"connect:direct:{attempt}" for attempt in range(1, 7)] + ["doctor"]
+    expected_calls = ["connect:direct:1", "doctor"]
     if log.read_text().splitlines() != expected_calls:
         raise AssertionError("runtime failure did not preserve connectivity and diagnostics workflows")
 

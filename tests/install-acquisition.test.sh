@@ -35,7 +35,8 @@ case ${1:-} in
   image)
     case ${2:-} in
       inspect)
-        if [[ ${3:-} == --format ]]; then printf '["%s"]\n' "$TEST_REFERENCE"
+        if [[ ${3:-} == --format && ${4:-} == *org.opencontainers.image.version* ]]; then printf '%s\n' "${TEST_IMAGE_VERSION:-0.1.0-alpha.25}"
+        elif [[ ${3:-} == --format ]]; then printf '["%s"]\n' "$TEST_REFERENCE"
         elif [[ ${3:-} == localhost/* && ! -f $TEST_FIXTURE/tagged ]]; then exit 1; fi;;
       tag) touch "$TEST_FIXTURE/tagged";;
       rm) :;;
@@ -60,6 +61,27 @@ export TEST_REFERENCE="registry.example/chetor@sha256:$(printf '%064d' 0)"
 expected="sha256:$(printf '%064d' 0)"
 source "$repo/install.sh"
 acquire_read_proxy_credentials() { ACQUIRE_PROXY_USER='proxy user'; ACQUIRE_PROXY_PASS='p@ss:word'; }
+
+acquire_output() {
+    local proxy=$1; shift
+    [[ $proxy == direct || $proxy == http://proxy.example:8080 ]]
+    if [[ "$*" == *'https://ghcr.io/token'* ]]; then
+        printf '{"token":"fixturetoken123"}\n200'
+    elif [[ "$*" == *'/manifests/alpha'* ]]; then
+        local config_file=''
+        while (( $# )); do if [[ $1 == --config ]]; then config_file=$2; shift; fi; shift; done
+        [[ -f $config_file ]] && grep -q 'Bearer fixturetoken123' "$config_file"
+        printf 'HTTP/2 200\r\nDocker-Content-Digest: sha256:%064d\r\n\r\n%s' 0 "${TEST_MANIFEST_STATUS:-200}"
+    else return 1; fi
+}
+acquire_registry_digest direct ghcr.io/ousioo/chetor:alpha
+[[ $REPLY == "sha256:$(printf '%064d' 0)" ]]
+[[ -z $(find "$fixture/tmp" -name 'chetor-ghcr-auth.*' -print -quit) ]]
+if TEST_MANIFEST_STATUS=403 acquire_registry_digest direct ghcr.io/ousioo/chetor:alpha >/dev/null 2>&1; then exit 1; fi
+[[ $INSTALLER_CONNECTIVITY_ERROR == 'Cannot verify the public GHCR alpha manifest digest (HTTP 403).' ]]
+unset -f acquire_output
+installer_verify_release_image podman "ghcr.io/ousioo/chetor@sha256:$(printf '%064d' 0)" 0.1.0-alpha.25
+if TEST_IMAGE_VERSION=0.1.0-alpha.24 installer_verify_release_image podman "ghcr.io/ousioo/chetor@sha256:$(printf '%064d' 0)" 0.1.0-alpha.25; then exit 1; fi
 
 acquire_image registry podman-rootless direct "$TEST_REFERENCE" "$expected" >/dev/null
 TEST_HTTP_STATUS=401 acquire_image registry podman-rootless direct "$TEST_REFERENCE" "$expected" >/dev/null

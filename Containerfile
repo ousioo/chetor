@@ -17,21 +17,40 @@ RUN set -eu; mkdir -p /build/third-party-licenses; \
 
 # Pinned upstream release artifacts; checksums are from the upstream release pages.
 FROM docker.io/library/rust:1-trixie AS dependencies
+ARG TOR_EXPERT_VERSION=16.0
+ARG TOR_VERSION=0.4.9.15
+ARG LYREBIRD_VERSION=0.9.0
+ARG TOR_EXPERT_URL=https://archive.torproject.org/tor-package-archive/torbrowser/16.0/tor-expert-bundle-linux-x86_64-16.0.tar.gz
+ARG TOR_EXPERT_SHA256=cc950ebe9acb80188325c3a2cd8817def7dd7237d6fdcd861bb87b234a0cb2fd
+ARG XRAY_VERSION=26.11.9
+ARG XRAY_URL=https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-linux-64.zip
+ARG XRAY_SHA256=b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82
 WORKDIR /downloads
 RUN command -v curl && command -v tar && command -v sha256sum && command -v unzip
-RUN curl --fail --location --retry 2 -o tor-expert.tar.gz https://archive.torproject.org/tor-package-archive/torbrowser/16.0/tor-expert-bundle-linux-x86_64-16.0.tar.gz \
-    && echo 'cc950ebe9acb80188325c3a2cd8817def7dd7237d6fdcd861bb87b234a0cb2fd  tor-expert.tar.gz' | sha256sum -c - \
+RUN curl --fail --location --retry 2 -o tor-expert.tar.gz "$TOR_EXPERT_URL" \
+    && echo "$TOR_EXPERT_SHA256  tor-expert.tar.gz" | sha256sum -c - \
     && tar -xzf tor-expert.tar.gz \
     && test -x /downloads/tor/tor/tor \
-    && LD_LIBRARY_PATH=/downloads/tor/tor /downloads/tor/tor/tor --version | grep -F 'Tor 0.4.9.15' \
-    && test -x /downloads/tor/pluggable_transports/lyrebird
-RUN curl --fail --location --retry 2 -o xray.zip https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-linux-64.zip \
-    && echo 'b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82  xray.zip' | sha256sum -c - \
+    && LD_LIBRARY_PATH=/downloads/tor/tor /downloads/tor/tor/tor --version | grep -F "Tor $TOR_VERSION" \
+    && test -x /downloads/tor/pluggable_transports/lyrebird \
+    && /downloads/tor/pluggable_transports/lyrebird --version 2>&1 | grep -F "$LYREBIRD_VERSION"
+RUN curl --fail --location --retry 2 -o xray.zip "$XRAY_URL" \
+    && echo "$XRAY_SHA256  xray.zip" | sha256sum -c - \
     && mkdir /downloads/xray-release \
     && unzip -q xray.zip -d /downloads/xray-release
 
 FROM docker.io/library/debian:trixie-slim AS runtime
-LABEL org.opencontainers.image.version="0.1.0-alpha.25"
+ARG CHETOR_VERSION=0.1.0-alpha.25
+ARG CHETOR_REVISION=unknown
+ARG TOR_EXPERT_VERSION=16.0
+ARG TOR_VERSION=0.4.9.15
+ARG LYREBIRD_VERSION=0.9.0
+ARG XRAY_VERSION=26.11.9
+LABEL org.opencontainers.image.title="CHETOR" \
+      org.opencontainers.image.version="$CHETOR_VERSION" \
+      org.opencontainers.image.revision="$CHETOR_REVISION" \
+      org.opencontainers.image.source="https://github.com/ousioo/chetor" \
+      org.opencontainers.image.description="CHETOR gateway with Tor $TOR_VERSION, Lyrebird $LYREBIRD_VERSION from Tor Expert Bundle $TOR_EXPERT_VERSION and Xray $XRAY_VERSION"
 COPY --from=build /build/target/release/chetor /usr/local/bin/chetor
 COPY --from=dependencies /downloads/tor /opt/tor
 COPY --from=dependencies /downloads/tor/tor/tor /usr/bin/tor

@@ -1,6 +1,6 @@
 # Container packaging
 
-This package targets Linux x86_64. Tor `0.4.9.15` and Lyrebird `0.9.0` come together from Tor Expert Bundle `16.0`, downloaded from the versioned Tor Project URL and checked against its published SHA256. The full bundle is preserved under `/opt/tor`; Tor's bundled shared libraries are exposed through `LD_LIBRARY_PATH`, and the Tor executable version is checked during build. Xray `26.11.9` comes from its versioned GitHub release URL and is checked against the release asset SHA256. Build and runtime use Debian-derived base images without contacting Debian repositories. The Rust base supplies compiler/build, curl, tar, `unzip`, checksum and certificate tools; runtime CA certificates are copied from that verified-HTTPS build environment. The image build checks runtime shared-library resolution. Tor Expert Bundle notices, Xray's MPL-2.0 license, the bridge snapshot BSD-3-Clause license and Cargo registry license/notice files are retained in the image. Base image tags remain mutable, so identical source contexts do not guarantee byte-for-byte identical images.
+This package targets Linux x86_64. GitHub Actions resolves the current stable Tor Expert Bundle and Xray release, verifies Tor's detached archive signature and signed official SHA256 list using the pinned Tor Browser Developers fingerprint, verifies Xray's official SHA256 release asset, and records artifact URLs, hashes and exact executable versions. Tor and Lyrebird come together from the Expert Bundle. The complete bundle is preserved under `/opt/tor`; Tor's bundled shared libraries are exposed through `LD_LIBRARY_PATH`. Developer builds use the pinned defaults in `Containerfile`. Build and runtime use Debian-derived base images without contacting Debian repositories. The Rust base supplies compiler/build, curl, tar, `unzip`, checksum and certificate tools; runtime CA certificates are copied from that verified-HTTPS build environment. The image build checks runtime shared-library resolution. Tor Expert Bundle notices, Xray's MPL-2.0 license, the bridge snapshot BSD-3-Clause license and Cargo registry license/notice files are retained in the image. Base image tags remain mutable, so identical source contexts do not guarantee byte-for-byte identical images.
 
 Lyrebird 0.9.0 is obtained from the Tor Project's Tor Expert Bundle 16.0. Its archive SHA256 is `cc950ebe9acb80188325c3a2cd8817def7dd7237d6fdcd861bb87b234a0cb2fd`, published in the [Tor Project checksum list](https://archive.torproject.org/tor-package-archive/torbrowser/16.0/sha256sums-signed-build.txt); the [release announcement](https://blog.torproject.org/new-release-tor-browser-160/) identifies the Lyrebird version. Bundle license notices are retained in the image.
 
@@ -20,7 +20,7 @@ unset chetor_password
 
 Review ownership and permissions before starting. Use HTTPS or an SSH tunnel for browser access; do not expose the management listener directly to an untrusted network. The image must be verified before production use.
 
-## Experimental image acquisition
+## GHCR release images
 
 Run the public standalone installer from glessen:
 
@@ -29,13 +29,13 @@ wget -O install.sh https://raw.githubusercontent.com/ousioo/chetor/main/install.
 bash install.sh
 ```
 
-No arguments opens `Start / Exit`; no execution opt-in needed to view the menu. `Start` presents `Direct / HTTP proxy`; proxy host and port default to `127.0.0.1` and `10808` when left empty. `Start` checks local rootless Podman, tests the selected direct or proxy route, then acquires `https://github.com/ousioo/chetor.git` `main`. It compares the GitHub `ls-remote` commit with the shallow clone's `HEAD`, validates Git objects and installer bundle synchronization, then builds through the selected route. Proxy-assisted rootless builds use `slirp4netns:allow_host_loopback=true` and Podman's host gateway alias for glessen's `127.0.0.1:10808`; host networking and host configuration remain unchanged.
+No arguments opens `Start / Exit`. `Start` presents `Direct / HTTP proxy`; proxy host and port default to `127.0.0.1` and `10808` when left empty. The installer checks the selected route against GHCR, reads the public `alpha` release manifest through GHCR's authenticated token and manifest endpoints, and obtains its trusted `Docker-Content-Digest`. Podman pulls that immutable digest; the installer checks the pulled repository digest and image version label before showing the installation review. Proxy settings are passed only for that selected route. No source repository, Tor, Xray, crates.io or Debian repository connectivity is required by normal installation.
 
-Image acquisition and build work without an execution opt-in. By default, the installer stops after building and reports that installation remains gated. Verify image metadata and gateway initialization before choosing installation. The existing opt-in is required for controlled live acceptance; installation still rejects an existing container, storage path or occupied port, uses rootless Podman and publishes management on `127.0.0.1` only. For a fresh test, select an unused storage path and port, then run this image explicitly:
+Image acquisition works without an execution opt-in. Installation remains gated until live acceptance verifies the candidate image and safe gateway initialization. Installation still rejects an existing container, storage path or occupied port, uses rootless Podman and publishes management on `127.0.0.1` only. The `alpha` and version tags move only after all CI checks pass; every workflow run also publishes a unique `build-<run-id>-<attempt>` identifier and records its immutable registry digest with source and dependency metadata. Alpha builds never update `latest`.
 
 ```sh
 RUN_ID=$(date -u +%Y%m%dT%H%M%SZ)
-IMAGE=localhost/chetor:0.1.0-alpha.25
+IMAGE=ghcr.io/ousioo/chetor@sha256:PASTE_64_HEX_DIGEST_FROM_INSTALLER
 STORAGE="$HOME/.local/share/acceptance-$RUN_ID"
 PORT=28789
 test ! -e "$STORAGE"
@@ -47,10 +47,10 @@ podman rm "chetor-acceptance-$RUN_ID"
 rm -rf -- "$STORAGE"
 ```
 
-Use the image tag shown by the build if its version differs. This opt-in applies to this shell command only. Do not select `boot` for isolated acceptance. Remove only the uniquely named acceptance container and storage after recording results.
+Copy the reviewed immutable digest reference displayed by the installer into `IMAGE` before running the command. This opt-in applies to this shell command only. Do not select `boot` for isolated acceptance. Remove only the uniquely named acceptance container and storage after recording results.
 The command prompts for the web password twice and asks for installation confirmation.
 
-`install.sh --acquire MODE RUNTIME CONNECTIVITY SOURCE EXPECTED [--proxy-auth]` performs acquisition only; it does not install or start CHETOR. Runtime acquisition and installation are currently restricted to local rootless Podman. No registry image is currently asserted to be published.
+`install.sh --acquire MODE RUNTIME CONNECTIVITY SOURCE EXPECTED [--proxy-auth]` performs acquisition only; it does not install or start CHETOR. Runtime acquisition and installation are currently restricted to local rootless Podman. Registry acquisition requires an immutable SHA256 reference plus the same expected digest. Archive import remains offline. Developer source builds remain supported and retain their isolated rootless proxy routing behavior.
 
 * Registry: `--acquire registry podman-rootless direct registry.example/chetor@sha256:... sha256:...`. Supply the full trusted digest twice; the pulled image's repository digest is checked. Replace `direct` with `http://host:port`, `https://host:port`, or `socks5h://host:port`. HTTP proxy credentials are prompted after HTTP 407. Add `--proxy-auth` to prompt before acquisition, including for SOCKS5 authentication. Credentials never appear in the configured proxy address, curl arguments, or installer logs; child Podman processes receive an authenticated proxy URL through their environment. Other runtimes remain disabled.
 * Archive: `--acquire archive podman-rootless offline /path/image.tar ARCHIVE_SHA256`. Obtain the expected SHA256 through a trusted channel. This verifies archive bytes, not publisher identity. Import failure is reported without deleting other local images. Review the archive and use isolated image storage when existing tags must be preserved.

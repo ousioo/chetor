@@ -8,6 +8,7 @@ INSTALLER_DETECTED_RUNTIME=''
 INSTALLER_DETECTED_PRIVILEGE=''
 INSTALLER_RUNTIME_ERROR=''
 INSTALLER_CONNECTIVITY_ERROR=''
+INSTALLER_CONNECTIVITY_SOURCE=''
 installer_detect_runtime() {
     local rootless
     INSTALLER_DETECTED_RUNTIME=''
@@ -274,6 +275,81 @@ acquire_connectivity() {
         INSTALLER_CONNECTIVITY_ERROR="Upstream returned HTTP ${status:-unknown}."
         installer_error "$INSTALLER_CONNECTIVITY_ERROR"; return 1;
     }
+}
+
+# Resolve a public GHCR tag through the registry's authenticated manifest API.
+# The returned digest is immutable and is used for the subsequent image pull.
+acquire_curl_failure_reason() {
+    case ${1-} in
+        5|6) REPLY='proxy or hostname could not be resolved';;
+        7) REPLY='connection was refused';;
+        28) REPLY='connection timed out';;
+        35|60) REPLY='TLS verification failed';;
+        *) REPLY="request failed (curl exit ${1:-unknown})";;
+    esac
+}
+acquire_registry_digest() {
+    [[ $# == 2 ]] || { installer_error 'Usage: acquire_registry_digest CONNECTIVITY IMAGE_TAG'; return 2; }
+    local proxy=$1 image_tag=$2 token_response token_json token headers status digest config='' curl_status
+    INSTALLER_CONNECTIVITY_ERROR=''
+    INSTALLER_CONNECTIVITY_SOURCE=''
+    [[ $image_tag == ghcr.io/ousioo/chetor:alpha ]] || { installer_error 'Unsupported CHETOR release metadata reference.'; return 2; }
+    [[ $proxy == direct || $proxy == offline ]] || valid_proxy "$proxy" || { installer_error 'Invalid release metadata proxy.'; return 2; }
+    [[ $proxy != offline ]] || { installer_error 'Release metadata requires registry connectivity.'; return 1; }
+    if token_response=$(acquire_output "$proxy" curl --silent --show-error --connect-timeout 15 --max-time 30 \
+        --get --data-urlencode 'service=ghcr.io' --data-urlencode 'scope=repository:ousioo/chetor:pull' \
+        --write-out $'\n%{http_code}' https://ghcr.io/token); then
+        curl_status=0
+    else curl_status=$?; fi
+    if (( curl_status != 0 )); then
+        acquire_curl_failure_reason "$curl_status"
+        INSTALLER_CONNECTIVITY_SOURCE=https://ghcr.io/token
+        INSTALLER_CONNECTIVITY_ERROR="GHCR token service $REPLY."
+        installer_error "$INSTALLER_CONNECTIVITY_ERROR"; return 1
+    fi
+    status=${token_response##*$'\n'}
+    token_json=${token_response%$'\n'*}
+    unset token_response
+    [[ $status == 200 ]] || { INSTALLER_CONNECTIVITY_SOURCE=https://ghcr.io/token; INSTALLER_CONNECTIVITY_ERROR="GHCR token service returned HTTP ${status:-unknown}."; installer_error "$INSTALLER_CONNECTIVITY_ERROR"; return 1; }
+    token=$(printf '%s' "$token_json" | sed -n 's/.*"token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+    [[ -n $token ]] || token=$(printf '%s' "$token_json" | sed -n 's/.*"access_token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+    unset token_json
+    [[ $token =~ ^[A-Za-z0-9._~-]+$ ]] || { INSTALLER_CONNECTIVITY_SOURCE=https://ghcr.io/token; unset token; installer_error 'GHCR returned invalid release metadata.'; return 1; }
+    config=$(umask 077; mktemp "${TMPDIR:-/tmp}/chetor-ghcr-auth.XXXXXXXX") || { INSTALLER_CONNECTIVITY_SOURCE=https://ghcr.io/token; unset token; installer_error 'Cannot create private GHCR authorization file.'; return 1; }
+    if ! printf 'header = "Authorization: Bearer %s"\n' "$token" >"$config"; then
+        rm -f -- "$config"; INSTALLER_CONNECTIVITY_SOURCE=https://ghcr.io/token; unset token; installer_error 'Cannot prepare GHCR authorization.'; return 1;
+    fi
+    unset token
+    if headers=$(acquire_output "$proxy" curl --silent --show-error --connect-timeout 15 --max-time 30 \
+        --config "$config" --head --dump-header - --output /dev/null --write-out $'\n%{http_code}' \
+        -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json' \
+        https://ghcr.io/v2/ousioo/chetor/manifests/alpha); then curl_status=0; status=${headers##*$'\n'}; else curl_status=$?; status=000; fi
+    rm -f -- "$config"
+    digest=$(printf '%s\n' "$headers" | sed -n 's/^[Dd]ocker-[Cc]ontent-[Dd]igest:[[:space:]]*\(sha256:[a-f0-9]\{64\}\).*/\1/p' | tail -n 1)
+    if (( curl_status != 0 )); then
+        acquire_curl_failure_reason "$curl_status"
+        INSTALLER_CONNECTIVITY_SOURCE=https://ghcr.io/v2/ousioo/chetor/manifests/alpha
+        INSTALLER_CONNECTIVITY_ERROR="GHCR manifest request $REPLY."
+        installer_error "$INSTALLER_CONNECTIVITY_ERROR"; return 1
+    fi
+    [[ $status == 200 && $digest =~ ^sha256:[a-f0-9]{64}$ ]] || {
+        INSTALLER_CONNECTIVITY_SOURCE=https://ghcr.io/v2/ousioo/chetor/manifests/alpha
+        INSTALLER_CONNECTIVITY_ERROR="Cannot verify the public GHCR alpha manifest digest (HTTP ${status:-unknown})."
+        installer_error "$INSTALLER_CONNECTIVITY_ERROR"; return 1;
+    }
+    REPLY=$digest
+}
+
+installer_verify_release_image() {
+    [[ $# == 3 ]] || { installer_error 'Usage: installer_verify_release_image RUNTIME IMAGE VERSION'; return 2; }
+    local runtime=$1 image=$2 version=$3 actual
+    [[ $runtime == podman && $image =~ ^ghcr\.io/ousioo/chetor@sha256:[a-f0-9]{64}$ && $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$ ]] || {
+        installer_error 'Invalid immutable CHETOR release image metadata.'; return 2;
+    }
+    actual=$(timeout --kill-after=5s 30s "$runtime" image inspect --format '{{ index .Config.Labels "org.opencontainers.image.version" }}' "$image" 2>/dev/null) || {
+        installer_error 'Cannot inspect the acquired CHETOR release version.'; return 1;
+    }
+    [[ $actual == "$version" ]] || { installer_error 'Acquired CHETOR image version does not match this installer.'; return 1; }
 }
 
 acquire_retry() {
