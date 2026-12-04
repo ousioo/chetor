@@ -31,6 +31,9 @@ installer_test_connectivity() {{
   if [[ ${{TUI_FAIL_FIRST_PROXY:-0}} == 1 && $1 != direct && $CONNECT_ATTEMPT == 1 ]]; then
     INSTALLER_CONNECTIVITY_ERROR='Connection timed out using the selected route.'; return 28
   fi
+  if [[ ${{TUI_FAIL_FIRST_DIRECT:-0}} == 1 && $1 == direct && $CONNECT_ATTEMPT == 1 ]]; then
+    INSTALLER_CONNECTIVITY_ERROR='Connection timed out using the selected route.'; return 28
+  fi
   INSTALLER_CONNECTIVITY_ERROR=''; return 0
 }}
 installer_acquire() {{ record "acquire:$1:$2:$3"; return 0; }}
@@ -108,6 +111,7 @@ class Terminal:
             home.mkdir(exist_ok=True)
             env.update({"HOME": str(home), "TUI_LOG": str(log), "TERM": "xterm-256color", "COLUMNS": "100", "LINES": "30", "CHETOR_TUI_FORCE_PLAIN": "0", "CHETOR_ENABLE_UNVERIFIED_INSTALL": "1"})
             if Path(log).stem == "proxy-install": env["TUI_FAIL_FIRST_PROXY"] = "1"
+            if Path(log).stem == "direct-failure": env["TUI_FAIL_FIRST_DIRECT"] = "1"
             if Path(log).stem == "runtime-failure": env["TUI_RUNTIME_FAILURE"] = "1"
             os.execve("/bin/bash", ["bash", str(path)], env)
         self.pid, self.fd = pid, fd
@@ -189,13 +193,34 @@ def down(terminal, count):
     terminal.send("\x1b[B" * count)
 
 
+def assert_connectivity_failure_screen(terminal):
+    visible = " ".join(line.strip() for line in terminal.screen.lines())
+    expected = (
+        "Connectivity test failed",
+        "Source: https://github.com/",
+        "Hostname: github.com",
+        "Reason: Connection timed out using the selected route.",
+    )
+    for item in expected:
+        if item not in visible:
+            raise AssertionError(f"visible terminal panel missing {item!r}: {visible!r}")
+    lines = terminal.screen.lines()
+    body_end = next((index for index, line in enumerate(lines) if line.strip().strip("│").strip() == "attempted."), None)
+    bottom = next((index for index, line in enumerate(lines) if "└" in line), None)
+    if body_end is None or bottom is None:
+        raise AssertionError(f"visible failure panel boundaries missing: {visible!r}")
+    menu_rows = [line.strip().strip("│").strip() for line in lines[body_end + 1:bottom] if line.strip().strip("│").strip()]
+    if menu_rows != ["Retry", "Back"]:
+        raise AssertionError(f"visible failure menu choices changed: {menu_rows!r}; screen={visible!r}")
+
+
 def test_dispatch(directory):
     log = Path(directory) / "dispatch.log"
     log.touch()
     terminal = Terminal(harness(directory), log)
     terminal.expect("H E T O R")
     terminal.expect("INSTALLATION")
-    terminal.expect("v0.1.0-alpha.24")
+    terminal.expect("v0.1.0-alpha.25")
     terminal.expect("Welcome")
     terminal.expect("Start")
     terminal.expect("Exit")
@@ -249,6 +274,30 @@ def test_dispatch(directory):
     if log.read_text():
         raise AssertionError("cancelled wizard unexpectedly called an operational function")
 
+def test_direct_failure_visible(directory):
+    log = Path(directory) / "direct-failure.log"
+    log.touch()
+    terminal = Terminal(harness(directory), log)
+    terminal.expect("Welcome")
+    terminal.send("\n")
+    terminal.expect("1/3 Connectivity")
+    terminal.expect("Direct")
+    terminal.send("\n")
+    terminal.expect("Connectivity test failed")
+    terminal.expect("Reason: Connection timed out using the selected route.")
+    terminal.expect("Back")
+    terminal.expect("move")
+    assert_connectivity_failure_screen(terminal)
+    down(terminal, 1); time.sleep(0.1); terminal.send("\n")
+    terminal.expect("HTTP proxy")
+    terminal.send("b")
+    terminal.expect("Welcome")
+    down(terminal, 1); time.sleep(0.1); terminal.send("\n")
+    terminal.exit()
+    if log.read_text().splitlines() != ["connect:direct:1"]:
+        raise AssertionError(f"direct failure unexpectedly retried or bypassed route: {log.read_text().splitlines()!r}")
+
+
 def test_three_screen_install(directory):
     log = Path(directory) / "install.log"
     log.touch()
@@ -278,7 +327,7 @@ def test_three_screen_install(directory):
     expected_calls = expected_connectivity + [
         "acquire:build:podman-rootless:direct",
         "preflight:podman-rootless:chetor:28780",
-        "install:localhost/chetor:0.1.0-alpha.24:podman-rootless:28780:" + str(Path(directory).joinpath("home/.local/share/chetor")) + ":admin:now:chetor",
+        "install:localhost/chetor:0.1.0-alpha.25:podman-rootless:28780:" + str(Path(directory).joinpath("home/.local/share/chetor")) + ":admin:now:chetor",
     ]
     if calls != expected_calls:
         raise AssertionError(f"unexpected three-screen operation calls: {calls!r}")
@@ -301,8 +350,10 @@ def test_proxy_install(directory):
     terminal.expect("Proxy authentication")
     terminal.send("\n")
     terminal.expect("Connectivity test failed")
-    terminal.expect("Connection timed out using the selected route.")
-    terminal.expect("Retry")
+    terminal.expect("Reason: Connection timed out using the selected route.")
+    terminal.expect("Back")
+    terminal.expect("move")
+    assert_connectivity_failure_screen(terminal)
     time.sleep(0.2)
     terminal.send("\n")
     try:
@@ -366,6 +417,7 @@ def test_runtime_failure(directory):
 
 with tempfile.TemporaryDirectory(prefix="chetor-tui-pty-") as temp:
     test_dispatch(temp)
+    test_direct_failure_visible(temp)
     test_three_screen_install(temp)
     test_proxy_install(temp)
     test_wizard_back_cancel(temp)

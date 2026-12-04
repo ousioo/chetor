@@ -910,11 +910,11 @@ tui_dimensions() {
 }
 tui_version() {
     local root
-    [[ -n $TUI_VERSION && $TUI_VERSION != 'version unavailable' ]] && return 0
+    [[ -n $TUI_VERSION && $TUI_VERSION != unknown && $TUI_VERSION != 'version unavailable' ]] && return 0
     root=${TUI_CONTEXT:-${INSTALLER_ROOT:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)}} || return 1
     if [[ ! -f $root/Cargo.toml && -n ${INSTALLER_ROOT:-} && -f $INSTALLER_ROOT/Cargo.toml ]]; then root=$INSTALLER_ROOT; fi
     TUI_VERSION=$(awk -F '"' '$1 ~ /^version[[:space:]]*=/ { print $2; exit }' "$root/Cargo.toml" 2>/dev/null)
-    [[ -n $TUI_VERSION ]] || TUI_VERSION=candidate
+    [[ -n $TUI_VERSION ]] || TUI_VERSION=unknown
 }
 tui_add_line() {
     TUI_DRAW_LINES+=("$1")
@@ -1221,7 +1221,7 @@ tui_proxy_credentials() {
     [[ -n $ACQUIRE_PROXY_PASS ]] || { unset ACQUIRE_PROXY_USER ACQUIRE_PROXY_PASS; tui_panel 'Invalid proxy credentials' 'Password cannot be empty.'; return 1; }
 }
 tui_connectivity_screen() {
-    local result root connectivity_error failed_source
+    local result root connectivity_error failed_source failed_host
     TUI_PROXY=${TUI_PROXY:-}
     while :; do
         tui_choose '1/3 Connectivity' 'Direct' 'HTTP proxy' || return $?
@@ -1259,7 +1259,6 @@ tui_connectivity_screen() {
                     result=$?
                     failed_source=$source_url
                     connectivity_error=${INSTALLER_CONNECTIVITY_ERROR:-"request failed ($result)"}
-                    tui_panel 'Source unavailable' "$source_url: $connectivity_error"
                     break
                 fi
             done
@@ -1270,11 +1269,18 @@ tui_connectivity_screen() {
                 result=${result:-1}
             fi
             connectivity_error=${INSTALLER_CONNECTIVITY_ERROR:-"Connectivity test failed (status $result)."}
-            tui_panel 'Connectivity test failed' "Source: $failed_source
+            failed_host=${failed_source#*://}
+            failed_host=${failed_host%%/*}
+            failed_host=${failed_host%%:*}
+            TUI_MENU_BODY="Source: $failed_source
+Hostname: $failed_host
 Route: $TUI_PROXY
 Reason: $connectivity_error
 The selected route remains required. No direct fallback was attempted."
-            tui_choose 'Connectivity test failed' 'Retry' 'Back' || { result=$?; [[ $TUI_ACTION == back ]] && continue 2; return "$result"; }
+            tui_choose 'Connectivity test failed' 'Retry' 'Back'
+            result=$?
+            TUI_MENU_BODY=''
+            if (( result != 0 )); then [[ $TUI_ACTION == back ]] && continue 2; return "$result"; fi
             case $TUI_CHOICE in
                 Retry) continue;;
                 Back) continue 2;;
@@ -1396,7 +1402,7 @@ Startup: after installation | automatic startup: off"
                             (( result == 0 )) || { TUI_LAST_STATUS=$result; tui_install_cleanup_secrets; return "$result"; }
                         fi
                         if [[ ${CHETOR_ENABLE_UNVERIFIED_INSTALL:-0} != 1 ]]; then
-                            tui_panel 'Candidate ready; installation gated' 'Image acquisition completed. Installation remains disabled until candidate image and gateway initialization are verified.'
+                            tui_panel 'Image ready; installation gated' 'Image acquisition completed. Installation remains disabled until image and gateway initialization are verified.'
                             TUI_LAST_STATUS=4
                             tui_install_cleanup_secrets
                             return 4

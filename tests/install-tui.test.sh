@@ -106,7 +106,7 @@ grep -q 'Enter a valid address and port' "$fixture/proxy-invalid-output"
 : > "$TUI_CALLS"
 printf '1\n1\n1\n3\n' > "$fixture/gated-input"
 if CHETOR_ENABLE_UNVERIFIED_INSTALL=0 main --wizard < "$fixture/gated-input" > "$fixture/gated-output" 2>&1; then :; else [[ $? == 4 ]]; fi
-grep -q 'Candidate ready; installation gated' "$fixture/gated-output"
+grep -q 'Image ready; installation gated' "$fixture/gated-output"
 grep -q '^acquire <build> <podman-rootless>' "$TUI_CALLS"
 ! grep -q '^preflight ' "$TUI_CALLS"
 ! grep -q '^install ' "$TUI_CALLS"
@@ -114,19 +114,21 @@ grep -q '^acquire <build> <podman-rootless>' "$TUI_CALLS"
 (
     mkdir -p "$fixture/standalone" "$fixture/tmp"
     export TMPDIR="$fixture/tmp" CHETOR_ENABLE_UNVERIFIED_INSTALL=0
+    TUI_VERSION=unknown
     tui_container_root() { printf '%s\n' "$fixture/standalone"; }
     acquire_git_source() {
         printf 'git-source <%s> <%s>\n' "$1" "$2" >> "$TUI_CALLS"
         mkdir -p "$2"
         touch "$2/Containerfile"
+        printf '[package]\nname = "chetor"\nversion = "0.1.0-alpha.25"\n' > "$2/Cargo.toml"
         INSTALLER_SOURCE_COMMIT=0123456789abcdef0123456789abcdef01234567
     }
     : > "$TUI_CALLS"
     printf '1\n1\n1\n3\n' > "$fixture/public-source-input"
     if main --wizard < "$fixture/public-source-input" > "$fixture/public-source-output" 2>&1; then exit 1; else [[ $? == 4 ]]; fi
     grep -q '^git-source <direct> </.*/chetor>$' "$TUI_CALLS"
-    grep -q '^acquire <build> <podman-rootless> <direct> </.*/chetor>' "$TUI_CALLS"
-    grep -q 'Candidate ready; installation gated' "$fixture/public-source-output"
+    grep -q '^acquire <build> <podman-rootless> <direct> </.*/chetor> <localhost/chetor:0.1.0-alpha.25>$' "$TUI_CALLS"
+    grep -q 'Image ready; installation gated' "$fixture/public-source-output"
     ! grep -q '^preflight ' "$TUI_CALLS"
     ! grep -q '^install ' "$TUI_CALLS"
     [[ -z $(find "$fixture/tmp" -mindepth 1 -print -quit) ]]

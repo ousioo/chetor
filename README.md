@@ -7,7 +7,7 @@ It manages Tor workers, monitors bridge connectivity, and routes proxy traffic t
 
 - Web UI V2 with username and password authentication.
 - Custom bridge testing, ranking, outage protection, and quarantine recovery.
-- Optional destination checks that distinguish HTTP 403 from bridge failures.
+- Destination checks that distinguish HTTP 403 from bridge failures.
 - Default Tor workers and combined worker management.
 - VLESS over TLS configuration and authenticated HTTP/SOCKS proxy listeners.
 - Rootless Podman image acquisition with direct or proxy-assisted builds.
@@ -15,24 +15,20 @@ It manages Tor workers, monitors bridge connectivity, and routes proxy traffic t
 ## Requirements
 
 - Linux x86_64 for the current container image.
-- Local rootless Podman for installer acquisition and container operation.
-- `curl`, `timeout`, `sha256sum`, and `tar` for installer and source-transfer tasks.
+- Local rootless Podman for image acquisition and container operation.
 - Direct Internet access or a supported HTTP, HTTPS, or SOCKS5 proxy for online acquisition.
 
 ## Installation
 
-The installer currently supports prerequisite diagnostics and image acquisition. Container installation,
-updates, rollback, and uninstall remain gated pending live acceptance. Do not treat the current image
-as production-ready.
+Download and start the public standalone installer:
 
 ```sh
-./install.sh --help
-./install.sh --doctor
+wget -O install.sh https://raw.githubusercontent.com/ousioo/chetor/main/install.sh && bash install.sh
 ```
 
-For image acquisition, proxy use, source transfer, and current acceptance limits, see
-[CONTAINER-PACKAGING.md](CONTAINER-PACKAGING.md). Installer operation details are in
-[scripts/installer/OPERATIONS.md](scripts/installer/OPERATIONS.md).
+Choose **Start**, then **Direct** or **HTTP proxy**. The installer verifies and acquires source,
+builds the image, and keeps installation execution gated pending live acceptance. See
+[CONTAINER-PACKAGING.md](CONTAINER-PACKAGING.md) for proxy setup and isolated acceptance steps.
 
 ## Web UI
 
@@ -42,6 +38,5 @@ an independently reviewed secure access path is in place.
 
 ## Project status
 
-CHETOR is alpha software under active development. Production installation and several live
-network paths have not completed acceptance. Review the existing packaging and acceptance records
-before deploying or redistributing the project.
+CHETOR `0.1.0-alpha.25` is alpha software under active testing. Live image and installation acceptance
+remain incomplete. Do not treat the current image as production-ready.

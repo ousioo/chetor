@@ -31,6 +31,7 @@ RUN curl --fail --location --retry 2 -o xray.zip https://github.com/XTLS/Xray-co
     && unzip -q xray.zip -d /downloads/xray-release
 
 FROM docker.io/library/debian:trixie-slim AS runtime
+LABEL org.opencontainers.image.version="0.1.0-alpha.25"
 COPY --from=build /build/target/release/chetor /usr/local/bin/chetor
 COPY --from=dependencies /downloads/tor /opt/tor
 COPY --from=dependencies /downloads/tor/tor/tor /usr/bin/tor
