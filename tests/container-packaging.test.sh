@@ -15,7 +15,7 @@ mkdir "$fixture/unpacked"
 tar -xzf "$fixture/context-a.tar.gz" -C "$fixture/unpacked"
 for path in Containerfile Cargo.toml Cargo.lock src/main.rs resources/default-workers/builtin.json resources/default-workers/LICENSE resources/default-workers/README.md web/index.html install.sh scripts/installer/operations.sh scripts/installer/tui.sh scripts/check-installer-bundle.py; do [[ -e "$fixture/unpacked/$path" ]]; done
 python3 "$fixture/unpacked/scripts/check-installer-bundle.py"
-for containerfile in "$repo"/Containerfile*; do ! rg -n -i '(^|[[:space:]])(ARG|ENV)[[:space:]]+(HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|NO_PROXY|http_proxy|https_proxy|all_proxy|no_proxy)' "$containerfile"; done
+for containerfile in "$repo"/Containerfile*; do ! grep -E -n -i '(^|[[:space:]])(ARG|ENV)[[:space:]]+(HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|NO_PROXY|http_proxy|https_proxy|all_proxy|no_proxy)' "$containerfile"; done
 grep -q 'cc950ebe9acb80188325c3a2cd8817def7dd7237d6fdcd861bb87b234a0cb2fd' "$repo/Containerfile"
 grep -q 'b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82' "$repo/Containerfile"
 for containerfile in "$repo"/Containerfile*; do ! grep -Eq 'apt-get|deb\.debian\.org|tor=[0-9]' "$containerfile"; done

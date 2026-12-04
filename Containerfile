@@ -62,7 +62,7 @@ COPY --from=dependencies /downloads/xray-release/LICENSE /usr/share/doc/xray/LIC
 COPY --from=build /build/resources/default-workers/LICENSE /usr/share/doc/chetor/default-workers/LICENSE
 COPY --from=build /build/third-party-licenses /usr/share/doc/chetor/rust-dependencies
 RUN chmod 755 /usr/bin/tor /usr/bin/lyrebird /usr/local/bin/xray /usr/local/bin/chetor \
-    && LD_LIBRARY_PATH=/opt/tor/tor ldd /usr/bin/tor /usr/bin/lyrebird /usr/local/bin/xray /usr/local/bin/chetor 2>&1 | tee /tmp/runtime-libraries \
+    && LD_LIBRARY_PATH=/opt/tor ldd /usr/bin/tor /usr/bin/lyrebird /usr/local/bin/xray /usr/local/bin/chetor 2>&1 | tee /tmp/runtime-libraries \
     && ! grep -F 'not found' /tmp/runtime-libraries \
     && mkdir -p /workspace/config /workspace/data \
     && chown -R 1000:1000 /workspace \
