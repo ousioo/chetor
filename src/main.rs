@@ -45,6 +45,9 @@ fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let root = PathBuf::from(env::var("CHETOR_HOME").unwrap_or_else(|_| ".".into()));
     match args.first().map(String::as_str) {
+        Some("--version") | Some("-V") | Some("version") => {
+            println!("chetor {}", env!("CARGO_PKG_VERSION"));
+        }
         Some("set-web-credentials") => {
             use std::io::{BufRead, Read};
             let Some(username) = args.get(1) else {

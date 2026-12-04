@@ -23,7 +23,7 @@ TUI_COLOR_CODE=''
 TUI_RESET_CODE=''
 TUI_BG_CODE=''
 TUI_MENU_BODY=''
-TUI_INSTALLER_VERSION='0.1.0-alpha.25'
+TUI_INSTALLER_VERSION='0.1.0-alpha.26'
 
 tui_color() {
     local color=${1:-141}

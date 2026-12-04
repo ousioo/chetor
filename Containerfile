@@ -40,7 +40,7 @@ RUN curl --fail --location --retry 2 -o xray.zip "$XRAY_URL" \
     && unzip -q xray.zip -d /downloads/xray-release
 
 FROM docker.io/library/debian:trixie-slim AS runtime
-ARG CHETOR_VERSION=0.1.0-alpha.25
+ARG CHETOR_VERSION=0.1.0-alpha.26
 ARG CHETOR_REVISION=unknown
 ARG TOR_EXPERT_VERSION=16.0
 ARG TOR_VERSION=0.4.9.15

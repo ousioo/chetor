@@ -22,7 +22,7 @@ installer_test_connectivity() {
 }
 installer_acquire() { printf 'acquire <%s> <%s> <%s> <%s> <%s>\n' "$1" "$2" "$3" "$4" "$5" >> "$TUI_CALLS"; }
 acquire_registry_digest() { [[ $1 == direct || $1 == http://127.0.0.1:10808 ]]; [[ $2 == ghcr.io/ousioo/chetor:alpha ]]; REPLY="sha256:$(printf '%064d' 0)"; }
-installer_verify_release_image() { [[ $3 == 0.1.0-alpha.25 ]]; }
+installer_verify_release_image() { [[ $3 == 0.1.0-alpha.26 ]]; }
 installer_install() {
     [[ $# == 8 && $6 == 'wizard-secret-123' && $7 == now && $8 == chetor ]] || return 1
     printf 'install <%s> <%s> <%s> <%s> <%s> <%s> <%s>\n' "$1" "$2" "$3" "$4" "$5" "$7" "$8" >> "$TUI_CALLS"

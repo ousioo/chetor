@@ -37,7 +37,7 @@ installer_test_connectivity() {{
   INSTALLER_CONNECTIVITY_ERROR=''; return 0
 }}
 acquire_registry_digest() {{ [[ $2 == ghcr.io/ousioo/chetor:alpha ]]; REPLY=sha256:0000000000000000000000000000000000000000000000000000000000000000; }}
-installer_verify_release_image() {{ [[ $3 == 0.1.0-alpha.25 ]]; }}
+installer_verify_release_image() {{ [[ $3 == 0.1.0-alpha.26 ]]; }}
 installer_acquire() {{ record "acquire:$1:$2:$3:$4:$5"; return 0; }}
 installer_install_preflight() {{ record "preflight:$1:$2:$4"; return 0; }}
 installer_install() {{ [[ $# == 8 ]] || return 1; [[ $6 == wizard-secret-123 && $7 == now && $8 == chetor ]] || return 1; record "install:$1:$2:$3:$4:$5:$7:$8"; return 0; }}
@@ -222,7 +222,7 @@ def test_dispatch(directory):
     terminal = Terminal(harness(directory), log)
     terminal.expect("H E T O R")
     terminal.expect("INSTALLATION")
-    terminal.expect("v0.1.0-alpha.25")
+    terminal.expect("v0.1.0-alpha.26")
     terminal.expect("Welcome")
     terminal.expect("Start")
     terminal.expect("Exit")

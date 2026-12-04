@@ -40,5 +40,5 @@ an independently reviewed secure access path is in place.
 
 ## Project status
 
-CHETOR `0.1.0-alpha.25` is alpha software under active testing. Live image and installation acceptance
+CHETOR `0.1.0-alpha.26` is alpha software under active testing. Live image and installation acceptance
 remain incomplete. Do not treat the current image as production-ready.

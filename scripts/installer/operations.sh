@@ -172,6 +172,26 @@ acquire_command() {
     )
 }
 
+# Keep Podman's native pull renderer attached to the terminal. It owns layer
+# progress and byte counts; never synthesize progress or repaint the TUI here.
+acquire_pull_command() {
+    local proxy=$1; shift
+    local transport_proxy=$proxy
+    [[ $proxy == direct ]] || {
+        transport_proxy=${proxy/#socks5h:/socks5:}
+        acquire_proxy_url "$transport_proxy"
+        transport_proxy=$REPLY
+    }
+    (
+        unset HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy
+        if [[ $proxy != direct ]]; then
+            export HTTP_PROXY=$transport_proxy HTTPS_PROXY=$transport_proxy ALL_PROXY=$transport_proxy NO_PROXY=
+            export http_proxy=$transport_proxy https_proxy=$transport_proxy all_proxy=$transport_proxy no_proxy=
+        fi
+        timeout --foreground --kill-after=5s 600s "$@"
+    )
+}
+
 acquire_output() {
     local proxy=$1; shift
     local transport_proxy=$proxy
@@ -346,17 +366,27 @@ installer_verify_release_image() {
     [[ $runtime == podman && $image =~ ^ghcr\.io/ousioo/chetor@sha256:[a-f0-9]{64}$ && $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$ ]] || {
         installer_error 'Invalid immutable CHETOR release image metadata.'; return 2;
     }
-    actual=$(timeout --kill-after=5s 30s "$runtime" image inspect --format '{{ index .Config.Labels "org.opencontainers.image.version" }}' "$image" 2>/dev/null) || {
+    actual=$(timeout --kill-after=5s 30s "$runtime" image inspect --format '{{ index .Labels "org.opencontainers.image.version" }}' "$image" 2>/dev/null) || {
         installer_error 'Cannot inspect the acquired CHETOR release version.'; return 1;
     }
     [[ $actual == "$version" ]] || { installer_error 'Acquired CHETOR image version does not match this installer.'; return 1; }
 }
 
+installer_release_image_cached() {
+    [[ $# == 4 ]] || return 2
+    local runtime=$1 image=$2 digest=$3 version=$4 refs actual
+    refs=$(timeout --kill-after=5s 30s "$runtime" image inspect --format '{{json .RepoDigests}}' "$image" 2>/dev/null) || return 1
+    [[ $refs == *"\"$image\""* && $image == *"@$digest" ]] || return 1
+    actual=$(timeout --kill-after=5s 30s "$runtime" image inspect --format '{{ index .Labels "org.opencontainers.image.version" }}' "$image" 2>/dev/null) || return 1
+    [[ $actual == "$version" ]] || return 2
+}
+
 acquire_retry() {
-    local attempt
+    local attempt status
     for attempt in 1 2 3; do
-        if acquire_command "$@"; then return 0; fi
-        installer_event WARN "Acquisition attempt $attempt failed."
+        if acquire_pull_command "$@"; then return 0; else status=$?; fi
+        case $status in 130|143|124) return "$status";; esac
+        printf 'WARN: Acquisition attempt %s failed; retrying.\n' "$attempt" >&2
     done
     installer_error 'Acquisition failed or timed out after three attempts.'
 }
@@ -432,10 +462,26 @@ acquire_image_impl() {
             if [[ $proxy != direct && $runtime != podman ]]; then
                 installer_error 'Docker daemon proxy use cannot be guaranteed; refusing proxy acquisition.'; return 1
             fi
+            local required_version=''
+            if [[ $source == ghcr.io/ousioo/chetor@sha256:* ]]; then
+                required_version=${CHETOR_RELEASE_VERSION:-${TUI_INSTALLER_VERSION:-}}
+            fi
+            if [[ -n $required_version ]]; then
+                if installer_release_image_cached "$runtime" "$source" "$expected" "$required_version"; then
+                    installer_event INFO 'Reusing locally cached image with matching digest and version.'
+                    return 0
+                else
+                    actual=$?
+                    if (( actual == 2 )); then
+                        installer_error 'Locally cached image has the trusted digest but an unexpected version label.'; return 1
+                    fi
+                fi
+            fi
             acquire_connectivity "$proxy" "https://$registry/v2/" || return 1
-            acquire_retry "$proxy" "$runtime" pull "$source" || return 1
+            acquire_retry "$proxy" "$runtime" pull "$source" || return $?
             actual=$(timeout --kill-after=5s 30s "$runtime" image inspect --format '{{json .RepoDigests}}' "$source" 2>/dev/null) || { installer_error 'Cannot inspect acquired image.'; return 1; }
             [[ $actual == *"\"$source\""* ]] || { installer_error 'Acquired image digest does not match the requested reference.'; return 1; }
+            [[ -z $required_version ]] || installer_verify_release_image "$runtime" "$source" "$required_version" || return 1
             ;;
         archive)
             [[ $proxy == offline ]] || { installer_error 'Archive import requires offline mode.'; return 1; }

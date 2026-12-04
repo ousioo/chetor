@@ -79,6 +79,7 @@ jobs:
           node tests/bridge-selection.test.cjs
           bash tests/install-core.test.sh
           bash tests/install-acquisition.test.sh
+          python3 tests/install-acquisition-pty.test.py
           bash tests/install-tui.test.sh
           python3 tests/install-tui-pty.test.py
           bash tests/install-execution.test.sh
@@ -113,6 +114,7 @@ jobs:
           set -euo pipefail
           test "$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.version" }}' chetor-ci:verify)" = "$CHETOR_VERSION"
           test "$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' chetor-ci:verify)" = "$GITHUB_SHA"
+          docker run --rm --entrypoint /usr/local/bin/chetor chetor-ci:verify --version | grep -Fx "chetor $CHETOR_VERSION"
           docker image inspect --format '{{json .Config.Env}}' chetor-ci:verify | grep -F 'LD_LIBRARY_PATH=/opt/tor'
           for executable in /usr/local/bin/chetor /usr/bin/tor /usr/bin/lyrebird /usr/local/bin/xray; do
             docker run --rm --entrypoint /bin/sh chetor-ci:verify -c "test -x $executable"

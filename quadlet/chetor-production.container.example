@@ -3,7 +3,7 @@ Description=CHETOR combined gateway
 After=network-online.target
 
 [Container]
-Image=localhost/chetor:0.1.0-alpha.25
+Image=localhost/chetor:0.1.0-alpha.26
 UserNS=keep-id:uid=1000,gid=1000
 Volume=%h/.local/share/chetor/config:/workspace/config:Z
 Volume=%h/.local/share/chetor/data:/workspace/data:Z
