@@ -114,7 +114,7 @@ jobs:
           for executable in /usr/local/bin/chetor /usr/bin/tor /usr/bin/lyrebird /usr/local/bin/xray; do
             docker run --rm --entrypoint /bin/sh chetor-ci:verify -c "test -x $executable"
           done
-          docker run --rm --entrypoint /usr/bin/tor chetor-ci:verify --version | grep -F "Tor $TOR_VERSION"
+          docker run --rm --entrypoint /usr/bin/tor chetor-ci:verify --version | grep -E "Tor( version)? $TOR_VERSION"
           docker run --rm --entrypoint /usr/bin/lyrebird chetor-ci:verify -version 2>&1 | grep -F "$LYREBIRD_VERSION"
           docker run --rm --entrypoint /usr/local/bin/xray chetor-ci:verify version | grep -F "$XRAY_VERSION"
           docker run --rm --entrypoint /bin/sh chetor-ci:verify -ec 'ldd /usr/bin/tor /usr/bin/lyrebird /usr/local/bin/xray /usr/local/bin/chetor 2>&1 | tee /tmp/libs; ! grep -F "not found" /tmp/libs'

@@ -104,7 +104,7 @@ def resolve_tor(output: Path) -> dict[str, str]:
         env = dict(os.environ, LD_LIBRARY_PATH=str(tor.parent))
         tor_process = subprocess.run([str(tor), "--version"], env=env, check=True, text=True, capture_output=True)
         tor_output = tor_process.stdout + tor_process.stderr
-        if f"Tor {tor_version}" not in tor_output:
+        if not re.search(rf"Tor(?: version)?\s+{re.escape(tor_version)}\b", tor_output):
             raise RuntimeError(
                 f"Tor Expert Bundle reports {tor_output.strip()!r}; official download page reports Tor {tor_version}"
             )

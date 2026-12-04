@@ -19,7 +19,7 @@ for containerfile in "$repo"/Containerfile*; do ! rg -n -i '(^|[[:space:]])(ARG|
 grep -q 'cc950ebe9acb80188325c3a2cd8817def7dd7237d6fdcd861bb87b234a0cb2fd' "$repo/Containerfile"
 grep -q 'b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82' "$repo/Containerfile"
 for containerfile in "$repo"/Containerfile*; do ! grep -Eq 'apt-get|deb\.debian\.org|tor=[0-9]' "$containerfile"; done
-grep -q 'grep -F "Tor \$TOR_VERSION"' "$repo/Containerfile"
+grep -q 'grep -E "Tor( version)? \$TOR_VERSION"' "$repo/Containerfile"
 grep -q 'cc950ebe9acb80188325c3a2cd8817def7dd7237d6fdcd861bb87b234a0cb2fd' "$repo/Containerfile.acceptance"
 grep -q "grep -F 'Tor 0.4.9.15'" "$repo/Containerfile.acceptance"
 grep -q 'COPY --from=dependencies /downloads/tor /opt/tor' "$repo/Containerfile"

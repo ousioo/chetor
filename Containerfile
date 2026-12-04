@@ -31,7 +31,7 @@ RUN curl --fail --location --retry 2 -o tor-expert.tar.gz "$TOR_EXPERT_URL" \
     && echo "$TOR_EXPERT_SHA256  tor-expert.tar.gz" | sha256sum -c - \
     && tar -xzf tor-expert.tar.gz \
     && test -x /downloads/tor/tor \
-    && LD_LIBRARY_PATH=/downloads/tor /downloads/tor/tor --version | grep -F "Tor $TOR_VERSION" \
+    && LD_LIBRARY_PATH=/downloads/tor /downloads/tor/tor --version | grep -E "Tor( version)? $TOR_VERSION" \
     && test -x /downloads/tor/pluggable_transports/lyrebird \
     && /downloads/tor/pluggable_transports/lyrebird --version 2>&1 | grep -F "$LYREBIRD_VERSION"
 RUN curl --fail --location --retry 2 -o xray.zip "$XRAY_URL" \
