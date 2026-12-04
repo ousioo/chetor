@@ -106,4 +106,37 @@ before=$(grep -c '^podman pull ' "$fixture/calls" || true)
 if FAIL_PULL=1 acquire_image registry podman-rootless direct "$TEST_REFERENCE" "$expected" >/dev/null 2>&1; then exit 1; fi
 after=$(grep -c '^podman pull ' "$fixture/calls" || true)
 [[ $((after - before)) == 3 ]]
+
+mkdir -p "$fixture/git-source/src" "$fixture/git-source/web" "$fixture/git-source/scripts"
+git -C "$fixture/git-source" init -q --initial-branch=main
+git -C "$fixture/git-source" config user.name Fixture
+git -C "$fixture/git-source" config user.email fixture@example.invalid
+printf 'FROM scratch\n' > "$fixture/git-source/Containerfile"
+printf '[package]\nname="fixture"\n' > "$fixture/git-source/Cargo.lock"
+printf 'fn main() {}\n' > "$fixture/git-source/src/main.rs"
+printf '<html></html>\n' > "$fixture/git-source/web/index.html"
+printf '#!/usr/bin/env python3\nraise SystemExit(0)\n' > "$fixture/git-source/scripts/check-installer-bundle.py"
+printf '#!/usr/bin/env bash\n' > "$fixture/git-source/install.sh"
+git -C "$fixture/git-source" add .
+git -C "$fixture/git-source" commit -qm fixture
+fixture_commit=$(git -C "$fixture/git-source" rev-parse HEAD)
+acquire_output() {
+    [[ $1 == http://proxy.example:8080 ]]
+    [[ ${GIT_CONFIG_NOSYSTEM:-} == 1 && ${GIT_CONFIG_GLOBAL:-} == /dev/null && ${GIT_TERMINAL_PROMPT:-} == 0 ]]
+    printf '%s\trefs/heads/main\n' "$fixture_commit"
+}
+acquire_command() {
+    [[ $1 == http://proxy.example:8080 ]]
+    [[ ${GIT_CONFIG_NOSYSTEM:-} == 1 && ${GIT_CONFIG_GLOBAL:-} == /dev/null && ${GIT_TERMINAL_PROMPT:-} == 0 ]]
+    shift
+    local destination=${*: -1}
+    git clone --quiet --depth 1 "$fixture/git-source" "$destination" >/dev/null 2>&1
+    git -C "$destination" remote set-url origin https://github.com/ousioo/chetor.git
+}
+acquire_git_source http://proxy.example:8080 "$fixture/source-verified"
+[[ $INSTALLER_SOURCE_COMMIT == "$fixture_commit" && -f $fixture/source-verified/Containerfile ]]
+acquire_output() { printf '%040d\trefs/heads/main\n' 0; }
+if acquire_git_source direct "$fixture/source-tampered" >/dev/null 2>&1; then exit 1; fi
+[[ ! -e $fixture/source-tampered ]]
+unset -f acquire_output acquire_command
 printf 'installer acquisition checks passed\n'

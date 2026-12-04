@@ -10,6 +10,12 @@ printf 'source fixture\n' > "$fixture/source/chetor-main/Containerfile"
 tar -czf "$fixture/source.tar.gz" -C "$fixture/source" chetor-main
 hash=$(sha256sum "$fixture/source.tar.gz"); hash=${hash%% *}
 "$fixture/isolated/install.sh" --help >/dev/null
+printf '3\n' | env -u CHETOR_ENABLE_UNVERIFIED_INSTALL "$fixture/isolated/install.sh" > "$fixture/menu-output"
+grep -q 'Welcome to CHETOR' "$fixture/menu-output"
+grep -q 'Start' "$fixture/menu-output"
+grep -q 'Info' "$fixture/menu-output"
+grep -q 'Exit' "$fixture/menu-output"
+! grep -q 'Installation, update and uninstall are unavailable' "$fixture/menu-output"
 [[ $(bash -c 'source "$1"; tui_container_root' _ "$fixture/isolated/install.sh") == "$fixture/isolated" ]]
 "$fixture/isolated/install.sh" --source-archive "$fixture/source.tar.gz" "$hash" "$fixture/local" >/dev/null
 [[ -f $fixture/local/Cargo.toml && -f $fixture/local/Containerfile ]]

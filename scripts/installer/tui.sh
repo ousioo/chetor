@@ -23,6 +23,8 @@ TUI_COLOR_CODE=''
 TUI_RESET_CODE=''
 TUI_BG_CODE=''
 TUI_MENU_BODY=''
+TUI_SOURCE_TEMP=''
+TUI_SOURCE_COMMIT=''
 
 tui_color() {
     local color=${1:-141}
@@ -53,10 +55,11 @@ tui_dimensions() {
 }
 tui_version() {
     local root
-    [[ -n $TUI_VERSION ]] && return 0
-    root=${INSTALLER_ROOT:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)} || return 1
+    [[ -n $TUI_VERSION && $TUI_VERSION != 'version unavailable' ]] && return 0
+    root=${TUI_CONTEXT:-${INSTALLER_ROOT:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)}} || return 1
+    if [[ ! -f $root/Cargo.toml && -n ${INSTALLER_ROOT:-} && -f $INSTALLER_ROOT/Cargo.toml ]]; then root=$INSTALLER_ROOT; fi
     TUI_VERSION=$(awk -F '"' '$1 ~ /^version[[:space:]]*=/ { print $2; exit }' "$root/Cargo.toml" 2>/dev/null)
-    [[ -n $TUI_VERSION ]] || TUI_VERSION='version unavailable'
+    [[ -n $TUI_VERSION ]] || TUI_VERSION=candidate
 }
 tui_add_line() {
     TUI_DRAW_LINES+=("$1")
@@ -334,6 +337,15 @@ Type yes to continue. Type no to return." '> '
 tui_container_root() {
     cd -- "${INSTALLER_ROOT:-$(dirname -- "${BASH_SOURCE[0]}")/../..}" && pwd
 }
+tui_local_source_valid() {
+    local root=$1
+    [[ -f $root/Containerfile && -f $root/Cargo.toml && -f $root/Cargo.lock &&
+        -f $root/src/main.rs && -f $root/resources/default-workers/builtin.json && -f $root/web/index.html ]] || return 1
+    grep -Eq '^[[:space:]]*name[[:space:]]*=[[:space:]]*"chetor"[[:space:]]*$' "$root/Cargo.toml" || return 1
+    if [[ -f $root/scripts/check-installer-bundle.py ]]; then
+        python3 "$root/scripts/check-installer-bundle.py" >/dev/null 2>&1 || return 1
+    fi
+}
 tui_default_image() {
     local version=${TUI_VERSION:-}
     tui_version || true
@@ -396,7 +408,7 @@ tui_connectivity_screen() {
             connectivity_error=''
             tui_screen '1/3 Connectivity' 'Testing selected route to trusted release services.'
             local source_url
-            for source_url in https://github.com/ https://raw.githubusercontent.com/ https://registry-1.docker.io/v2/ https://deb.debian.org/ https://archive.torproject.org/ https://crates.io/; do
+            for source_url in https://github.com/ https://raw.githubusercontent.com/ https://registry-1.docker.io/v2/ https://deb.debian.org/ https://archive.torproject.org/ https://crates.io/ https://static.crates.io/; do
                 if installer_test_connectivity "$TUI_PROXY" "$source_url"; then
                     tui_panel 'Source reachable' "$source_url: available via selected route"
                 else
@@ -440,13 +452,31 @@ The selected route remains required. No direct fallback was attempted."
             TUI_MODE=registry TUI_SOURCE=$TUI_RELEASE_IMAGE
             TUI_EXPECTED=${TUI_RELEASE_IMAGE##*@}
             TUI_IMAGE=$TUI_RELEASE_IMAGE
-        elif [[ -f $root/Containerfile ]]; then
+        elif tui_local_source_valid "$root"; then
             TUI_MODE=build TUI_SOURCE=$root
+            TUI_CONTEXT=$root
             tui_default_image
-            tui_panel 'Acquisition selected' 'No trusted published release metadata is available. Building from the detected local repository.'
+            tui_panel 'Acquisition selected' 'Building from the detected local CHETOR source tree.'
+        elif [[ -n $TUI_SOURCE_TEMP && -f $TUI_CONTEXT/Containerfile ]]; then
+            TUI_MODE=build TUI_SOURCE=$TUI_CONTEXT
+            tui_default_image
+            tui_panel 'Source verified' "ousioo/chetor main at $TUI_SOURCE_COMMIT. Build uses this verified checkout."
         else
-            tui_panel 'Installation unavailable' 'No trusted release image or local Containerfile found.'
-            return 4
+            command -v git >/dev/null 2>&1 || { tui_panel 'Source unavailable' 'git is required to acquire verified CHETOR source.'; return 4; }
+            TUI_SOURCE_TEMP=$(umask 077; mktemp -d "${TMPDIR:-/tmp}/chetor-source-checkout.XXXXXXXX") || {
+                tui_panel 'Source unavailable' 'Cannot create private source staging directory.'; return 1;
+            }
+            TUI_CONTEXT=$TUI_SOURCE_TEMP/chetor
+            tui_screen 'Verified source acquisition' 'Fetching public ousioo/chetor main over HTTPS and verifying its Git revision.'
+            if ! acquire_git_source "$TUI_PROXY" "$TUI_CONTEXT"; then
+                tui_install_cleanup_secrets
+                return 1
+            fi
+            TUI_SOURCE_COMMIT=$INSTALLER_SOURCE_COMMIT
+            TUI_MODE=build TUI_SOURCE=$TUI_CONTEXT
+            TUI_VERSION=''
+            tui_default_image
+            tui_panel 'Source verified' "ousioo/chetor main at $TUI_SOURCE_COMMIT. Build uses this verified checkout."
         fi
         return 0
     done
@@ -454,14 +484,14 @@ The selected route remains required. No direct fallback was attempted."
 tui_admin_screen() {
     local password confirmation result
     while :; do
-        tui_prompt '2/3 Administrator' 'Administrator password' '' yes 'Username: admin. Use 12–1024 characters.' || return $?
+        tui_prompt 'Installation credentials' 'Administrator password' '' yes 'Username: admin. Use 12–1024 characters.' || return $?
         password=$TUI_REPLY
         if [[ ${#password} -lt 12 || ${#password} -gt 1024 || $password == *$'\n'* ]]; then
             unset password
             tui_panel 'Invalid password' 'Password must be 12–1024 characters.'
             continue
         fi
-        tui_prompt '2/3 Administrator' 'Confirm administrator password' '' yes 'Input remains hidden.' || { result=$?; unset password; return "$result"; }
+        tui_prompt 'Installation credentials' 'Confirm administrator password' '' yes 'Input remains hidden.' || { result=$?; unset password; return "$result"; }
         confirmation=$TUI_REPLY
         if [[ $password == "$confirmation" ]]; then
             TUI_USERNAME=admin TUI_PASSWORD=$password
@@ -497,14 +527,8 @@ tui_install_wizard() {
         case $step in
             1)
                 tui_connectivity_screen; result=$?
-                if (( result == 0 )); then step=2; continue; fi
-                tui_install_cleanup_secrets; return "$result"
-                ;;
-            2)
-                tui_admin_screen; result=$?
                 if (( result == 0 )); then step=3; continue; fi
-                if [[ $TUI_ACTION == back ]]; then step=1; continue; fi
-                if [[ $TUI_ACTION == cancel ]]; then tui_install_cleanup_secrets; return 4; fi
+                tui_install_cleanup_secrets; return "$result"
                 ;;
             3)
                 TUI_MENU_BODY="Image: $TUI_IMAGE
@@ -517,26 +541,13 @@ Startup: after installation | automatic startup: off"
                 TUI_MENU_BODY=''
                 result=$?
                 if (( result != 0 )); then
-                    [[ $TUI_ACTION == back ]] && { step=2; continue; }
+                    [[ $TUI_ACTION == back ]] && { step=1; continue; }
                     tui_install_cleanup_secrets; return 4
                 fi
                 case $TUI_CHOICE in
                     Back) step=2;;
                     Cancel) tui_install_cleanup_secrets; return 4;;
                     Install)
-                        if [[ ${CHETOR_ENABLE_UNVERIFIED_INSTALL:-0} != 1 ]]; then
-                            tui_panel 'Installation unavailable' 'CHETOR_ENABLE_UNVERIFIED_INSTALL is not enabled. No acquisition or installation started.'
-                            TUI_LAST_STATUS=4
-                            continue
-                        fi
-                        if installer_install_preflight "$TUI_RUNTIME" "$TUI_NAME" "$TUI_STORAGE" "$TUI_PORT"; then
-                            :
-                        else
-                            preflight_error=${INSTALLER_PREFLIGHT_ERROR:-'Installation preflight failed.'}
-                            tui_panel 'Installation unavailable' "$preflight_error"
-                            continue
-                        fi
-                        tui_confirm '3/3 Confirm installation' "Start CHETOR at 127.0.0.1:$TUI_PORT using the displayed settings?" || continue
                         if [[ $TUI_MODE == archive ]]; then
                             installer_event RUNNING 'Verifying and importing the selected offline archive.'
                             installer_acquire archive "$TUI_RUNTIME" offline "$TUI_SOURCE" "$TUI_EXPECTED" || { result=$?; TUI_LAST_STATUS=$result; tui_install_cleanup_secrets; return "$result"; }
@@ -550,6 +561,23 @@ Startup: after installation | automatic startup: off"
                             result=$?
                             (( result == 0 )) || { TUI_LAST_STATUS=$result; tui_install_cleanup_secrets; return "$result"; }
                         fi
+                        if [[ ${CHETOR_ENABLE_UNVERIFIED_INSTALL:-0} != 1 ]]; then
+                            tui_panel 'Candidate ready; installation gated' 'Image acquisition completed. Installation remains disabled until candidate image and gateway initialization are verified.'
+                            TUI_LAST_STATUS=4
+                            tui_install_cleanup_secrets
+                            return 4
+                        fi
+                        if installer_install_preflight "$TUI_RUNTIME" "$TUI_NAME" "$TUI_STORAGE" "$TUI_PORT"; then
+                            :
+                        else
+                            preflight_error=${INSTALLER_PREFLIGHT_ERROR:-'Installation preflight failed.'}
+                            tui_panel 'Installation unavailable' "$preflight_error"
+                            TUI_LAST_STATUS=4
+                            tui_install_cleanup_secrets
+                            return 4
+                        fi
+                        tui_admin_screen || { result=$?; TUI_LAST_STATUS=$result; tui_install_cleanup_secrets; return "$result"; }
+                        tui_confirm '3/3 Confirm installation' "Install CHETOR on host loopback only at 127.0.0.1:$TUI_PORT?" || continue
                         installer_event RUNNING 'Starting the selected installation operation.'
                         installer_install "$TUI_IMAGE" "$TUI_RUNTIME" "$TUI_PORT" "$TUI_STORAGE" "$TUI_USERNAME" "$TUI_PASSWORD" "$TUI_STARTUP" "$TUI_NAME"
                         result=$?
@@ -566,6 +594,7 @@ tui_install_cleanup_secrets() {
     TUI_PASSWORD='' TUI_PROXY_PASS='' TUI_PROXY_AUTH=''
     ACQUIRE_PROXY_USER='' ACQUIRE_PROXY_PASS=''
     unset ACQUIRE_PROXY_USER ACQUIRE_PROXY_PASS
+    if [[ -n $TUI_SOURCE_TEMP ]]; then rm -rf -- "$TUI_SOURCE_TEMP"; TUI_SOURCE_TEMP=''; fi
     TUI_MENU_BODY=''
 }
 tui_update_workflow() {
@@ -610,6 +639,25 @@ tui_diagnostics() {
         return "$result"
     fi
 }
+tui_info_menu() {
+    local result
+    while :; do
+        if tui_choose 'CHETOR information' 'Project status' 'System diagnostics' 'Update installation' 'Roll back installation' 'Uninstall' 'Back'; then result=0; else result=$?; fi
+        if (( result != 0 )); then [[ $TUI_ACTION == cancel || $TUI_ACTION == back ]] && return 0; continue; fi
+        case $TUI_CHOICE in
+            'Project status')
+                tui_screen 'About CHETOR' 'CHETOR tests Tor bridges, circuits and configured destination access. Container installation is experimental; image acquisition is available, while installation execution remains explicitly gated pending live image and gateway verification.' 'Press Enter to return.'
+                [[ $TUI_INTERACTIVE != yes ]] || tui_prompt 'About CHETOR' 'Press Enter to return.' '' || true
+                ;;
+            'System diagnostics') tui_diagnostics || true;;
+            'Update installation') tui_update_workflow || true;;
+            'Roll back installation') tui_rollback_workflow || true;;
+            Uninstall) tui_uninstall || true;;
+            Back) return 0;;
+        esac
+        (( TUI_ABORT == 0 )) || return 0
+    done
+}
 tui_uninstall() {
     local name storage unit
     tui_prompt 'Uninstall' 'Installer-owned container name' 'chetor-main' || return $?
@@ -643,17 +691,14 @@ tui_run_impl() {
     trap 'tui_signal 130' INT
     trap 'tui_signal 143' TERM
     trap 'tui_signal 129' HUP
-    trap 'tui_restore_terminal' EXIT
+    trap 'tui_install_cleanup_secrets; tui_restore_terminal' EXIT
     while :; do
-        if tui_choose 'Welcome to CHETOR' 'Install CHETOR' 'Update installation' 'Roll back installation' 'System diagnostics' 'Uninstall' 'Exit'; then result=0; else result=$?; fi
+        if tui_choose 'Welcome to CHETOR' 'Start' 'Info' 'Exit'; then result=0; else result=$?; fi
         if (( result != 0 )); then [[ $TUI_ACTION == cancel ]] && break; continue; fi
         selection=$TUI_CHOICE
         case $selection in
-            'Install CHETOR') tui_install_wizard || true;;
-            'Update installation') tui_update_workflow || true;;
-            'Roll back installation') tui_rollback_workflow || true;;
-            'System diagnostics') tui_diagnostics || true;;
-            Uninstall) tui_uninstall || true;;
+            Start) tui_install_wizard || true;;
+            Info) tui_info_menu || true;;
             Exit) break;;
         esac
         (( TUI_ABORT == 0 )) || break

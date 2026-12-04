@@ -197,6 +197,8 @@ def test_dispatch(directory):
     terminal.expect("INSTALLATION")
     terminal.expect("v0.1.0-alpha.24")
     terminal.expect("Welcome")
+    terminal.expect("Start")
+    terminal.expect("Info")
     terminal.expect("Exit")
     terminal.expect("move")
     terminal.expect_bytes((b"38;5;141m", b"38;5;183m", b"38;5;78m", b"48;5;60m"))
@@ -229,7 +231,7 @@ def test_dispatch(directory):
 
     terminal.resize(20, 60)
     down(terminal, 1); time.sleep(0.15)
-    terminal.expect("Update installation")
+    terminal.expect("Info")
     terminal.expect("move")
     resized_lines = terminal.screen.lines()
     if any(len(line) > 60 for line in resized_lines):
@@ -241,31 +243,39 @@ def test_dispatch(directory):
         raise AssertionError("panel was not centered after terminal resize")
     terminal.resize(30, 100)
     terminal.send("\x1b[A"); time.sleep(0.15)
-    terminal.expect("Install CHETOR")
+    terminal.expect("Start")
+    terminal.send("\n")
+    terminal.expect("1/3 Connectivity")
+    terminal.send("b")
+    terminal.expect("Welcome")
     down(terminal, 1); time.sleep(0.15); terminal.send("\n")
+    terminal.expect("CHETOR information")
+    down(terminal, 2); time.sleep(0.15); terminal.send("\n")
     terminal.expect("Update image"); terminal.send("localhost/chetor:update\n")
     terminal.expect("Installation name"); terminal.send("chetor-main\n")
     terminal.expect("Confirm update"); terminal.send("yes\n")
-    terminal.expect("Welcome")
+    terminal.expect("CHETOR information")
 
-    down(terminal, 2); time.sleep(0.15); terminal.send("\n")
+    down(terminal, 3); time.sleep(0.15); terminal.send("\n")
     terminal.expect("Rollback installation"); terminal.send("chetor-main\n")
     terminal.expect("Persistent storage"); terminal.send("/tmp/chetor-data\n")
     terminal.expect("Confirm rollback"); terminal.send("yes\n")
-    terminal.expect("Welcome")
+    terminal.expect("CHETOR information")
 
-    down(terminal, 3); time.sleep(0.15); terminal.send("\n")
+    down(terminal, 1); time.sleep(0.15); terminal.send("\n")
     terminal.expect("MOCK DIAGNOSTICS"); terminal.send("\n")
-    terminal.expect("Welcome")
+    terminal.expect("CHETOR information")
 
     down(terminal, 4); time.sleep(0.15); terminal.send("\n")
     terminal.expect("Uninstall"); terminal.send("chetor-main\n")
     terminal.expect("Persistent storage"); terminal.send("/tmp/chetor-data\n")
     terminal.expect("Quadlet unit"); terminal.send("\n")
     terminal.expect("Review uninstall"); terminal.send("yes\n")
-    terminal.expect("Welcome")
+    terminal.expect("CHETOR information")
 
     down(terminal, 5); time.sleep(0.15); terminal.send("\n")
+    terminal.expect("Welcome")
+    down(terminal, 2); time.sleep(0.15); terminal.send("\n")
     terminal.exit()
     calls = log.read_text().splitlines()
     if calls != ["update", "rollback", "doctor", "uninstall"]:
@@ -282,29 +292,26 @@ def test_three_screen_install(directory):
     terminal.expect("1/3 Connectivity")
     terminal.expect("Direct connection")
     terminal.send("\n")
-    terminal.expect("2/3 Administrator")
+    terminal.expect("3/3 Review and install")
+    terminal.send("\n")
+    terminal.expect("Installation credentials")
     terminal.expect("Username: admin.")
     terminal.send("wizard-secret-123\n")
     terminal.expect("Input remains hidden.")
     terminal.send("wizard-secret-123\n")
-    terminal.expect("3/3 Review and install")
-    terminal.expect("Container: chetor")
-    terminal.expect("Management: 127.0.0.1:28780")
-    terminal.expect("Install")
-    terminal.send("\n")
     terminal.expect("3/3 Confirm installation")
     terminal.send("yes\n")
     terminal.expect("Welcome")
-    down(terminal, 5); time.sleep(0.15); terminal.send("\n")
+    down(terminal, 2); time.sleep(0.15); terminal.send("\n")
     terminal.exit()
     if b"wizard-secret-123" in terminal.output:
         index = terminal.output.find(b"wizard-secret-123")
         raise AssertionError(f"administrator password appeared in PTY output near: {terminal.output[max(0,index-120):index+180]!r}")
     calls = log.read_text().splitlines()
-    expected_connectivity = [f"connect:direct:{attempt}" for attempt in range(1, 7)]
+    expected_connectivity = [f"connect:direct:{attempt}" for attempt in range(1, 8)]
     expected_calls = expected_connectivity + [
-        "preflight:podman-rootless:chetor:28780",
         "acquire:build:podman-rootless:direct",
+        "preflight:podman-rootless:chetor:28780",
         "install:localhost/chetor:0.1.0-alpha.24:podman-rootless:28780:" + str(Path(directory).joinpath("home/.local/share/chetor")) + ":admin:now:chetor",
     ]
     if calls != expected_calls:
@@ -336,15 +343,15 @@ def test_proxy_install(directory):
         terminal.expect("Connectivity result")
     except AssertionError as exc:
         raise AssertionError(f"{exc}; connectivity calls={log.read_text().splitlines()!r}") from exc
-    terminal.expect("2/3 Administrator")
-    terminal.send("wizard-secret-123\n")
-    terminal.send("wizard-secret-123\n")
     terminal.expect("3/3 Review and install")
     terminal.send("\n")
+    terminal.expect("Installation credentials")
+    terminal.send("wizard-secret-123\n")
+    terminal.send("wizard-secret-123\n")
     terminal.expect("3/3 Confirm installation")
     terminal.send("yes\n")
     terminal.expect("Welcome")
-    down(terminal, 5); time.sleep(0.1); terminal.send("\n")
+    down(terminal, 2); time.sleep(0.1); terminal.send("\n")
     terminal.exit()
     calls = log.read_text().splitlines()
     if calls[:2] != [f"connect:{proxy}:1", f"connect:{proxy}:2"]:
@@ -364,7 +371,7 @@ def test_wizard_back_cancel(directory):
     terminal.expect("1/3 Connectivity")
     terminal.send("b")
     terminal.expect("Welcome")
-    down(terminal, 5); time.sleep(0.15); terminal.send("\n")
+    down(terminal, 2); time.sleep(0.15); terminal.send("\n")
     terminal.exit()
     if log.read_text():
         raise AssertionError("cancelled wizard unexpectedly called an operational function")
@@ -382,7 +389,7 @@ def test_runtime_failure(directory):
     terminal.expect("MOCK DIAGNOSTICS")
     terminal.send("\n")
     terminal.expect("Welcome")
-    down(terminal, 5); time.sleep(0.1); terminal.send("\n")
+    down(terminal, 2); time.sleep(0.1); terminal.send("\n")
     terminal.exit()
     if log.read_text().splitlines() != ["doctor"]:
         raise AssertionError("runtime failure did not preserve the diagnostics workflow")

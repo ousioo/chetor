@@ -171,6 +171,70 @@ acquire_command() {
     )
 }
 
+acquire_output() {
+    local proxy=$1; shift
+    local transport_proxy=$proxy
+    [[ $proxy == direct ]] || {
+        transport_proxy=${proxy/#socks5h:/socks5:}
+        acquire_proxy_url "$transport_proxy"
+        transport_proxy=$REPLY
+    }
+    (
+        unset HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy
+        if [[ $proxy != direct ]]; then
+            export HTTP_PROXY=$transport_proxy HTTPS_PROXY=$transport_proxy ALL_PROXY=$transport_proxy NO_PROXY=
+            export http_proxy=$transport_proxy https_proxy=$transport_proxy all_proxy=$transport_proxy no_proxy=
+        fi
+        timeout --kill-after=5s 600s "$@" 2>/dev/null
+    )
+}
+
+acquire_git_output() (
+    export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0
+    acquire_output "$@"
+)
+acquire_git_command() {
+    GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 acquire_command "$@"
+}
+
+acquire_git_source() {
+    [[ $# == 2 ]] || { installer_error 'Usage: acquire_git_source CONNECTIVITY DESTINATION'; return 2; }
+    local proxy=$1 destination=$2 ref expected actual origin
+    local repository=https://github.com/ousioo/chetor.git
+    [[ $proxy == direct || $proxy == offline ]] || valid_proxy "$proxy" || { installer_error 'Invalid source proxy.'; return 2; }
+    [[ $proxy != offline ]] || { installer_error 'Public source acquisition requires connectivity.'; return 1; }
+    [[ $destination == /* && $destination != / && ! -e $destination && ! -L $destination ]] || {
+        installer_error 'Source destination must be an unused absolute path.'; return 2;
+    }
+    command -v git >/dev/null 2>&1 || { installer_error 'git is required for public source acquisition.'; return 1; }
+    ref=$(acquire_git_output "$proxy" git ls-remote --exit-code "$repository" refs/heads/main) || {
+        installer_error 'Cannot verify the public CHETOR main revision.'; return 1;
+    }
+    read -r expected _ <<< "$ref"
+    [[ $expected =~ ^([a-f0-9]{40}|[a-f0-9]{64})$ ]] || { installer_error 'Public CHETOR revision is invalid.'; return 1; }
+    if ! acquire_git_command "$proxy" git clone --quiet --depth 1 --branch main --single-branch "$repository" "$destination"; then
+        [[ ! -e $destination ]] || rm -rf -- "$destination"
+        installer_error 'Public CHETOR source clone failed.'; return 1
+    fi
+    actual=$(GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -C "$destination" rev-parse HEAD 2>/dev/null) || actual=''
+    origin=$(GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -C "$destination" remote get-url origin 2>/dev/null) || origin=''
+    if [[ $actual != "$expected" || $origin != "$repository" ]] || \
+        ! GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -C "$destination" cat-file -e "$expected^{commit}" 2>/dev/null || \
+        ! GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -C "$destination" fsck --connectivity-only --no-reflogs "$expected" >/dev/null 2>&1 || \
+        [[ ! -f $destination/Containerfile || ! -f $destination/Cargo.lock || ! -f $destination/src/main.rs ||
+            ! -f $destination/web/index.html || ! -f $destination/install.sh ||
+            ! -f $destination/scripts/check-installer-bundle.py ]]; then
+        rm -rf -- "$destination"
+        installer_error 'Public CHETOR source integrity or layout verification failed.'; return 1
+    fi
+    if ! python3 "$destination/scripts/check-installer-bundle.py" >/dev/null 2>&1; then
+        rm -rf -- "$destination"
+        installer_error 'Public CHETOR installer bundle is inconsistent.'; return 1
+    fi
+    INSTALLER_SOURCE_COMMIT=$actual
+    installer_event INFO "Verified public CHETOR source revision $actual."
+}
+
 acquire_connectivity() {
     local proxy=$1 url=$2 status config=''
     INSTALLER_CONNECTIVITY_ERROR=''
@@ -589,9 +653,7 @@ main() {
         --update) shift; installer_update "$@" ;;
         --rollback) shift; installer_rollback "$@" ;;
         --uninstall) shift; installer_uninstall "$@" ;;
-        '')
-            installer_error 'Installation, update and uninstall are unavailable: the production image and safe gateway initialization have not been verified.'
-            ;;
+        '') installer_tui ;;
         *) installer_error 'Unknown option. Use --help.'; return 2 ;;
     esac
 }

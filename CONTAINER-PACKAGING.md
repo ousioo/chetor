@@ -22,6 +22,34 @@ Review ownership and permissions before starting. Use HTTPS or an SSH tunnel for
 
 ## Experimental image acquisition
 
+Run the public standalone installer from glessen:
+
+```sh
+wget -O install.sh https://raw.githubusercontent.com/ousioo/chetor/main/install.sh
+bash install.sh
+```
+
+No arguments opens `Start / Info / Exit`; no execution opt-in needed to view the menu. `Start` checks local rootless Podman, tests the selected direct or proxy route, then acquires `https://github.com/ousioo/chetor.git` `main`. It compares the GitHub `ls-remote` commit with the shallow clone's `HEAD`, validates Git objects and installer bundle synchronization, then builds through the selected route. Proxy-assisted rootless builds use `slirp4netns:allow_host_loopback=true` and Podman's host gateway alias for glessen's `127.0.0.1:10808`; host networking and host configuration remain unchanged.
+
+Image acquisition and build work without an execution opt-in. By default, the installer stops after building and reports that installation remains gated. Verify candidate image metadata and gateway initialization before choosing installation. The existing opt-in is required for controlled live acceptance; installation still rejects an existing container, storage path or occupied port, uses rootless Podman and publishes management on `127.0.0.1` only. For a fresh test, select an unused storage path and port, then run the installed candidate explicitly:
+
+```sh
+RUN_ID=$(date -u +%Y%m%dT%H%M%SZ)
+IMAGE=localhost/chetor:0.1.0-alpha.24
+STORAGE="$HOME/.local/share/acceptance-$RUN_ID"
+PORT=28789
+test ! -e "$STORAGE"
+! ss -H -ltn "sport = :$PORT" | grep -q .
+CHETOR_ENABLE_UNVERIFIED_INSTALL=1 bash install.sh --install "$IMAGE" podman-rootless "$PORT" "$STORAGE" acceptance now
+curl --noproxy '' --fail --max-time 5 "http://127.0.0.1:$PORT/"
+podman stop "chetor-acceptance-$RUN_ID"
+podman rm "chetor-acceptance-$RUN_ID"
+rm -rf -- "$STORAGE"
+```
+
+Use the image tag shown by the build if its version differs. This opt-in applies to this shell command only. Do not select `boot` for isolated acceptance. Remove only the uniquely named acceptance container and storage after recording results.
+The command prompts for the web password twice and asks for installation confirmation.
+
 `install.sh --acquire MODE RUNTIME CONNECTIVITY SOURCE EXPECTED [--proxy-auth]` performs acquisition only; it does not install or start CHETOR. Runtime acquisition and installation are currently restricted to local rootless Podman. No registry image is currently asserted to be published.
 
 * Registry: `--acquire registry podman-rootless direct registry.example/chetor@sha256:... sha256:...`. Supply the full trusted digest twice; the pulled image's repository digest is checked. Replace `direct` with `http://host:port`, `https://host:port`, or `socks5h://host:port`. HTTP proxy credentials are prompted after HTTP 407. Add `--proxy-auth` to prompt before acquisition, including for SOCKS5 authentication. Credentials never appear in the configured proxy address, curl arguments, or installer logs; child Podman processes receive an authenticated proxy URL through their environment. Other runtimes remain disabled.

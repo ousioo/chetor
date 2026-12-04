@@ -3,8 +3,10 @@ set -euo pipefail
 repo=$(cd -- "$(dirname -- "$0")/.." && pwd)
 fixture=$(mktemp -d)
 trap 'rm -rf -- "$fixture"' EXIT
-mkdir -p "$fixture/home" "$fixture/context"
+mkdir -p "$fixture/home" "$fixture/context/src" "$fixture/context/resources/default-workers" "$fixture/context/web"
 touch "$fixture/context/Containerfile"
+printf '[package]\nname = "chetor"\n' > "$fixture/context/Cargo.toml"
+touch "$fixture/context/Cargo.lock" "$fixture/context/src/main.rs" "$fixture/context/resources/default-workers/builtin.json" "$fixture/context/web/index.html"
 export HOME="$fixture/home" CHETOR_ENABLE_UNVERIFIED_INSTALL=1 CHETOR_TUI_FORCE_PLAIN=1
 # shellcheck source=../install.sh
 source "$repo/install.sh"
@@ -34,30 +36,32 @@ installer_uninstall() { printf 'uninstall <%s> <%s> <%s> <%s>\n' "$1" "$2" "$3" 
 cat > "$fixture/input" <<EOF
 1
 1
-wizard-secret-123
-wizard-secret-123
 1
+wizard-secret-123
+wizard-secret-123
 yes
 2
+3
 localhost/chetor:updated
 chetor-main
 yes
-3
+4
 chetor-main
 $fixture/storage-existing
 yes
-4
+2
 5
 chetor-main
 $fixture/storage-existing
 
 yes
 6
+3
 EOF
 main --wizard < "$fixture/input" > "$fixture/output" 2>&1
 grep -q '1/3 Connectivity' "$fixture/output"
-grep -q '2/3 Administrator' "$fixture/output"
 grep -q '3/3 Review and install' "$fixture/output"
+grep -q 'Installation credentials' "$fixture/output"
 grep -q '127.0.0.1:28780' "$fixture/output"
 grep -q '^connect <direct> <https://github.com/>$' "$TUI_CALLS"
 grep -q '^acquire <build> <podman-rootless> <direct>' "$TUI_CALLS"
@@ -73,7 +77,7 @@ grep -q '^uninstall <podman-rootless> <chetor-main>' "$TUI_CALLS"
 : > "$TUI_CALLS"
 digest=$(printf '%064d' 0)
 touch "$fixture/offline.tar"
-printf '1\n3\n%s/offline.tar\n%s\nlocalhost/chetor:offline\nwizard-secret-123\nwizard-secret-123\n1\nyes\n6\n' \
+printf '1\n3\n%s/offline.tar\n%s\nlocalhost/chetor:offline\n1\nwizard-secret-123\nwizard-secret-123\nyes\n3\n' \
     "$fixture" "$digest" > "$fixture/offline-input"
 main --wizard < "$fixture/offline-input" > "$fixture/offline-output" 2>&1
 grep -q '^acquire <archive> <podman-rootless> <offline>' "$TUI_CALLS"
@@ -92,12 +96,12 @@ grep -q '^connect <http://127.0.0.1:10808>' "$TUI_CALLS"
 
 : > "$TUI_CALLS"
 export FAIL_TUI_PREFLIGHT=1
-printf '1\n1\nwizard-secret-123\nwizard-secret-123\n1\n3\n6\n' > "$fixture/preflight-fail-input"
-main --wizard < "$fixture/preflight-fail-input" > "$fixture/preflight-fail-output" 2>&1
+printf '1\n1\n1\n3\n' > "$fixture/preflight-fail-input"
+if main --wizard < "$fixture/preflight-fail-input" > "$fixture/preflight-fail-output" 2>&1; then exit 1; else [[ $? == 4 ]]; fi
 unset FAIL_TUI_PREFLIGHT
 grep -q 'Management port 28780 is already in use' "$fixture/preflight-fail-output"
 grep -q '^preflight <podman-rootless> <chetor>' "$TUI_CALLS"
-! grep -q '^acquire ' "$TUI_CALLS"
+grep -q '^acquire <build> <podman-rootless>' "$TUI_CALLS"
 ! grep -q '^install ' "$TUI_CALLS"
 
 : > "$TUI_CALLS"
@@ -107,11 +111,33 @@ grep -q 'Enter a valid address and port' "$fixture/proxy-invalid-output"
 ! grep -q '^connect ' "$TUI_CALLS"
 
 : > "$TUI_CALLS"
-printf '1\n1\nwizard-secret-123\nwizard-secret-123\n1\n3\n6\n' > "$fixture/gated-input"
+printf '1\n1\n1\n3\n' > "$fixture/gated-input"
 if CHETOR_ENABLE_UNVERIFIED_INSTALL=0 main --wizard < "$fixture/gated-input" > "$fixture/gated-output" 2>&1; then :; else [[ $? == 4 ]]; fi
-grep -q 'Installation unavailable' "$fixture/gated-output"
-! grep -q '^acquire ' "$TUI_CALLS"
+grep -q 'Candidate ready; installation gated' "$fixture/gated-output"
+grep -q '^acquire <build> <podman-rootless>' "$TUI_CALLS"
+! grep -q '^preflight ' "$TUI_CALLS"
 ! grep -q '^install ' "$TUI_CALLS"
+
+(
+    mkdir -p "$fixture/standalone" "$fixture/tmp"
+    export TMPDIR="$fixture/tmp" CHETOR_ENABLE_UNVERIFIED_INSTALL=0
+    tui_container_root() { printf '%s\n' "$fixture/standalone"; }
+    acquire_git_source() {
+        printf 'git-source <%s> <%s>\n' "$1" "$2" >> "$TUI_CALLS"
+        mkdir -p "$2"
+        touch "$2/Containerfile"
+        INSTALLER_SOURCE_COMMIT=0123456789abcdef0123456789abcdef01234567
+    }
+    : > "$TUI_CALLS"
+    printf '1\n1\n1\n3\n' > "$fixture/public-source-input"
+    if main --wizard < "$fixture/public-source-input" > "$fixture/public-source-output" 2>&1; then exit 1; else [[ $? == 4 ]]; fi
+    grep -q '^git-source <direct> </.*/chetor>$' "$TUI_CALLS"
+    grep -q '^acquire <build> <podman-rootless> <direct> </.*/chetor>' "$TUI_CALLS"
+    grep -q 'Candidate ready; installation gated' "$fixture/public-source-output"
+    ! grep -q '^preflight ' "$TUI_CALLS"
+    ! grep -q '^install ' "$TUI_CALLS"
+    [[ -z $(find "$fixture/tmp" -mindepth 1 -print -quit) ]]
+)
 
 printf '1\nb\n6\n' | main --wizard > "$fixture/back-output" 2>&1
 printf 'q\n' | main --wizard >/dev/null 2>&1
