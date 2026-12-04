@@ -273,7 +273,8 @@ tui_prompt() {
     if [[ -z $hint && $secret == yes ]]; then hint='b back, q cancel. Input hidden.'
     elif [[ -z $hint && -n $default ]]; then hint="Default: $default. Enter keeps default; b back; q cancel."
     elif [[ -z $hint ]]; then hint='b back, q cancel.'; fi
-    body=$hint
+    body=$label
+    [[ -z $hint ]] || body+=$'\n'$hint
     tui_screen "$title" "$body" '> '
     tui_read_line "$secret" || return $?
     if [[ -z $TUI_REPLY && -n $default ]]; then TUI_REPLY=$default; fi
@@ -365,31 +366,18 @@ tui_proxy_credentials() {
     [[ -n $ACQUIRE_PROXY_PASS ]] || { unset ACQUIRE_PROXY_USER ACQUIRE_PROXY_PASS; tui_panel 'Invalid proxy credentials' 'Password cannot be empty.'; return 1; }
 }
 tui_connectivity_screen() {
-    local result root connectivity_error
+    local result root connectivity_error failed_source
     TUI_PROXY=${TUI_PROXY:-}
     while :; do
-        tui_choose '1/3 Connectivity' 'Direct connection' 'Existing proxy' 'Offline installation' || return $?
+        tui_choose '1/3 Connectivity' 'Direct' 'HTTP proxy' || return $?
         case $TUI_CHOICE in
-            'Offline installation')
-                TUI_PROXY=offline TUI_MODE=archive TUI_PROXY_AUTH='' ACQUIRE_PROXY_USER='' ACQUIRE_PROXY_PASS=''
-                tui_prompt 'Offline installation' 'Archive path' '' no 'Select a local image archive.' || return $?
-                TUI_SOURCE=$TUI_REPLY
-                tui_prompt 'Offline installation' 'Trusted archive SHA256' '' no 'Use the checksum from a trusted release channel.' || return $?
-                TUI_EXPECTED=$TUI_REPLY
-                [[ $TUI_EXPECTED =~ ^[a-f0-9]{64}$ ]] || { tui_panel 'Invalid checksum' 'Expected 64 lowercase hexadecimal SHA256 characters.'; continue; }
-                [[ -f $TUI_SOURCE && -r $TUI_SOURCE ]] || { tui_panel 'Invalid archive' 'Archive path must name a readable local file.'; continue; }
-                tui_prompt 'Offline installation' 'Image reference in archive' 'localhost/chetor:offline' no 'Use the exact image tag contained in the archive.' || return $?
-                TUI_IMAGE=$TUI_REPLY
-                tui_panel 'Connectivity result' 'Offline selected. No network request made. Archive SHA256 verification required before import.'
-                return 0
-                ;;
-            'Direct connection') TUI_PROXY=direct; TUI_PROXY_AUTH=''; ACQUIRE_PROXY_USER=''; ACQUIRE_PROXY_PASS='';;
-            'Existing proxy')
+            Direct) TUI_PROXY=direct; TUI_PROXY_AUTH=''; ACQUIRE_PROXY_USER=''; ACQUIRE_PROXY_PASS='';;
+            'HTTP proxy')
                 while :; do
-                    tui_prompt 'HTTP proxy' 'Address' '127.0.0.1' no 'Proxy host or IP address.' || return $?
-                    TUI_PROXY_ADDRESS=$TUI_REPLY
-                    tui_prompt 'HTTP proxy' 'Port' '10808' no 'Proxy TCP port.' || return $?
-                    TUI_PROXY_PORT=$TUI_REPLY
+                    tui_prompt 'HTTP proxy' 'Proxy host' '127.0.0.1' no 'Enter proxy host. Press Enter to use 127.0.0.1.' || return $?
+                    TUI_PROXY_ADDRESS=${TUI_REPLY:-127.0.0.1}
+                    tui_prompt 'HTTP proxy' 'Proxy port' '10808' no 'Enter proxy port. Press Enter to use 10808.' || return $?
+                    TUI_PROXY_PORT=${TUI_REPLY:-10808}
                     if valid_port "$TUI_PROXY_PORT" && [[ $TUI_PROXY_ADDRESS =~ ^[a-zA-Z0-9.-]+$ ]]; then
                         TUI_PROXY="http://$TUI_PROXY_ADDRESS:$TUI_PROXY_PORT"
                     else
@@ -408,11 +396,13 @@ tui_connectivity_screen() {
             connectivity_error=''
             tui_screen '1/3 Connectivity' 'Testing selected route to trusted release services.'
             local source_url
-            for source_url in https://github.com/ https://raw.githubusercontent.com/ https://registry-1.docker.io/v2/ https://deb.debian.org/ https://archive.torproject.org/ https://crates.io/ https://static.crates.io/; do
+            failed_source=''
+            for source_url in https://github.com/ https://raw.githubusercontent.com/ https://registry-1.docker.io/v2/ https://archive.torproject.org/ https://crates.io/ https://static.crates.io/; do
                 if installer_test_connectivity "$TUI_PROXY" "$source_url"; then
                     tui_panel 'Source reachable' "$source_url: available via selected route"
                 else
                     result=$?
+                    failed_source=$source_url
                     connectivity_error=${INSTALLER_CONNECTIVITY_ERROR:-"request failed ($result)"}
                     tui_panel 'Source unavailable' "$source_url: $connectivity_error"
                     break
@@ -425,25 +415,13 @@ tui_connectivity_screen() {
                 result=${result:-1}
             fi
             connectivity_error=${INSTALLER_CONNECTIVITY_ERROR:-"Connectivity test failed (status $result)."}
-            tui_panel 'Connectivity test failed' "Route: $TUI_PROXY
+            tui_panel 'Connectivity test failed' "Source: $failed_source
+Route: $TUI_PROXY
 Reason: $connectivity_error
 The selected route remains required. No direct fallback was attempted."
-            if [[ $TUI_PROXY == direct ]]; then
-                tui_choose 'Connectivity test failed' 'Retry' 'Back' || { result=$?; [[ $TUI_ACTION == back ]] && continue 2; return "$result"; }
-                [[ $TUI_CHOICE == Retry ]] && continue
-                continue 2
-            fi
-            tui_choose 'Connectivity test failed' 'Retry' 'Edit proxy' 'Back' || { result=$?; [[ $TUI_ACTION == back ]] && continue 2; return "$result"; }
+            tui_choose 'Connectivity test failed' 'Retry' 'Back' || { result=$?; [[ $TUI_ACTION == back ]] && continue 2; return "$result"; }
             case $TUI_CHOICE in
                 Retry) continue;;
-                'Edit proxy')
-                    while :; do
-                        tui_prompt 'Edit proxy' 'Proxy URL' "$TUI_PROXY" no 'Credentials remain private and are retained for this route.' || return $?
-                        TUI_PROXY=$TUI_REPLY
-                        valid_proxy "$TUI_PROXY" && break
-                        tui_panel 'Invalid proxy' 'Proxy URL must use http://, https://, or socks5h:// with a host and port. Do not include credentials.'
-                    done
-                    ;;
                 Back) continue 2;;
             esac
         done
@@ -512,22 +490,23 @@ tui_install_wizard() {
     TUI_MENU_BODY=''
     tui_default_image
     TUI_RUNTIME=''
-    INSTALLER_DETECTED_RUNTIME=''; INSTALLER_DETECTED_PRIVILEGE=''; INSTALLER_RUNTIME_ERROR=''
-    if installer_detect_runtime 2>/dev/null; then
-        TUI_RUNTIME=${INSTALLER_DETECTED_RUNTIME:-podman-rootless}
-    else
-        TUI_RUNTIME_ERROR=${INSTALLER_RUNTIME_ERROR:-'Rootless Podman detection failed.'}
-        tui_panel 'Installation requirements unavailable' "$TUI_RUNTIME_ERROR"
-        tui_choose 'Installation requirements unavailable' 'System diagnostics' 'Back' || { tui_install_cleanup_secrets; return 4; }
-        if [[ $TUI_CHOICE == 'System diagnostics' ]]; then tui_diagnostics; fi
-        tui_install_cleanup_secrets
-        return 4
-    fi
     while :; do
         case $step in
             1)
                 tui_connectivity_screen; result=$?
-                if (( result == 0 )); then step=3; continue; fi
+                if (( result == 0 )); then
+                    INSTALLER_DETECTED_RUNTIME=''; INSTALLER_DETECTED_PRIVILEGE=''; INSTALLER_RUNTIME_ERROR=''
+                    if installer_detect_runtime 2>/dev/null; then
+                        TUI_RUNTIME=${INSTALLER_DETECTED_RUNTIME:-podman-rootless}
+                        step=3; continue
+                    fi
+                    TUI_RUNTIME_ERROR=${INSTALLER_RUNTIME_ERROR:-'Rootless Podman detection failed.'}
+                    tui_panel 'Installation requirements unavailable' "$TUI_RUNTIME_ERROR"
+                    tui_choose 'Installation requirements unavailable' 'System diagnostics' 'Back' || { tui_install_cleanup_secrets; return 4; }
+                    if [[ $TUI_CHOICE == 'System diagnostics' ]]; then tui_diagnostics; fi
+                    tui_install_cleanup_secrets
+                    return 4
+                fi
                 tui_install_cleanup_secrets; return "$result"
                 ;;
             3)
@@ -639,25 +618,6 @@ tui_diagnostics() {
         return "$result"
     fi
 }
-tui_info_menu() {
-    local result
-    while :; do
-        if tui_choose 'CHETOR information' 'Project status' 'System diagnostics' 'Update installation' 'Roll back installation' 'Uninstall' 'Back'; then result=0; else result=$?; fi
-        if (( result != 0 )); then [[ $TUI_ACTION == cancel || $TUI_ACTION == back ]] && return 0; continue; fi
-        case $TUI_CHOICE in
-            'Project status')
-                tui_screen 'About CHETOR' 'CHETOR tests Tor bridges, circuits and configured destination access. Container installation is experimental; image acquisition is available, while installation execution remains explicitly gated pending live image and gateway verification.' 'Press Enter to return.'
-                [[ $TUI_INTERACTIVE != yes ]] || tui_prompt 'About CHETOR' 'Press Enter to return.' '' || true
-                ;;
-            'System diagnostics') tui_diagnostics || true;;
-            'Update installation') tui_update_workflow || true;;
-            'Roll back installation') tui_rollback_workflow || true;;
-            Uninstall) tui_uninstall || true;;
-            Back) return 0;;
-        esac
-        (( TUI_ABORT == 0 )) || return 0
-    done
-}
 tui_uninstall() {
     local name storage unit
     tui_prompt 'Uninstall' 'Installer-owned container name' 'chetor-main' || return $?
@@ -693,12 +653,11 @@ tui_run_impl() {
     trap 'tui_signal 129' HUP
     trap 'tui_install_cleanup_secrets; tui_restore_terminal' EXIT
     while :; do
-        if tui_choose 'Welcome to CHETOR' 'Start' 'Info' 'Exit'; then result=0; else result=$?; fi
+        if tui_choose 'Welcome to CHETOR' 'Start' 'Exit'; then result=0; else result=$?; fi
         if (( result != 0 )); then [[ $TUI_ACTION == cancel ]] && break; continue; fi
         selection=$TUI_CHOICE
         case $selection in
             Start) tui_install_wizard || true;;
-            Info) tui_info_menu || true;;
             Exit) break;;
         esac
         (( TUI_ABORT == 0 )) || break

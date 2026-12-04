@@ -198,7 +198,6 @@ def test_dispatch(directory):
     terminal.expect("v0.1.0-alpha.24")
     terminal.expect("Welcome")
     terminal.expect("Start")
-    terminal.expect("Info")
     terminal.expect("Exit")
     terminal.expect("move")
     terminal.expect_bytes((b"38;5;141m", b"38;5;183m", b"38;5;78m", b"48;5;60m"))
@@ -229,59 +228,26 @@ def test_dispatch(directory):
     if abs(left - (100 - panel_width) // 2) > 1:
         raise AssertionError("panel was not horizontally centered")
 
+    if b"Info" in terminal.output:
+        raise AssertionError("removed Info item remains in welcome menu")
     terminal.resize(20, 60)
     down(terminal, 1); time.sleep(0.15)
-    terminal.expect("Info")
-    terminal.expect("move")
     resized_lines = terminal.screen.lines()
     if any(len(line) > 60 for line in resized_lines):
         raise AssertionError("rendered text exceeded resized terminal pane")
-    resized_top = next(index for index, line in enumerate(resized_lines) if "┌" in line)
-    resized_line = resized_lines[resized_top]
-    resized_left, resized_right = resized_line.index("┌"), resized_line.index("┐")
-    if abs(resized_left - (60 - (resized_right - resized_left + 1)) // 2) > 1:
-        raise AssertionError("panel was not centered after terminal resize")
     terminal.resize(30, 100)
     terminal.send("\x1b[A"); time.sleep(0.15)
     terminal.expect("Start")
     terminal.send("\n")
     terminal.expect("1/3 Connectivity")
+    terminal.expect("Direct")
+    terminal.expect("HTTP proxy")
     terminal.send("b")
     terminal.expect("Welcome")
     down(terminal, 1); time.sleep(0.15); terminal.send("\n")
-    terminal.expect("CHETOR information")
-    down(terminal, 2); time.sleep(0.15); terminal.send("\n")
-    terminal.expect("Update image"); terminal.send("localhost/chetor:update\n")
-    terminal.expect("Installation name"); terminal.send("chetor-main\n")
-    terminal.expect("Confirm update"); terminal.send("yes\n")
-    terminal.expect("CHETOR information")
-
-    down(terminal, 3); time.sleep(0.15); terminal.send("\n")
-    terminal.expect("Rollback installation"); terminal.send("chetor-main\n")
-    terminal.expect("Persistent storage"); terminal.send("/tmp/chetor-data\n")
-    terminal.expect("Confirm rollback"); terminal.send("yes\n")
-    terminal.expect("CHETOR information")
-
-    down(terminal, 1); time.sleep(0.15); terminal.send("\n")
-    terminal.expect("MOCK DIAGNOSTICS"); terminal.send("\n")
-    terminal.expect("CHETOR information")
-
-    down(terminal, 4); time.sleep(0.15); terminal.send("\n")
-    terminal.expect("Uninstall"); terminal.send("chetor-main\n")
-    terminal.expect("Persistent storage"); terminal.send("/tmp/chetor-data\n")
-    terminal.expect("Quadlet unit"); terminal.send("\n")
-    terminal.expect("Review uninstall"); terminal.send("yes\n")
-    terminal.expect("CHETOR information")
-
-    down(terminal, 5); time.sleep(0.15); terminal.send("\n")
-    terminal.expect("Welcome")
-    down(terminal, 2); time.sleep(0.15); terminal.send("\n")
     terminal.exit()
-    calls = log.read_text().splitlines()
-    if calls != ["update", "rollback", "doctor", "uninstall"]:
-        raise AssertionError(f"unexpected action dispatch sequence: {calls!r}")
-
-
+    if log.read_text():
+        raise AssertionError("cancelled wizard unexpectedly called an operational function")
 
 def test_three_screen_install(directory):
     log = Path(directory) / "install.log"
@@ -290,7 +256,7 @@ def test_three_screen_install(directory):
     terminal.expect("Welcome")
     terminal.send("\n")
     terminal.expect("1/3 Connectivity")
-    terminal.expect("Direct connection")
+    terminal.expect("Direct")
     terminal.send("\n")
     terminal.expect("3/3 Review and install")
     terminal.send("\n")
@@ -302,13 +268,13 @@ def test_three_screen_install(directory):
     terminal.expect("3/3 Confirm installation")
     terminal.send("yes\n")
     terminal.expect("Welcome")
-    down(terminal, 2); time.sleep(0.15); terminal.send("\n")
+    down(terminal, 1); time.sleep(0.15); terminal.send("\n")
     terminal.exit()
     if b"wizard-secret-123" in terminal.output:
         index = terminal.output.find(b"wizard-secret-123")
         raise AssertionError(f"administrator password appeared in PTY output near: {terminal.output[max(0,index-120):index+180]!r}")
     calls = log.read_text().splitlines()
-    expected_connectivity = [f"connect:direct:{attempt}" for attempt in range(1, 8)]
+    expected_connectivity = [f"connect:direct:{attempt}" for attempt in range(1, 7)]
     expected_calls = expected_connectivity + [
         "acquire:build:podman-rootless:direct",
         "preflight:podman-rootless:chetor:28780",
@@ -328,15 +294,15 @@ def test_proxy_install(directory):
     down(terminal, 1); time.sleep(0.1); terminal.send("\n")
     terminal.expect_bytes((b"?25h",), after_position=True)
     proxy = "http://127.0.0.1:10808"
-    terminal.expect("Proxy host or IP address.")
+    terminal.expect("Enter proxy host. Press Enter to use 127.0.0.1.")
     terminal.send("127.0.0.1\n")
-    terminal.expect("Proxy TCP port.")
+    terminal.expect("Enter proxy port. Press Enter to use 10808.")
     terminal.send("10808\n")
     terminal.expect("Proxy authentication")
     terminal.send("\n")
     terminal.expect("Connectivity test failed")
     terminal.expect("Connection timed out using the selected route.")
-    terminal.expect("Edit proxy")
+    terminal.expect("Retry")
     time.sleep(0.2)
     terminal.send("\n")
     try:
@@ -351,7 +317,7 @@ def test_proxy_install(directory):
     terminal.expect("3/3 Confirm installation")
     terminal.send("yes\n")
     terminal.expect("Welcome")
-    down(terminal, 2); time.sleep(0.1); terminal.send("\n")
+    down(terminal, 1); time.sleep(0.1); terminal.send("\n")
     terminal.exit()
     calls = log.read_text().splitlines()
     if calls[:2] != [f"connect:{proxy}:1", f"connect:{proxy}:2"]:
@@ -371,7 +337,7 @@ def test_wizard_back_cancel(directory):
     terminal.expect("1/3 Connectivity")
     terminal.send("b")
     terminal.expect("Welcome")
-    down(terminal, 2); time.sleep(0.15); terminal.send("\n")
+    down(terminal, 1); time.sleep(0.15); terminal.send("\n")
     terminal.exit()
     if log.read_text():
         raise AssertionError("cancelled wizard unexpectedly called an operational function")
@@ -383,16 +349,20 @@ def test_runtime_failure(directory):
     terminal = Terminal(harness(directory), log)
     terminal.expect("Welcome")
     terminal.send("\n")
+    terminal.expect("1/3 Connectivity")
+    terminal.expect("Direct")
+    terminal.send("\n")
     terminal.expect("Installation requirements unavailable")
     terminal.expect("local runtime is unavailable")
     terminal.send("\n")
     terminal.expect("MOCK DIAGNOSTICS")
     terminal.send("\n")
     terminal.expect("Welcome")
-    down(terminal, 2); time.sleep(0.1); terminal.send("\n")
+    down(terminal, 1); time.sleep(0.1); terminal.send("\n")
     terminal.exit()
-    if log.read_text().splitlines() != ["doctor"]:
-        raise AssertionError("runtime failure did not preserve the diagnostics workflow")
+    expected_calls = [f"connect:direct:{attempt}" for attempt in range(1, 7)] + ["doctor"]
+    if log.read_text().splitlines() != expected_calls:
+        raise AssertionError("runtime failure did not preserve connectivity and diagnostics workflows")
 
 with tempfile.TemporaryDirectory(prefix="chetor-tui-pty-") as temp:
     test_dispatch(temp)

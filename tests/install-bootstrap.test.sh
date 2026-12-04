@@ -13,7 +13,7 @@ hash=$(sha256sum "$fixture/source.tar.gz"); hash=${hash%% *}
 printf '3\n' | env -u CHETOR_ENABLE_UNVERIFIED_INSTALL "$fixture/isolated/install.sh" > "$fixture/menu-output"
 grep -q 'Welcome to CHETOR' "$fixture/menu-output"
 grep -q 'Start' "$fixture/menu-output"
-grep -q 'Info' "$fixture/menu-output"
+! grep -q 'Info' "$fixture/menu-output"
 grep -q 'Exit' "$fixture/menu-output"
 ! grep -q 'Installation, update and uninstall are unavailable' "$fixture/menu-output"
 [[ $(bash -c 'source "$1"; tui_container_root' _ "$fixture/isolated/install.sh") == "$fixture/isolated" ]]

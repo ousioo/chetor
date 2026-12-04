@@ -16,7 +16,8 @@ TUI_CALLS=$fixture/calls
 installer_detect_runtime() { INSTALLER_DETECTED_RUNTIME=podman-rootless; INSTALLER_DETECTED_PRIVILEGE=rootless; }
 installer_test_connectivity() {
     printf 'connect <%s> <%s>\n' "$1" "$2" >> "$TUI_CALLS"
-    if [[ ${FAIL_TUI_CONNECTIVITY:-0} == 1 ]]; then INSTALLER_CONNECTIVITY_ERROR='Connection timed out using the selected route.'; return 28; fi
+    if [[ ${FAIL_TUI_CONNECTIVITY:-0} == 1 || (${FAIL_TUI_CONNECTIVITY:-0} == first && ! -e $fixture/failed-once) ]]; then touch "$fixture/failed-once"; INSTALLER_CONNECTIVITY_ERROR='Connection timed out using the selected route.'; return 28; fi
+    if [[ ${FAIL_TUI_CONNECTIVITY:-0} == 403 ]]; then INSTALLER_CONNECTIVITY_ERROR='Upstream returned HTTP 403.'; return 1; fi
     return 0
 }
 installer_acquire() { printf 'acquire <%s> <%s> <%s> <%s> <%s>\n' "$1" "$2" "$3" "$4" "$5" >> "$TUI_CALLS"; }
@@ -41,22 +42,6 @@ wizard-secret-123
 wizard-secret-123
 yes
 2
-3
-localhost/chetor:updated
-chetor-main
-yes
-4
-chetor-main
-$fixture/storage-existing
-yes
-2
-5
-chetor-main
-$fixture/storage-existing
-
-yes
-6
-3
 EOF
 main --wizard < "$fixture/input" > "$fixture/output" 2>&1
 grep -q '1/3 Connectivity' "$fixture/output"
@@ -67,32 +52,39 @@ grep -q '^connect <direct> <https://github.com/>$' "$TUI_CALLS"
 grep -q '^acquire <build> <podman-rootless> <direct>' "$TUI_CALLS"
 grep -q '^preflight <podman-rootless> <chetor> <.*/.local/share/chetor> <28780>$' "$TUI_CALLS"
 grep -q '^install <localhost/chetor:' "$TUI_CALLS"
-grep -q '^update <localhost/chetor:updated> <podman-rootless> <chetor-main>$' "$TUI_CALLS"
-grep -q '^rollback <podman-rootless> <chetor-main>' "$TUI_CALLS"
-grep -q '^doctor$' "$TUI_CALLS"
-grep -q '^uninstall <podman-rootless> <chetor-main>' "$TUI_CALLS"
 ! grep -F 'wizard-secret-123' "$fixture/output" >/dev/null
 
 
-: > "$TUI_CALLS"
-digest=$(printf '%064d' 0)
-touch "$fixture/offline.tar"
-printf '1\n3\n%s/offline.tar\n%s\nlocalhost/chetor:offline\n1\nwizard-secret-123\nwizard-secret-123\nyes\n3\n' \
-    "$fixture" "$digest" > "$fixture/offline-input"
-main --wizard < "$fixture/offline-input" > "$fixture/offline-output" 2>&1
-grep -q '^acquire <archive> <podman-rootless> <offline>' "$TUI_CALLS"
-! grep -q '^connect ' "$TUI_CALLS"
+ : > "$TUI_CALLS"
+export FAIL_TUI_CONNECTIVITY=first
+printf '1\n2\n\n\n1\n1\n1\n2\n' > "$fixture/proxy-retry-input"
+if CHETOR_ENABLE_UNVERIFIED_INSTALL=0 main --wizard < "$fixture/proxy-retry-input" > "$fixture/proxy-retry-output" 2>&1; then exit 1; else [[ $? == 4 ]]; fi
+unset FAIL_TUI_CONNECTIVITY
+grep -q 'Enter proxy host. Press Enter to use 127.0.0.1.' "$fixture/proxy-retry-output"
+grep -q 'Enter proxy port. Press Enter to use 10808.' "$fixture/proxy-retry-output"
+grep -q 'Source: https://github.com/' "$fixture/proxy-retry-output"
+grep -q 'Connection timed out using the selected route.' "$fixture/proxy-retry-output"
+grep -q '^connect <http://127.0.0.1:10808> <https://github.com/>$' "$TUI_CALLS"
+grep -q '^acquire <build> <podman-rootless> <http://127.0.0.1:10808>' "$TUI_CALLS"
 
 : > "$TUI_CALLS"
 export FAIL_TUI_CONNECTIVITY=1
-printf '1\n2\n\n\n1\nq\n6\n' > "$fixture/proxy-fail-input"
-main --wizard < "$fixture/proxy-fail-input" > "$fixture/proxy-fail-output" 2>&1
+printf '1\n2\n127.0.0.1\n10808\n1\n2\n1\n2\n2\n' > "$fixture/proxy-back-input"
+main --wizard < "$fixture/proxy-back-input" > "$fixture/proxy-back-output" 2>&1
 unset FAIL_TUI_CONNECTIVITY
-grep -q 'Connection timed out' "$fixture/proxy-fail-output"
-grep -q 'The selected route remains required' "$fixture/proxy-fail-output"
-grep -q '^connect <http://127.0.0.1:10808>' "$TUI_CALLS"
+grep -q 'https://github.com/' "$fixture/proxy-back-output"
+[[ $(grep -c '^connect ' "$TUI_CALLS") == 2 ]]
 ! grep -q '^acquire ' "$TUI_CALLS"
-! grep -q '^install ' "$TUI_CALLS"
+
+: > "$TUI_CALLS"
+export FAIL_TUI_CONNECTIVITY=403
+printf '1\n1\n2\n2\n' > "$fixture/http-403-input"
+main --wizard < "$fixture/http-403-input" > "$fixture/http-403-output" 2>&1
+unset FAIL_TUI_CONNECTIVITY
+grep -q 'Source: https://github.com/' "$fixture/http-403-output"
+grep -q 'Upstream returned HTTP 403.' "$fixture/http-403-output"
+[[ $(grep -c '^connect ' "$TUI_CALLS") == 1 ]]
+! grep -q '^acquire ' "$TUI_CALLS"
 
 : > "$TUI_CALLS"
 export FAIL_TUI_PREFLIGHT=1
@@ -139,7 +131,7 @@ grep -q '^acquire <build> <podman-rootless>' "$TUI_CALLS"
     [[ -z $(find "$fixture/tmp" -mindepth 1 -print -quit) ]]
 )
 
-printf '1\nb\n6\n' | main --wizard > "$fixture/back-output" 2>&1
+printf '1\nb\n2\n' | main --wizard > "$fixture/back-output" 2>&1
 printf 'q\n' | main --wizard >/dev/null 2>&1
 
 TUI_INTERACTIVE=no
