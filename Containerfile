@@ -30,8 +30,8 @@ RUN command -v curl && command -v tar && command -v sha256sum && command -v unzi
 RUN curl --fail --location --retry 2 -o tor-expert.tar.gz "$TOR_EXPERT_URL" \
     && echo "$TOR_EXPERT_SHA256  tor-expert.tar.gz" | sha256sum -c - \
     && tar -xzf tor-expert.tar.gz \
-    && test -x /downloads/tor/tor/tor \
-    && LD_LIBRARY_PATH=/downloads/tor/tor /downloads/tor/tor/tor --version | grep -F "Tor $TOR_VERSION" \
+    && test -x /downloads/tor/tor \
+    && LD_LIBRARY_PATH=/downloads/tor /downloads/tor/tor --version | grep -F "Tor $TOR_VERSION" \
     && test -x /downloads/tor/pluggable_transports/lyrebird \
     && /downloads/tor/pluggable_transports/lyrebird --version 2>&1 | grep -F "$LYREBIRD_VERSION"
 RUN curl --fail --location --retry 2 -o xray.zip "$XRAY_URL" \
@@ -53,7 +53,7 @@ LABEL org.opencontainers.image.title="CHETOR" \
       org.opencontainers.image.description="CHETOR gateway with Tor $TOR_VERSION, Lyrebird $LYREBIRD_VERSION from Tor Expert Bundle $TOR_EXPERT_VERSION and Xray $XRAY_VERSION"
 COPY --from=build /build/target/release/chetor /usr/local/bin/chetor
 COPY --from=dependencies /downloads/tor /opt/tor
-COPY --from=dependencies /downloads/tor/tor/tor /usr/bin/tor
+COPY --from=dependencies /downloads/tor/tor /usr/bin/tor
 COPY --from=dependencies /downloads/tor/pluggable_transports/lyrebird /usr/bin/lyrebird
 COPY --from=dependencies /downloads/xray-release/xray /usr/local/bin/xray
 COPY --from=dependencies /downloads/docs /usr/share/doc/tor-expert-bundle
@@ -70,7 +70,7 @@ RUN chmod 755 /usr/bin/tor /usr/bin/lyrebird /usr/local/bin/xray /usr/local/bin/
 WORKDIR /workspace
 USER 1000:1000
 ENV CHETOR_HOME=/workspace CHETOR_LISTEN=0.0.0.0:28780
-ENV LD_LIBRARY_PATH=/opt/tor/tor
+ENV LD_LIBRARY_PATH=/opt/tor
 EXPOSE 28780 21443 21446
 ENTRYPOINT ["/usr/local/bin/chetor"]
 CMD ["serve-combined"]

@@ -97,7 +97,7 @@ def resolve_tor(output: Path) -> dict[str, str]:
     lyrebird_version = ""
     with tempfile.TemporaryDirectory(prefix="chetor-tor-release-") as temp:
         subprocess.run(["tar", "-xzf", str(archive_path), "-C", temp], check=True)
-        tor = Path(temp) / "tor/tor/tor"
+        tor = Path(temp) / "tor/tor"
         lyrebird = Path(temp) / "tor/pluggable_transports/lyrebird"
         if not tor.is_file() or not lyrebird.is_file():
             raise RuntimeError("Tor Expert Bundle lacks expected Tor or Lyrebird executables")
