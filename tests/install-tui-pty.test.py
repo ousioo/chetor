@@ -36,9 +36,18 @@ installer_test_connectivity() {{
   fi
   INSTALLER_CONNECTIVITY_ERROR=''; return 0
 }}
-acquire_registry_digest() {{ [[ $2 == ghcr.io/ousioo/chetor:alpha ]]; REPLY=sha256:0000000000000000000000000000000000000000000000000000000000000000; }}
+acquire_registry_digest() {{ [[ $2 == ghcr.io/ousioo/chetor:0.1.0-alpha.26 ]]; REPLY=sha256:0000000000000000000000000000000000000000000000000000000000000000; }}
 installer_verify_release_image() {{ [[ $3 == 0.1.0-alpha.26 ]]; }}
-installer_acquire() {{ record "acquire:$1:$2:$3:$4:$5"; return 0; }}
+installer_acquire() {{
+  record "acquire:$1:$2:$3:$4:$5"
+  if [[ ${{TUI_BLOCK_ACQUIRE:-0}} == 1 ]]; then
+    sleep 30 &
+    printf '%s\n' "$!" > "$TUI_CHILD_PID_FILE"
+    wait "$!"
+    return $?
+  fi
+  return 0
+}}
 installer_install_preflight() {{ record "preflight:$1:$2:$4"; return 0; }}
 installer_install() {{ [[ $# == 8 ]] || return 1; [[ $6 == wizard-secret-123 && $7 == now && $8 == chetor ]] || return 1; record "install:$1:$2:$3:$4:$5:$7:$8"; return 0; }}
 installer_update() {{ record update; return 0; }}
@@ -115,6 +124,9 @@ class Terminal:
             if Path(log).stem == "proxy-install": env["TUI_FAIL_FIRST_PROXY"] = "1"
             if Path(log).stem == "direct-failure": env["TUI_FAIL_FIRST_DIRECT"] = "1"
             if Path(log).stem == "runtime-failure": env["TUI_RUNTIME_FAILURE"] = "1"
+            if Path(log).stem == "acquisition-cancel":
+                env["TUI_BLOCK_ACQUIRE"] = "1"
+                env["TUI_CHILD_PID_FILE"] = str(Path(log).with_suffix(".child"))
             os.execve("/bin/bash", ["bash", str(path)], env)
         self.pid, self.fd = pid, fd
         fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
@@ -176,14 +188,14 @@ class Terminal:
     def send(self, value):
         os.write(self.fd, value.encode())
 
-    def exit(self):
+    def exit(self, expected_status=0):
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
             done, status = os.waitpid(self.pid, os.WNOHANG)
             if done:
                 os.close(self.fd)
-                if os.waitstatus_to_exitcode(status) != 0:
-                    raise AssertionError(f"wizard exited with {os.waitstatus_to_exitcode(status)}")
+                if os.waitstatus_to_exitcode(status) != expected_status:
+                    raise AssertionError(f"wizard exited with {os.waitstatus_to_exitcode(status)}, expected {expected_status}")
                 return
             time.sleep(0.02)
         os.kill(self.pid, 9)
@@ -270,6 +282,8 @@ def test_dispatch(directory):
     terminal.expect("Direct")
     terminal.expect("HTTP proxy")
     terminal.send("b")
+    terminal.expect("Installation cancelled")
+    terminal.send("\n")
     terminal.expect("Welcome")
     down(terminal, 1); time.sleep(0.15); terminal.send("\n")
     terminal.exit()
@@ -293,6 +307,8 @@ def test_direct_failure_visible(directory):
     down(terminal, 1); time.sleep(0.1); terminal.send("\n")
     terminal.expect("HTTP proxy")
     terminal.send("b")
+    terminal.expect("Installation cancelled")
+    terminal.send("\n")
     terminal.expect("Welcome")
     down(terminal, 1); time.sleep(0.1); terminal.send("\n")
     terminal.exit()
@@ -318,6 +334,10 @@ def test_three_screen_install(directory):
     terminal.send("wizard-secret-123\n")
     terminal.expect("3/3 Confirm installation")
     terminal.send("yes\n")
+    terminal.expect("Installation complete")
+    terminal.expect("Management URL: http://127.0.0.1:28780/")
+    terminal.expect("Administrator: admin")
+    terminal.send("\n")
     terminal.expect("Welcome")
     down(terminal, 1); time.sleep(0.15); terminal.send("\n")
     terminal.exit()
@@ -369,6 +389,9 @@ def test_proxy_install(directory):
     terminal.send("wizard-secret-123\n")
     terminal.expect("3/3 Confirm installation")
     terminal.send("yes\n")
+    terminal.expect("Installation complete")
+    terminal.expect("Management URL: http://127.0.0.1:28780/")
+    terminal.send("\n")
     terminal.expect("Welcome")
     down(terminal, 1); time.sleep(0.1); terminal.send("\n")
     terminal.exit()
@@ -389,6 +412,8 @@ def test_wizard_back_cancel(directory):
     terminal.send("\n")
     terminal.expect("1/3 Connectivity")
     terminal.send("b")
+    terminal.expect("Installation cancelled")
+    terminal.send("\n")
     terminal.expect("Welcome")
     down(terminal, 1); time.sleep(0.15); terminal.send("\n")
     terminal.exit()
@@ -410,12 +435,54 @@ def test_runtime_failure(directory):
     terminal.send("\n")
     terminal.expect("MOCK DIAGNOSTICS")
     terminal.send("\n")
+    terminal.expect("Installation refused")
+    terminal.send("\n")
     terminal.expect("Welcome")
     down(terminal, 1); time.sleep(0.1); terminal.send("\n")
     terminal.exit()
     expected_calls = ["connect:direct:1", "doctor"]
     if log.read_text().splitlines() != expected_calls:
         raise AssertionError("runtime failure did not preserve connectivity and diagnostics workflows")
+
+def test_acquisition_cancel_result_persists(directory):
+    log = Path(directory) / "acquisition-cancel.log"
+    child_pid_file = log.with_suffix(".child")
+    log.touch()
+    terminal = Terminal(harness(directory), log)
+    terminal.expect("Welcome")
+    terminal.send("\n")
+    terminal.expect("1/3 Connectivity")
+    terminal.send("\n")
+    terminal.expect("3/3 Review and install")
+    terminal.send("\n")
+    terminal.expect("Downloading verified image")
+    terminal.expect("Press Ctrl+C to cancel")
+    terminal.send("\x03")
+    terminal.expect("Installation cancelled")
+    terminal.expect("Press Enter to return.")
+    if os.waitpid(terminal.pid, os.WNOHANG)[0] != 0:
+        raise AssertionError("cancellation result was not left visible for acknowledgement")
+    if not (termios.tcgetattr(terminal.fd)[3] & termios.ECHO):
+        raise AssertionError("terminal input mode was not restored after Ctrl+C")
+    terminal.send("\n")
+    terminal.expect("Welcome")
+    down(terminal, 1); time.sleep(0.1); terminal.send("\n")
+    terminal.exit(expected_status=130)
+    if child_pid_file.exists():
+        child_pid = int(child_pid_file.read_text().strip())
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            try:
+                state = Path(f"/proc/{child_pid}/stat").read_text().split()[2]
+            except FileNotFoundError:
+                break
+            if state == "Z":
+                break
+            time.sleep(0.02)
+        else:
+            raise AssertionError("acquisition cancellation left a live child process")
+    if log.read_text().count("acquire:") != 1:
+        raise AssertionError("cancelled acquisition was unexpectedly repeated")
 
 with tempfile.TemporaryDirectory(prefix="chetor-tui-pty-") as temp:
     test_dispatch(temp)
@@ -424,4 +491,5 @@ with tempfile.TemporaryDirectory(prefix="chetor-tui-pty-") as temp:
     test_proxy_install(temp)
     test_wizard_back_cancel(temp)
     test_runtime_failure(temp)
+    test_acquisition_cancel_result_persists(temp)
 print("installer TUI PTY checks passed")

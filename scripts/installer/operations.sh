@@ -310,10 +310,14 @@ acquire_curl_failure_reason() {
 }
 acquire_registry_digest() {
     [[ $# == 2 ]] || { installer_error 'Usage: acquire_registry_digest CONNECTIVITY IMAGE_TAG'; return 2; }
-    local proxy=$1 image_tag=$2 token_response token_json token headers status digest config='' curl_status
+    local proxy=$1 image_tag=$2 token_response token_json token headers status digest config='' curl_status version manifest_url
     INSTALLER_CONNECTIVITY_ERROR=''
     INSTALLER_CONNECTIVITY_SOURCE=''
-    [[ $image_tag == ghcr.io/ousioo/chetor:alpha ]] || { installer_error 'Unsupported CHETOR release metadata reference.'; return 2; }
+    version=${CHETOR_RELEASE_VERSION:-${TUI_INSTALLER_VERSION:-}}
+    [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+-alpha\.[0-9]+$ && $image_tag == "ghcr.io/ousioo/chetor:$version" ]] || {
+        installer_error 'Release metadata must use this installer’s exact pinned version tag.'; return 2;
+    }
+    manifest_url="https://ghcr.io/v2/ousioo/chetor/manifests/$version"
     [[ $proxy == direct || $proxy == offline ]] || valid_proxy "$proxy" || { installer_error 'Invalid release metadata proxy.'; return 2; }
     [[ $proxy != offline ]] || { installer_error 'Release metadata requires registry connectivity.'; return 1; }
     if token_response=$(acquire_output "$proxy" curl --silent --show-error --connect-timeout 15 --max-time 30 \
@@ -342,19 +346,19 @@ acquire_registry_digest() {
     unset token
     if headers=$(acquire_output "$proxy" curl --silent --show-error --connect-timeout 15 --max-time 30 \
         --config "$config" --head --dump-header - --output /dev/null --write-out $'\n%{http_code}' \
-        -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json' \
-        https://ghcr.io/v2/ousioo/chetor/manifests/alpha); then curl_status=0; status=${headers##*$'\n'}; else curl_status=$?; status=000; fi
+        -H 'Accept: application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json' \
+        "$manifest_url"); then curl_status=0; status=${headers##*$'\n'}; else curl_status=$?; status=000; fi
     rm -f -- "$config"
     digest=$(printf '%s\n' "$headers" | sed -n 's/^[Dd]ocker-[Cc]ontent-[Dd]igest:[[:space:]]*\(sha256:[a-f0-9]\{64\}\).*/\1/p' | tail -n 1)
     if (( curl_status != 0 )); then
         acquire_curl_failure_reason "$curl_status"
-        INSTALLER_CONNECTIVITY_SOURCE=https://ghcr.io/v2/ousioo/chetor/manifests/alpha
+        INSTALLER_CONNECTIVITY_SOURCE=$manifest_url
         INSTALLER_CONNECTIVITY_ERROR="GHCR manifest request $REPLY."
         installer_error "$INSTALLER_CONNECTIVITY_ERROR"; return 1
     fi
     [[ $status == 200 && $digest =~ ^sha256:[a-f0-9]{64}$ ]] || {
-        INSTALLER_CONNECTIVITY_SOURCE=https://ghcr.io/v2/ousioo/chetor/manifests/alpha
-        INSTALLER_CONNECTIVITY_ERROR="Cannot verify the public GHCR alpha manifest digest (HTTP ${status:-unknown})."
+        INSTALLER_CONNECTIVITY_SOURCE=$manifest_url
+        INSTALLER_CONNECTIVITY_ERROR="Cannot verify the public GHCR $version manifest digest (HTTP ${status:-unknown})."
         installer_error "$INSTALLER_CONNECTIVITY_ERROR"; return 1;
     }
     REPLY=$digest
@@ -366,6 +370,9 @@ installer_verify_release_image() {
     [[ $runtime == podman && $image =~ ^ghcr\.io/ousioo/chetor@sha256:[a-f0-9]{64}$ && $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$ ]] || {
         installer_error 'Invalid immutable CHETOR release image metadata.'; return 2;
     }
+    timeout --kill-after=5s 30s "$runtime" image exists "$image" >/dev/null 2>&1 || {
+        installer_error 'The exact CHETOR release digest is not present locally.'; return 1;
+    }
     actual=$(timeout --kill-after=5s 30s "$runtime" image inspect --format '{{ index .Labels "org.opencontainers.image.version" }}' "$image" 2>/dev/null) || {
         installer_error 'Cannot inspect the acquired CHETOR release version.'; return 1;
     }
@@ -374,9 +381,13 @@ installer_verify_release_image() {
 
 installer_release_image_cached() {
     [[ $# == 4 ]] || return 2
-    local runtime=$1 image=$2 digest=$3 version=$4 refs actual
-    refs=$(timeout --kill-after=5s 30s "$runtime" image inspect --format '{{json .RepoDigests}}' "$image" 2>/dev/null) || return 1
-    [[ $refs == *"\"$image\""* && $image == *"@$digest" ]] || return 1
+    local runtime=$1 image=$2 digest=$3 version=$4 actual
+    [[ $runtime == podman && $digest =~ ^sha256:[a-f0-9]{64}$ &&
+        $image == "ghcr.io/ousioo/chetor@$digest" &&
+        $version =~ ^[0-9]+\.[0-9]+\.[0-9]+-alpha\.[0-9]+$ ]] || return 2
+    # Podman may report RepoTags as null for digest-only images. Ask Podman to
+    # resolve the immutable repository@digest reference directly instead.
+    timeout --kill-after=5s 30s "$runtime" image exists "$image" >/dev/null 2>&1 || return 1
     actual=$(timeout --kill-after=5s 30s "$runtime" image inspect --format '{{ index .Labels "org.opencontainers.image.version" }}' "$image" 2>/dev/null) || return 1
     [[ $actual == "$version" ]] || return 2
 }
@@ -479,8 +490,9 @@ acquire_image_impl() {
             fi
             acquire_connectivity "$proxy" "https://$registry/v2/" || return 1
             acquire_retry "$proxy" "$runtime" pull "$source" || return $?
-            actual=$(timeout --kill-after=5s 30s "$runtime" image inspect --format '{{json .RepoDigests}}' "$source" 2>/dev/null) || { installer_error 'Cannot inspect acquired image.'; return 1; }
-            [[ $actual == *"\"$source\""* ]] || { installer_error 'Acquired image digest does not match the requested reference.'; return 1; }
+            timeout --kill-after=5s 30s "$runtime" image exists "$source" >/dev/null 2>&1 || {
+                installer_error 'Acquired image digest does not match the requested reference.'; return 1;
+            }
             [[ -z $required_version ]] || installer_verify_release_image "$runtime" "$source" "$required_version" || return 1
             ;;
         archive)

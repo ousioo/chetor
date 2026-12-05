@@ -34,6 +34,12 @@ case ${1:-} in
   pull) printf 'Copying blob sha256:fixture 1.2 MiB / 4.0 MiB\n' >&2; [[ ${FAIL_PULL:-0} == 0 ]] || exit 1; printf '%s' "${@: -1}" > "$TEST_FIXTURE/pulled";;
   image)
     case ${2:-} in
+      exists)
+        printf 'podman image exists %s\n' "${3:-}" >> "$TEST_FIXTURE/calls"
+        if [[ ${TEST_CACHED_REFERENCE:-} == ${3:-} && ${TEST_IMAGE_REPOTAGS:-[]} == null &&
+              ${TEST_IMAGE_REPODIGESTS:-} == ${3:-} ]]; then exit 0; fi
+        if [[ -f $TEST_FIXTURE/pulled && $(cat "$TEST_FIXTURE/pulled") == ${3:-} ]]; then exit 0; fi
+        exit 1;;
       inspect)
         if [[ ${3:-} == --format && ${4:-} == *org.opencontainers.image.version* ]]; then printf '%s\n' "${TEST_IMAGE_VERSION:-0.1.0-alpha.26}"
         elif [[ ${3:-} == --format ]]; then
@@ -70,30 +76,44 @@ acquire_output() {
     [[ $proxy == direct || $proxy == http://proxy.example:8080 ]]
     if [[ "$*" == *'https://ghcr.io/token'* ]]; then
         printf '{"token":"fixturetoken123"}\n200'
-    elif [[ "$*" == *'/manifests/alpha'* ]]; then
+    elif [[ "$*" == *'/manifests/0.1.0-alpha.26'* ]]; then
         local config_file=''
         while (( $# )); do if [[ $1 == --config ]]; then config_file=$2; shift; fi; shift; done
         [[ -f $config_file ]] && grep -q 'Bearer fixturetoken123' "$config_file"
         printf 'HTTP/2 200\r\nDocker-Content-Digest: sha256:%064d\r\n\r\n%s' 0 "${TEST_MANIFEST_STATUS:-200}"
     else return 1; fi
 }
-acquire_registry_digest direct ghcr.io/ousioo/chetor:alpha
+acquire_registry_digest direct ghcr.io/ousioo/chetor:0.1.0-alpha.26
 [[ $REPLY == "sha256:$(printf '%064d' 0)" ]]
 [[ -z $(find "$fixture/tmp" -name 'chetor-ghcr-auth.*' -print -quit) ]]
-if TEST_MANIFEST_STATUS=403 acquire_registry_digest direct ghcr.io/ousioo/chetor:alpha >/dev/null 2>&1; then exit 1; fi
-[[ $INSTALLER_CONNECTIVITY_ERROR == 'Cannot verify the public GHCR alpha manifest digest (HTTP 403).' ]]
+if acquire_registry_digest direct ghcr.io/ousioo/chetor:alpha >/dev/null 2>&1; then exit 1; fi
+if TEST_MANIFEST_STATUS=403 acquire_registry_digest direct ghcr.io/ousioo/chetor:0.1.0-alpha.26 >/dev/null 2>&1; then exit 1; fi
+[[ $INSTALLER_CONNECTIVITY_ERROR == 'Cannot verify the public GHCR 0.1.0-alpha.26 manifest digest (HTTP 403).' ]]
 unset -f acquire_output
-installer_verify_release_image podman "ghcr.io/ousioo/chetor@sha256:$(printf '%064d' 0)" 0.1.0-alpha.26
-if TEST_IMAGE_VERSION=0.1.0-alpha.24 installer_verify_release_image podman "ghcr.io/ousioo/chetor@sha256:$(printf '%064d' 0)" 0.1.0-alpha.26; then exit 1; fi
+cached_source="ghcr.io/ousioo/chetor@sha256:$(printf '%064d' 0)"
+TEST_CACHED_REFERENCE=$cached_source TEST_IMAGE_REPOTAGS=null TEST_IMAGE_REPODIGESTS=$cached_source \
+  installer_verify_release_image podman "$cached_source" 0.1.0-alpha.26
+if TEST_CACHED_REFERENCE=$cached_source TEST_IMAGE_REPOTAGS=null TEST_IMAGE_REPODIGESTS=$cached_source \
+  TEST_IMAGE_VERSION=0.1.0-alpha.24 installer_verify_release_image podman "$cached_source" 0.1.0-alpha.26; then exit 1; fi
 
 cached_source="ghcr.io/ousioo/chetor@$expected"
 before=$(grep -c '^podman pull ' "$fixture/calls" || true)
-TEST_CACHED_REFERENCE=$cached_source acquire_image registry podman-rootless direct "$cached_source" "$expected" >/dev/null
+# Match Podman's digest-only inspect shape: RepoTags=null, RepoDigests has the
+# immutable repository reference, and the version label is checked separately.
+TEST_CACHED_REFERENCE=$cached_source TEST_IMAGE_REPOTAGS=null TEST_IMAGE_REPODIGESTS=$cached_source \
+  acquire_image registry podman-rootless direct "$cached_source" "$expected" >"$fixture/cache-output"
 after=$(grep -c '^podman pull ' "$fixture/calls" || true)
 [[ $after == "$before" ]]
-if TEST_CACHED_REFERENCE=$cached_source TEST_IMAGE_VERSION=0.1.0-alpha.24 acquire_image registry podman-rootless direct "$cached_source" "$expected" >/dev/null 2>&1; then exit 1; fi
+grep -q 'Reusing locally cached image with matching digest and version.' "$fixture/cache-output"
+if TEST_CACHED_REFERENCE=$cached_source TEST_IMAGE_REPOTAGS=null TEST_IMAGE_REPODIGESTS=$cached_source \
+  TEST_IMAGE_VERSION=0.1.0-alpha.24 acquire_image registry podman-rootless direct "$cached_source" "$expected" >/dev/null 2>&1; then exit 1; fi
 after_mismatch=$(grep -c '^podman pull ' "$fixture/calls" || true)
 [[ $after_mismatch == "$before" ]]
+other_digest="ghcr.io/ousioo/chetor@sha256:$(printf '%064d' 2)"
+TEST_CACHED_REFERENCE=$other_digest TEST_IMAGE_REPOTAGS=null TEST_IMAGE_REPODIGESTS=$other_digest \
+  acquire_image registry podman-rootless direct "$cached_source" "$expected" >/dev/null
+after_wrong_digest=$(grep -c '^podman pull ' "$fixture/calls" || true)
+[[ $after_wrong_digest == $((before + 1)) ]]
 if TEST_CACHED_REFERENCE=$cached_source installer_release_image_cached podman "$cached_source" "sha256:$(printf '%064d' 1)" 0.1.0-alpha.26; then exit 1; fi
 
 acquire_image registry podman-rootless direct "$TEST_REFERENCE" "$expected" >/dev/null

@@ -30,9 +30,10 @@ with tempfile.TemporaryDirectory() as temporary:
             "bash",
             "-c",
             f"source {repo / 'install.sh'}; TUI_TTY_DEVICE=/dev/tty; TUI_INTERACTIVE=yes; "
-            "TUI_STTY_STATE=$(stty -g </dev/tty); stty -echo </dev/tty; TUI_RAW_ACTIVE=yes; "
+            "TUI_PROXY=direct; TUI_STTY_STATE=$(stty -g </dev/tty); stty -echo </dev/tty; TUI_RAW_ACTIVE=yes; "
             "trap 'tui_signal 130' INT; trap 'tui_restore_terminal' EXIT; "
-            "acquire_retry direct podman pull fixture",
+            "tui_acquisition_begin; acquire_retry direct podman pull fixture; result=$?; "
+            "tui_acquisition_end; exit $result",
         )
     output = bytearray()
     deadline = time.monotonic() + 8
@@ -44,11 +45,15 @@ with tempfile.TemporaryDirectory() as temporary:
             except OSError:
                 break
     assert marker.exists(), "fake Podman acquisition never started"
-    assert not (termios.tcgetattr(fd)[3] & termios.ECHO), "fixture did not enter raw terminal mode"
+    assert termios.tcgetattr(fd)[3] & termios.ECHO, "acquisition area did not restore terminal input mode"
     ready, _, _ = select.select([fd], [], [], 1)
     if ready:
         output.extend(os.read(fd, 4096))
     assert b"1.2 MiB / 4.0 MiB" in output, output.decode(errors="replace")
+    assert b"Downloading verified image" in output, output.decode(errors="replace")
+    assert b"Press Ctrl+C to cancel" in output, output.decode(errors="replace")
+    assert b"move   Enter select" not in output, output.decode(errors="replace")
+    assert b"RUNNING" not in output, output.decode(errors="replace")
     os.write(fd, b"\x03")
     deadline = time.monotonic() + 8
     status = None

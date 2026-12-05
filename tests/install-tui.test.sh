@@ -20,12 +20,16 @@ installer_test_connectivity() {
     if [[ ${FAIL_TUI_CONNECTIVITY:-0} == 403 ]]; then INSTALLER_CONNECTIVITY_ERROR='Upstream returned HTTP 403.'; return 1; fi
     return 0
 }
-installer_acquire() { printf 'acquire <%s> <%s> <%s> <%s> <%s>\n' "$1" "$2" "$3" "$4" "$5" >> "$TUI_CALLS"; }
-acquire_registry_digest() { [[ $1 == direct || $1 == http://127.0.0.1:10808 ]]; [[ $2 == ghcr.io/ousioo/chetor:alpha ]]; REPLY="sha256:$(printf '%064d' 0)"; }
+installer_acquire() {
+    printf 'acquire <%s> <%s> <%s> <%s> <%s>\n' "$1" "$2" "$3" "$4" "$5" >> "$TUI_CALLS"
+    if [[ ${FAIL_TUI_ACQUIRE:-0} == 1 ]]; then installer_event ERROR 'Fixture image pull failed.'; return 1; fi
+}
+acquire_registry_digest() { [[ $1 == direct || $1 == http://127.0.0.1:10808 ]]; [[ $2 == ghcr.io/ousioo/chetor:0.1.0-alpha.26 ]]; REPLY="sha256:$(printf '%064d' 0)"; }
 installer_verify_release_image() { [[ $3 == 0.1.0-alpha.26 ]]; }
 installer_install() {
     [[ $# == 8 && $6 == 'wizard-secret-123' && $7 == now && $8 == chetor ]] || return 1
     printf 'install <%s> <%s> <%s> <%s> <%s> <%s> <%s>\n' "$1" "$2" "$3" "$4" "$5" "$7" "$8" >> "$TUI_CALLS"
+    if [[ ${FAIL_TUI_INSTALL:-0} == 1 ]]; then installer_event ERROR 'Fixture management health check failed.'; return 1; fi
 }
 installer_install_preflight() {
     printf 'preflight <%s> <%s> <%s> <%s>\n' "$1" "$2" "$3" "$4" >> "$TUI_CALLS"
@@ -55,6 +59,24 @@ grep -q '^acquire <registry> <podman-rootless> <direct> <ghcr.io/ousioo/chetor@s
 grep -q '^preflight <podman-rootless> <chetor> <.*/.local/share/chetor> <28780>$' "$TUI_CALLS"
 grep -q '^install <ghcr.io/ousioo/chetor@sha256:' "$TUI_CALLS"
 ! grep -F 'wizard-secret-123' "$fixture/output" >/dev/null
+grep -q 'Installation complete' "$fixture/output"
+grep -q 'Management URL: http://127.0.0.1:28780/' "$fixture/output"
+grep -q 'Administrator: admin' "$fixture/output"
+
+: > "$TUI_CALLS"
+export FAIL_TUI_ACQUIRE=1
+if CHETOR_ENABLE_UNVERIFIED_INSTALL=1 main --wizard < "$fixture/input" > "$fixture/acquisition-failure-output" 2>&1; then exit 1; else [[ $? == 1 ]]; fi
+unset FAIL_TUI_ACQUIRE
+grep -q 'Image acquisition failed' "$fixture/acquisition-failure-output"
+grep -q 'Fixture image pull failed.' "$fixture/acquisition-failure-output"
+! grep -q '^install ' "$TUI_CALLS"
+
+: > "$TUI_CALLS"
+export FAIL_TUI_INSTALL=1
+if CHETOR_ENABLE_UNVERIFIED_INSTALL=1 main --wizard < "$fixture/input" > "$fixture/install-failure-output" 2>&1; then exit 1; else [[ $? == 1 ]]; fi
+unset FAIL_TUI_INSTALL
+grep -q 'Installation failed' "$fixture/install-failure-output"
+grep -q 'Fixture management health check failed.' "$fixture/install-failure-output"
 
 
  : > "$TUI_CALLS"
@@ -98,6 +120,7 @@ grep -q 'Management port 28780 is already in use' "$fixture/preflight-fail-outpu
 grep -q '^preflight <podman-rootless> <chetor>' "$TUI_CALLS"
 grep -q '^acquire <registry> <podman-rootless>' "$TUI_CALLS"
 ! grep -q '^install ' "$TUI_CALLS"
+grep -q 'Installation refused' "$fixture/preflight-fail-output"
 
 : > "$TUI_CALLS"
 printf '1\n2\nftp://bad\n10808\n1\nb\n6\n' > "$fixture/proxy-invalid-input"
@@ -109,6 +132,7 @@ grep -q 'Enter a valid address and port' "$fixture/proxy-invalid-output"
 printf '1\n1\n1\n3\n' > "$fixture/gated-input"
 if CHETOR_ENABLE_UNVERIFIED_INSTALL=0 main --wizard < "$fixture/gated-input" > "$fixture/gated-output" 2>&1; then :; else [[ $? == 4 ]]; fi
 grep -q 'Image ready; installation gated' "$fixture/gated-output"
+grep -q 'Installation refused' "$fixture/gated-output"
 grep -q '^acquire <registry> <podman-rootless>' "$TUI_CALLS"
 ! grep -q '^preflight ' "$TUI_CALLS"
 ! grep -q '^install ' "$TUI_CALLS"

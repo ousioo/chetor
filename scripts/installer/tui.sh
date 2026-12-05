@@ -24,6 +24,9 @@ TUI_RESET_CODE=''
 TUI_BG_CODE=''
 TUI_MENU_BODY=''
 TUI_INSTALLER_VERSION='0.1.0-alpha.26'
+TUI_NATIVE_OUTPUT=no
+TUI_LAST_REASON=''
+TUI_LAST_RESULT_KIND=''
 
 tui_color() {
     local color=${1:-141}
@@ -206,6 +209,54 @@ tui_screen() {
     tui_emit_lines
 }
 tui_panel() { tui_screen "$1" "$2"; }
+tui_acquisition_begin() {
+    local route=${TUI_PROXY:-direct}
+    tui_restore_terminal
+    TUI_NATIVE_OUTPUT=yes
+    if [[ $TUI_INTERACTIVE == yes ]]; then
+        printf '\033[2J\033[H\033[?25h'
+        tui_color 97; tui_reset
+        printf '%sCHETOR%s  /  Downloading verified image\n' "$TUI_COLOR_CODE" "$TUI_RESET_CODE"
+        printf 'Route: %s\n' "$route"
+        printf 'Podman layer transfer follows. Press Ctrl+C to cancel.\n\n'
+    else
+        printf 'CHETOR / Downloading verified image\nRoute: %s\nPodman layer transfer follows. Press Ctrl+C to cancel.\n\n' "$route"
+    fi
+}
+tui_acquisition_end() {
+    TUI_NATIVE_OUTPUT=no
+    tui_restore_terminal
+    [[ $TUI_INTERACTIVE != yes ]] || printf '\n'
+}
+tui_result_screen() {
+    local kind=$1 reason=${TUI_LAST_REASON:-} title body
+    case $kind in
+        acquisition-failed)
+            title='Image acquisition failed'
+            body=${reason:-'The verified image could not be acquired.'}
+            body+=$'\nNo container or persistent storage was created.'
+            ;;
+        installation-refused)
+            title='Installation refused'
+            body=${reason:-'Installation did not pass its safety checks.'}
+            ;;
+        installation-failed)
+            title='Installation failed'
+            body=${reason:-'The installation operation failed.'}
+            body+=$'\nInstaller cleanup and rollback were applied where possible.'
+            ;;
+        installed)
+            title='Installation complete'
+            body=$(printf 'Management URL: http://127.0.0.1:%s/\nAdministrator: %s' "${TUI_PORT:-28780}" "${TUI_USERNAME:-admin}")
+            ;;
+        *)
+            title='Installation cancelled'
+            body=${reason:-'No installation was completed.'}
+            ;;
+    esac
+    tui_screen "$title" "$body" 'Press Enter to return.'
+    if (( TUI_ABORT == 0 )); then tui_read_line no || true; fi
+}
 tui_restore_terminal() {
     [[ $TUI_INTERACTIVE != yes ]] || printf '\033[?25h'
     if [[ $TUI_RAW_ACTIVE == yes && -n $TUI_STTY_STATE ]]; then
@@ -391,14 +442,14 @@ tui_connectivity_screen() {
                 fi
             done
             if [[ -z ${connectivity_error:-} ]]; then
-                if acquire_registry_digest "$TUI_PROXY" ghcr.io/ousioo/chetor:alpha; then
+                if acquire_registry_digest "$TUI_PROXY" "ghcr.io/ousioo/chetor:$TUI_INSTALLER_VERSION"; then
                     release_digest=$REPLY
                     connectivity_error=''
                     tui_panel 'Connectivity result' "Connection succeeded using ${TUI_PROXY/direct/direct connection}."
                     break
                 else
                     connectivity_error=${INSTALLER_CONNECTIVITY_ERROR:-'Cannot verify the GHCR release manifest.'}
-                    failed_source=${INSTALLER_CONNECTIVITY_SOURCE:-https://ghcr.io/v2/ousioo/chetor/manifests/alpha}
+                    failed_source=${INSTALLER_CONNECTIVITY_SOURCE:-https://ghcr.io/v2/ousioo/chetor/manifests/$TUI_INSTALLER_VERSION}
                     result=1
                 fi
             else
@@ -426,7 +477,7 @@ The selected route remains required. No direct fallback was attempted."
         TUI_SOURCE="ghcr.io/ousioo/chetor@$release_digest"
         TUI_IMAGE=$TUI_SOURCE
         TUI_MODE=registry
-        tui_panel 'Release image verified' "CHETOR $TUI_VERSION\nImage: $TUI_SOURCE\nDigest verified from the authenticated GHCR manifest over the selected route."
+        tui_panel 'Release image verified' "CHETOR $TUI_VERSION\nImage: $TUI_SOURCE\nDigest verified from the authenticated GHCR version manifest over the selected route."
         return 0
     done
 }
@@ -453,6 +504,8 @@ tui_admin_screen() {
 }
 tui_install_wizard() {
     local result step=1 preflight_error
+    TUI_LAST_REASON=''
+    TUI_LAST_RESULT_KIND=''
     TUI_PORT=28780 TUI_USERNAME=admin TUI_PASSWORD='' TUI_STORAGE=${HOME:-/}/.local/share/chetor
     TUI_CONTEXT=''
     TUI_NAME=chetor TUI_STARTUP=now
@@ -472,8 +525,11 @@ tui_install_wizard() {
                         step=3; continue
                     fi
                     TUI_RUNTIME_ERROR=${INSTALLER_RUNTIME_ERROR:-'Rootless Podman detection failed.'}
-                    tui_panel 'Installation requirements unavailable' "$TUI_RUNTIME_ERROR"
+                    TUI_LAST_RESULT_KIND=installation-refused
+                    TUI_LAST_REASON=$TUI_RUNTIME_ERROR
+                    TUI_MENU_BODY=$TUI_RUNTIME_ERROR
                     tui_choose 'Installation requirements unavailable' 'System diagnostics' 'Back' || { tui_install_cleanup_secrets; return 4; }
+                    TUI_MENU_BODY=''
                     if [[ $TUI_CHOICE == 'System diagnostics' ]]; then tui_diagnostics; fi
                     tui_install_cleanup_secrets
                     return 4
@@ -499,27 +555,39 @@ Startup: after installation | automatic startup: off"
                     Cancel) tui_install_cleanup_secrets; return 4;;
                     Install)
                         if [[ $TUI_MODE == archive ]]; then
-                            installer_event RUNNING 'Verifying and importing the selected offline archive.'
-                            installer_acquire archive "$TUI_RUNTIME" offline "$TUI_SOURCE" "$TUI_EXPECTED" || { result=$?; TUI_LAST_STATUS=$result; tui_install_cleanup_secrets; return "$result"; }
+                            tui_acquisition_begin
+                            installer_acquire archive "$TUI_RUNTIME" offline "$TUI_SOURCE" "$TUI_EXPECTED"
+                            result=$?
+                            tui_acquisition_end
                         else
-                            installer_event RUNNING "Acquiring selected image using $TUI_PROXY."
                             local -a acquire_args=()
                             if [[ $TUI_MODE == registry ]]; then acquire_args=(registry "$TUI_RUNTIME" "$TUI_PROXY" "$TUI_SOURCE" "$TUI_EXPECTED")
                             else acquire_args=(build "$TUI_RUNTIME" "$TUI_PROXY" "$TUI_CONTEXT" "$TUI_IMAGE"); fi
                             if [[ $TUI_PROXY_AUTH == yes || -n ${ACQUIRE_PROXY_USER:-} ]]; then acquire_args+=(--proxy-auth); fi
+                            tui_acquisition_begin
                             installer_acquire "${acquire_args[@]}"
                             result=$?
-                            (( result == 0 )) || { TUI_LAST_STATUS=$result; tui_install_cleanup_secrets; return "$result"; }
-                            if [[ $TUI_MODE == registry ]] && ! installer_verify_release_image "$TUI_RUNTIME" "$TUI_SOURCE" "$TUI_INSTALLER_VERSION"; then
-                                TUI_LAST_STATUS=1
-                                tui_panel 'Release image rejected' 'The acquired image version does not match the installer release metadata.'
-                                tui_install_cleanup_secrets
-                                return 1
-                            fi
+                            tui_acquisition_end
+                        fi
+                        if (( result != 0 )); then
+                            TUI_LAST_STATUS=$result
+                            case $result in 3|4|129|130|143) TUI_LAST_RESULT_KIND=cancelled;; *) TUI_LAST_RESULT_KIND=acquisition-failed;; esac
+                            TUI_LAST_REASON=${TUI_LAST_REASON:-'The selected release image could not be acquired.'}
+                            tui_install_cleanup_secrets
+                            return "$result"
+                        fi
+                        if [[ $TUI_MODE == registry ]] && ! installer_verify_release_image "$TUI_RUNTIME" "$TUI_SOURCE" "$TUI_INSTALLER_VERSION"; then
+                            TUI_LAST_STATUS=1
+                            TUI_LAST_RESULT_KIND=acquisition-failed
+                            TUI_LAST_REASON=${TUI_LAST_REASON:-'The acquired image failed release verification.'}
+                            tui_install_cleanup_secrets
+                            return 1
                         fi
                         if [[ ${CHETOR_ENABLE_UNVERIFIED_INSTALL:-0} != 1 ]]; then
                             tui_panel 'Image ready; installation gated' 'Image acquisition completed. Installation remains disabled until image and gateway initialization are verified.'
                             TUI_LAST_STATUS=4
+                            TUI_LAST_RESULT_KIND=installation-refused
+                            TUI_LAST_REASON='Installation remains disabled by the release safety gate.'
                             tui_install_cleanup_secrets
                             return 4
                         fi
@@ -529,15 +597,33 @@ Startup: after installation | automatic startup: off"
                             preflight_error=${INSTALLER_PREFLIGHT_ERROR:-'Installation preflight failed.'}
                             tui_panel 'Installation unavailable' "$preflight_error"
                             TUI_LAST_STATUS=4
+                            TUI_LAST_RESULT_KIND=installation-refused
+                            TUI_LAST_REASON=$preflight_error
                             tui_install_cleanup_secrets
                             return 4
                         fi
                         tui_admin_screen || { result=$?; TUI_LAST_STATUS=$result; tui_install_cleanup_secrets; return "$result"; }
-                        tui_confirm '3/3 Confirm installation' "Install CHETOR on host loopback only at 127.0.0.1:$TUI_PORT?" || continue
+                        if ! tui_confirm '3/3 Confirm installation' "Install CHETOR on host loopback only at 127.0.0.1:$TUI_PORT?"; then
+                            TUI_LAST_STATUS=4
+                            TUI_LAST_RESULT_KIND=cancelled
+                            TUI_LAST_REASON='Installation cancelled before applying changes.'
+                            tui_install_cleanup_secrets
+                            return 4
+                        fi
                         installer_event RUNNING 'Starting the selected installation operation.'
                         installer_install "$TUI_IMAGE" "$TUI_RUNTIME" "$TUI_PORT" "$TUI_STORAGE" "$TUI_USERNAME" "$TUI_PASSWORD" "$TUI_STARTUP" "$TUI_NAME"
                         result=$?
                         (( result == 3 )) || TUI_LAST_STATUS=$result
+                        if (( result == 0 )); then
+                            TUI_LAST_RESULT_KIND=installed
+                            TUI_LAST_REASON='Installation completed.'
+                        elif (( result == 3 || result == 4 || result == 129 || result == 130 || result == 143 )); then
+                            TUI_LAST_RESULT_KIND=cancelled
+                            TUI_LAST_REASON=${TUI_LAST_REASON:-'Installation cancelled; owned partial resources were cleaned up.'}
+                        else
+                            TUI_LAST_RESULT_KIND=installation-failed
+                            TUI_LAST_REASON=${TUI_LAST_REASON:-'Container setup or the post-installation check failed.'}
+                        fi
                         tui_install_cleanup_secrets
                         return "$result"
                         ;;
@@ -619,7 +705,14 @@ tui_run() (
 )
 tui_run_impl() {
     local result selection
-    installer_event() { tui_screen "$1" "$2"; }
+    installer_event() {
+        case ${1-} in ERROR|FAILED|UNAVAILABLE) TUI_LAST_REASON=${2-};; esac
+        if [[ $TUI_NATIVE_OUTPUT == yes ]]; then
+            [[ ${1-} == RUNNING ]] || printf '\n%s: %s\n' "${1:-INFO}" "${2-}"
+        else
+            tui_screen "$1" "$2"
+        fi
+    }
     installer_confirm() { return 0; }
     installer_password_confirm() { return 0; }
     tui_prepare
@@ -633,7 +726,22 @@ tui_run_impl() {
         if (( result != 0 )); then [[ $TUI_ACTION == cancel ]] && break; continue; fi
         selection=$TUI_CHOICE
         case $selection in
-            Start) tui_install_wizard || true;;
+            Start)
+                TUI_LAST_REASON=''
+                TUI_LAST_RESULT_KIND=''
+                if tui_install_wizard; then result=0; else result=$?; fi
+                if [[ -z $TUI_LAST_RESULT_KIND ]]; then
+                    case $result in
+                        0) TUI_LAST_RESULT_KIND=installed; TUI_LAST_REASON='Installation completed.';;
+                        3|4|129|130|143) TUI_LAST_RESULT_KIND=cancelled; TUI_LAST_REASON=${TUI_LAST_REASON:-'No installation was completed.'};;
+                        *) TUI_LAST_RESULT_KIND=installation-failed; TUI_LAST_REASON=${TUI_LAST_REASON:-'The installation workflow failed.'};;
+                    esac
+                fi
+                # The signal handler marks the loop for exit. Clear that marker
+                # while the user acknowledges the persistent cancellation result.
+                if [[ $TUI_LAST_RESULT_KIND == cancelled ]]; then TUI_ABORT=0; fi
+                tui_result_screen "$TUI_LAST_RESULT_KIND"
+                ;;
             Exit) break;;
         esac
         (( TUI_ABORT == 0 )) || break
