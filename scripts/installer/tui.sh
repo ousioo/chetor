@@ -510,7 +510,7 @@ Startup: after installation | automatic startup: off"
                             installer_acquire "${acquire_args[@]}"
                             result=$?
                             (( result == 0 )) || { TUI_LAST_STATUS=$result; tui_install_cleanup_secrets; return "$result"; }
-                            if [[ $TUI_MODE == registry ]] && ! installer_verify_release_image "$TUI_RUNTIME" "$TUI_SOURCE" "$TUI_VERSION"; then
+                            if [[ $TUI_MODE == registry ]] && ! installer_verify_release_image "$TUI_RUNTIME" "$TUI_SOURCE" "$TUI_INSTALLER_VERSION"; then
                                 TUI_LAST_STATUS=1
                                 tui_panel 'Release image rejected' 'The acquired image version does not match the installer release metadata.'
                                 tui_install_cleanup_secrets
